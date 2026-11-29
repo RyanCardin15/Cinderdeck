@@ -15,19 +15,19 @@ INTERNAL_BRAND = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*T3ProjectFile[A-Za-z0-9_]*
 TEMPORARY_BRAND = re.compile(r"(?:\bprefix\s*:\s*|\btmpdir\(\)\s*,\s*)[\"'`]\.?t3-", re.I)
 # Display identities cannot borrow exceptions for legacy schemes and storage prefixes.
 DISPLAY_IDENTITY = re.compile(
-    r"(?:[\"']?(?:appName|productName|displayName|CFBundleDisplayName|CFBundleName)[\"']?\s*[:=]\s*[\"'`])(?:t3(?:[-_ ]?code)?(?:[-_](?:dev|preview))?)(?=[\"'`])",
+    r"(?:[\"']?(?:appName|productName|displayName|CFBundleDisplayName|CFBundleName)[\"']?\s*[:=]\s*[\"'`])(?:t3(?:[-_ ]?code)?(?:[-_][a-z0-9]+)*)(?=[\"'`])",
     re.I,
 )
 # Plist values may span lines and legacy scheme exceptions must not hide bundle names.
 PLIST_DISPLAY_IDENTITY = re.compile(
     r"<key>\s*(?:CFBundleDisplayName|CFBundleName|CFBundleExecutable)\s*</key>\s*"
-    r"<string>\s*t3(?:[-_ ]?code)?(?:[-_](?:dev|preview))?\s*</string>",
+    r"<string>\s*t3(?:[-_ ]?code)?(?:[-_][a-z0-9]+)*\s*</string>",
     re.I,
 )
 # Android resource values can span lines; app_name is product copy, not a native ABI name.
 ANDROID_DISPLAY_IDENTITY = re.compile(
     r"<string\b(?=[^>]*\bname\s*=\s*[\"']app_name[\"'])[^>]*>\s*"
-    r"t3(?:[-_ ]?code)?(?:[-_](?:dev|preview))?\s*</string>",
+    r"t3(?:[-_ ]?code)?(?:[-_][a-z0-9]+)*\s*</string>",
     re.I,
 )
 # Exact native registration names and wrappers outside their ABI source folders.

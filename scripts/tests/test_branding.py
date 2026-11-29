@@ -107,6 +107,18 @@ class BrandingTests(unittest.TestCase):
             self.assertEqual(branding.violations(path, f'{key}:\n  "Cinderdeck"'), [])
         self.assertEqual(branding.violations(path, 'scheme:\n "t3-code"'), [])
 
+    def test_display_channels_cannot_borrow_legacy_scheme_exceptions(self):
+        for name in ("t3-code-nightly", "t3_code-beta-2", "t3-code-release"):
+            for key in ("appName", "productName", "displayName", "CFBundleDisplayName", "CFBundleName"):
+                content = f'{key}:\n  "{name}"'
+                self.assertTrue(branding.violations("resources/app.config.ts", content), content)
+            for key in ("CFBundleDisplayName", "CFBundleName", "CFBundleExecutable"):
+                content = f"<key>{key}</key>\n<string>{name}</string>"
+                self.assertTrue(branding.violations("resources/Info.plist", content), content)
+            content = f'<string name="app_name">\n {name}\n</string>'
+            self.assertTrue(branding.violations("resources/strings.xml", content), content)
+        self.assertEqual(branding.violations("resources/app.config.ts", 'scheme: "t3-code-nightly"'), [])
+
     def test_rejects_product_labels_urls_and_package_identity(self):
         for value in ('<h1>T3 Code</h1>', '<strong>T3</strong>', '"T3Code"', '"@t3tools/web"', '"https://app.t3.codes"'):
             self.assertTrue(branding.violations("agent-runtime/apps/web/src/NewPanel.tsx", value), value)
