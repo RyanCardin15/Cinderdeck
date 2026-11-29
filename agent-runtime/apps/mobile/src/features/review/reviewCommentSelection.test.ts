@@ -159,6 +159,20 @@ describe("review comment serialization", () => {
     expect(segments[2]).toEqual(expect.objectContaining({ kind: "text", text: "\nAfter" }));
   });
 
+  it("round-trips review paths and section ids with surrounding whitespace", () => {
+    const target = { ...makeTarget(), filePath: " leading.txt ", sectionId: "file: leading.txt " };
+    const serialized = formatReviewCommentContext(target, "Keep this path.");
+    expect(parseReviewInlineComments(serialized)[0]).toMatchObject({
+      filePath: target.filePath,
+      sectionId: target.sectionId,
+      text: "Keep this path.",
+    });
+    expect(upgradeLegacyContextMessage(serialized).records[0]).toMatchObject({
+      filePath: target.filePath,
+      sectionId: target.sectionId,
+    });
+  });
+
   it("parses source-language review comments created by the web file viewer", () => {
     const [segment] = parseReviewCommentMessageSegments(
       [
