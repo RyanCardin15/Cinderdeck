@@ -1,3 +1,4 @@
+import { AGENTIC_GRAPH_METHOD } from "@cinderdeck/contracts/deckhand/agenticGraph";
 import { ORCHESTRATION_V2_WS_METHODS, WS_METHODS, type WsRpcGroup } from "@cinderdeck/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -233,6 +234,7 @@ const RPC_AGGREGATES = {
   [WS_METHODS.subscribeServerConfig]: "server",
   [WS_METHODS.subscribeServerLifecycle]: "server",
   [WS_METHODS.subscribeAuthAccess]: "auth",
+  [AGENTIC_GRAPH_METHOD]: "workspace",
 } as const satisfies Readonly<Record<WsRpcMethod, string>>;
 
 const RPC_SPAN_PREFIX = "ws.rpc";

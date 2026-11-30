@@ -208,6 +208,8 @@ import {
 import { parseBase64DataUrl } from "./imageMime.ts";
 import { deletePendingAttachment, issueAttachmentUploadUrl } from "./assets/AttachmentUpload.ts";
 import * as PortScanner from "./preview/PortScanner.ts";
+import { AGENTIC_GRAPH_METHOD } from "@cinderdeck/contracts/deckhand/agenticGraph";
+import * as AgenticGraph from "./deckhand/AgenticGraph.ts";
 import * as WorkspaceEntries from "./workspace/WorkspaceEntries.ts";
 import * as KnownWorkspaces from "./workspace/KnownWorkspaces.ts";
 import * as WorkspaceFileSystem from "./workspace/WorkspaceFileSystem.ts";
@@ -1546,6 +1548,7 @@ export const layerWsRpc = (
       const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
       const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
       const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
+      const agenticGraph = yield* AgenticGraph.AgenticGraph;
       const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
       const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
       const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
@@ -1685,7 +1688,8 @@ export const layerWsRpc = (
             if (importedThread !== null) {
               return yield* new AcpRegistryOperationError({
                 reason: "session_delete_failed",
-                message: "Delete the imported Cinderdeck thread before deleting its native ACP session.",
+                message:
+                  "Delete the imported Cinderdeck thread before deleting its native ACP session.",
               });
             }
             yield* manager.deleteSession({
@@ -2958,6 +2962,7 @@ export const layerWsRpc = (
                 }),
             ),
           ),
+        [AGENTIC_GRAPH_METHOD]: (input) => agenticGraph.scan(input),
         [WS_METHODS.projectsListIgnoredFiles]: (input) =>
           workspaceEntries.listIgnoredFiles(input).pipe(
             Effect.mapError(

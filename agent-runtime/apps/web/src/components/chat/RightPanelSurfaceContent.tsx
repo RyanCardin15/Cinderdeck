@@ -33,6 +33,12 @@ const DevicePanel = lazy(() =>
   import("../device/DevicePanel").then((module) => ({ default: module.DevicePanel })),
 );
 const FilePreviewPanel = lazy(() => import("../files/FilePreviewPanel"));
+const AgenticGraphPanel = lazy(() =>
+  import("../agentGraph/AgenticGraphPanel").then((module) => ({
+    default: module.AgenticGraphPanel,
+  })),
+);
+import type { OptimizationDispatchMeta } from "../agentGraph/AgenticGraphPanel";
 
 type RightPanelTerminalProps = Omit<
   PersistentThreadTerminalPanelProps,
@@ -59,6 +65,13 @@ interface RightPanelFileProps {
   readonly onPendingChange: (relativePath: string, pending: boolean) => void;
 }
 
+interface RightPanelAgentGraphProps {
+  readonly onSendOptimization?: (prompt: string, meta: OptimizationDispatchMeta) => Promise<void>;
+  readonly onStageOptimization?: (prompt: string, meta: OptimizationDispatchMeta) => void;
+  readonly onOpenFile?: (relativePath: string, line?: number) => void;
+  readonly sendPending?: boolean;
+}
+
 export function RightPanelSurfaceContent(props: {
   readonly surface: RightPanelSurface | null;
   readonly activeSurfaceId: string | null;
@@ -78,6 +91,7 @@ export function RightPanelSurfaceContent(props: {
   readonly terminal: RightPanelTerminalProps;
   readonly pullRequest: RightPanelPullRequestProps;
   readonly files: RightPanelFileProps;
+  readonly agentGraph?: RightPanelAgentGraphProps;
   readonly sideChatParentPanel: SideChatParentPanel;
 }) {
   const { surface, threadRef, visible, onCloseSurface } = props;
@@ -173,6 +187,36 @@ export function RightPanelSurfaceContent(props: {
     }
     case "pull-requests":
       return <ThreadPullRequestsPanel threadRef={threadRef} />;
+    case "agent-graph": {
+      const workspaceRoot = props.files.workspaceRoot;
+      if (!workspaceRoot) return null;
+      return (
+        <Suspense fallback={null}>
+          <AgenticGraphPanel
+            key={`${props.environmentId}:${workspaceRoot}`}
+            environmentId={props.environmentId}
+            cwd={workspaceRoot}
+            mode="embedded"
+            onOpenFile={(relativePath, line) => {
+              if (props.agentGraph?.onOpenFile) {
+                props.agentGraph.onOpenFile(relativePath, line);
+              } else {
+                useRightPanelStore.getState().openFile(threadRef, relativePath, line);
+              }
+            }}
+            {...(props.agentGraph?.onSendOptimization
+              ? { onSendOptimization: props.agentGraph.onSendOptimization }
+              : {})}
+            {...(props.agentGraph?.onStageOptimization
+              ? { onStageOptimization: props.agentGraph.onStageOptimization }
+              : {})}
+            {...(props.agentGraph?.sendPending !== undefined
+              ? { sendPending: props.agentGraph.sendPending }
+              : {})}
+          />
+        </Suspense>
+      );
+    }
     case "side-chat":
       // Not lazy: revealing a suspended tiptap editor tears down its view and crashes the composer.
       return (

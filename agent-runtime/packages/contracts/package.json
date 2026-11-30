@@ -22,6 +22,10 @@
     "./deckhand/computerUse": {
       "types": "./src/deckhand/computerUse.ts",
       "import": "./src/deckhand/computerUse.ts"
+    },
+    "./deckhand/agenticGraph": {
+      "types": "./src/deckhand/agenticGraph.ts",
+      "import": "./src/deckhand/agenticGraph.ts"
     }
   },
   "scripts": {

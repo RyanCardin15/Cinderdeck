@@ -1,4 +1,5 @@
 import { ChildThreadApprovals } from "./chat/ChildThreadApprovals";
+import type { OptimizationDispatchMeta } from "./agentGraph/AgenticGraphPanel";
 import { workspaceAreaProps } from "../lib/workspaceFocus";
 import { sourceControlClients } from "@cinderdeck/client-runtime/source-control-clients";
 import { resolveNewThreadModelSelection } from "@cinderdeck/shared/usageLimits";
@@ -2392,6 +2393,7 @@ export default function ChatView(props: ChatViewProps) {
     addDeviceSurfaceStable,
     addDiffSurfaceStable,
     addFilesSurfaceStable,
+    addAgentGraphSurfaceStable,
     addPullRequestSurfaceStable,
     addPullRequestsSurfaceStable,
     closePreviewPanelStable,
@@ -3022,6 +3024,72 @@ export default function ChatView(props: ChatViewProps) {
     void onSend(undefined, "auto", "foreground", { annotation, image });
   };
   const sendPreviewAnnotationStable = useStableCallback(sendPreviewAnnotation);
+  const stageAgentGraphOptimization = (prompt: string, meta: OptimizationDispatchMeta) => {
+    if (rightPanelMaximized && activeThreadRef) {
+      useRightPanelStore.getState().setMaximized(activeThreadRef, false);
+    }
+    const composer = composerRef.current;
+    if (composer) {
+      if (!composer.insertTextAtEnd(prompt, { ensureLeadingBoundary: true })) {
+        toastManager.add({
+          type: "error",
+          title: "Unable to stage in composer",
+          description: "The composer is busy; try again once it is ready.",
+        });
+        return;
+      }
+    } else {
+      const existing =
+        useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.prompt ?? "";
+      const next = existing.trim().length > 0 ? `${existing.trimEnd()}\n\n${prompt}` : prompt;
+      promptRef.current = next;
+      setComposerDraftPrompt(composerDraftTarget, next);
+    }
+    scheduleComposerFocusStable();
+    toastManager.add({
+      type: "success",
+      title: "Staged in chat composer",
+      description: meta.title,
+    });
+  };
+  const stageAgentGraphOptimizationStable = useStableCallback(stageAgentGraphOptimization);
+  const sendAgentGraphOptimization = async (prompt: string, meta: OptimizationDispatchMeta) => {
+    if (isSendBusy || queuedRunEdit.isSaving || isResuming || queuedRunEdit.isEditing) {
+      toastManager.add({
+        type: "warning",
+        title: "Composer is busy",
+        description: "Finish editing or wait for the current send before dispatching.",
+      });
+      return;
+    }
+    if (rightPanelMaximized && activeThreadRef) {
+      useRightPanelStore.getState().setMaximized(activeThreadRef, false);
+    }
+    if (isServerThread && activeThreadId !== null) {
+      await sendAppMessageStable(prompt);
+      toastManager.add({
+        type: "success",
+        title: meta.presetId?.startsWith("create:")
+          ? "Scaffold brief sent to chat"
+          : "Optimization sent to chat",
+        description: meta.title,
+      });
+      return;
+    }
+    const previousDraft =
+      useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.prompt ?? "";
+    const previousRef = promptRef.current;
+    promptRef.current = prompt;
+    setComposerDraftPrompt(composerDraftTarget, prompt);
+    try {
+      await onSend(undefined, "auto", "foreground");
+    } catch (error) {
+      promptRef.current = previousRef;
+      setComposerDraftPrompt(composerDraftTarget, previousDraft);
+      throw error;
+    }
+  };
+  const sendAgentGraphOptimizationStable = useStableCallback(sendAgentGraphOptimization);
   const onComposerResumeStable = useStableCallback(onResume);
   const onComposerCompactContextStable = useStableCallback(onCompactContext);
   // Read from the projection the footer renders, so the scroll below sees the new message.
@@ -3281,6 +3349,11 @@ export default function ChatView(props: ChatViewProps) {
         pendingSurfaceIds: pendingFileSurfaceIds,
         onOpenFile: openFileSurfaceStable,
         onPendingChange: handleFilePendingChangeStable,
+      }}
+      agentGraph={{
+        onSendOptimization: sendAgentGraphOptimizationStable,
+        onStageOptimization: stageAgentGraphOptimizationStable,
+        sendPending: isSendBusy || queuedRunEdit.isSaving || isResuming,
       }}
     />
   ) : null;
@@ -4034,6 +4107,7 @@ export default function ChatView(props: ChatViewProps) {
           onAddTerminal={addTerminalSurfaceStable}
           onAddDiff={addDiffSurfaceStable}
           onAddFiles={addFilesSurfaceStable}
+          onAddAgentGraph={addAgentGraphSurfaceStable}
           onAddPullRequest={addPullRequestSurfaceStable}
           onAddPullRequests={addPullRequestsSurfaceStable}
           onAddDevice={addDeviceSurfaceStable}
@@ -4042,6 +4116,7 @@ export default function ChatView(props: ChatViewProps) {
           terminalAvailable={activeProject !== null && canOperateTerminal}
           diffAvailable={isServerThread && isGitRepo}
           filesAvailable={activeProject !== null}
+          agentGraphAvailable={activeProject !== null}
           pullRequestAvailable={pullRequestSurfaceAvailable}
           pullRequestsAvailable={pullRequestsSurfaceAvailable}
           deviceAvailable={activeThreadRef !== null}

@@ -1,4 +1,10 @@
 import {
+  AGENTIC_GRAPH_METHOD,
+  AgenticGraphScanError,
+  AgenticGraphScanInput,
+  AgenticGraphSnapshot,
+} from "./deckhand/agenticGraph.ts";
+import {
   OrchestrationV2SearchThreadError,
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
@@ -1390,6 +1396,12 @@ const WsProjectsListEntriesRpc = Rpc.make(WS_METHODS.projectsListEntries, {
   error: Schema.Union([ProjectListEntriesError, EnvironmentAuthorizationError]),
 });
 
+const WsAgenticGraphScanRpc = Rpc.make(AGENTIC_GRAPH_METHOD, {
+  payload: AgenticGraphScanInput,
+  success: AgenticGraphSnapshot,
+  error: Schema.Union([AgenticGraphScanError, EnvironmentAuthorizationError]),
+});
+
 const WsProjectsListIgnoredFilesRpc = Rpc.make(WS_METHODS.projectsListIgnoredFiles, {
   payload: ProjectListIgnoredFilesInput,
   success: ProjectListIgnoredFilesResult,
@@ -2233,6 +2245,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsProjectCloneRetryRpc,
   WsSubscribeProjectClonesRpc,
   WsProjectsListEntriesRpc,
+  WsAgenticGraphScanRpc,
   WsProjectsListIgnoredFilesRpc,
   WsProjectsReadFileRpc,
   WsProjectsSearchContentsRpc,
