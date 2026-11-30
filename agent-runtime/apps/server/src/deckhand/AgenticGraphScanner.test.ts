@@ -1379,4 +1379,65 @@ export async function realLoop(client: Anthropic) {
         expect(jsxLoop?.bounded).toBe(true);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  effectIt.effect("only loads IDE-discovered skill directories and ignores all git worktrees", () =>
+    Effect.gen(function* () {
+      const root = yield* makeTempWorkspace({
+        // IDE-discovered skills (must be loaded)
+        ".agents/skills/ide-agents/SKILL.md":
+          "---\nname: ide-agents\ndescription: Standard skill\n---\n# Agents\n",
+        ".claude/skills/ide-claude/SKILL.md":
+          "---\nname: ide-claude\ndescription: Claude skill\n---\n# Claude\n",
+        ".cursor/skills/ide-cursor/SKILL.md":
+          "---\nname: ide-cursor\ndescription: Cursor skill\n---\n# Cursor\n",
+        ".github/skills/ide-copilot/SKILL.md":
+          "---\nname: ide-copilot\ndescription: Copilot skill\n---\n# Copilot\n",
+        ".windsurf/skills/ide-windsurf/SKILL.md":
+          "---\nname: ide-windsurf\ndescription: Windsurf skill\n---\n# Windsurf\n",
+        // Non-IDE app/orchestrator skills & templates (must NOT be loaded)
+        "skills/orch-runtime/SKILL.md":
+          "---\nname: orch-runtime\ndescription: App orchestrator skill\n---\n# Orch\n",
+        "apps/ai-orch/skills/triage/SKILL.md":
+          "---\nname: orch-triage\ndescription: Internal runtime skill\n---\n# Triage\n",
+        "agents/skills/internal/SKILL.md":
+          "---\nname: internal-agent-skill\ndescription: Non-dot agents dir\n---\n# Internal\n",
+        "templates/.claude/skills/starter/SKILL.md":
+          "---\nname: template-skill\ndescription: Template fixture\n---\n# Template\n",
+        "__fixtures__/.agents/skills/mock/SKILL.md":
+          "---\nname: fixture-skill\ndescription: Fixture skill\n---\n# Mock\n",
+        // Worktrees (named AND arbitrary folder with a `.git` worktree pointer file — must be completely ignored)
+        ".worktrees/wt-a/.claude/skills/from-dot-worktrees/SKILL.md":
+          "---\nname: from-dot-worktrees\n---\n# WT\n",
+        "worktrees/wt-b/.agents/skills/from-worktrees/SKILL.md":
+          "---\nname: from-worktrees\n---\n# WT\n",
+        ".claude/worktrees/wt-c/.claude/skills/from-claude-wt/SKILL.md":
+          "---\nname: from-claude-wt\n---\n# WT\n",
+        ".cinderdeck/worktrees/wt-d/AGENTS.md": "# Worktree rules\n",
+        "lanes/feature-branch/.git": "gitdir: /tmp/repo/.git/worktrees/feature-branch\n",
+        "lanes/feature-branch/.claude/skills/from-git-pointer-wt/SKILL.md":
+          "---\nname: from-git-pointer-wt\n---\n# WT\n",
+        "lanes/feature-branch/AGENTS.md": "# Should never be scanned from a linked worktree\n",
+      });
+
+      const snapshot = yield* scanWorkspaceAgenticGraph({ cwd: root });
+      const skillLabels = snapshot.nodes
+        .filter((n) => n.kind === "skill")
+        .map((n) => n.label)
+        .toSorted();
+
+      expect(skillLabels).toEqual([
+        "ide-agents",
+        "ide-claude",
+        "ide-copilot",
+        "ide-cursor",
+        "ide-windsurf",
+      ]);
+      expect(
+        snapshot.nodes.some(
+          (n) =>
+            n.filePath?.includes("worktree") || n.filePath?.startsWith("lanes/feature-branch/"),
+        ),
+      ).toBe(false);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });

@@ -34,8 +34,12 @@ const PRIORITY_DIRS = new Set([
   ".gemini",
   ".github",
   ".cinderdeck",
+  ".windsurf",
+  ".opencode",
+  ".roo",
+  ".cline",
+  ".kiro",
   ".vscode",
-  "skills",
   "agents",
   "workflows",
   "graphs",
@@ -72,6 +76,10 @@ const IGNORED_DIRS = new Set([
   "vendor",
   "worktrees",
   ".worktrees",
+  "worktree",
+  ".worktree",
+  ".git-worktrees",
+  ".wt",
   "xcframeworks",
   "Carthage",
 ]);
@@ -1639,9 +1647,22 @@ const collectWorkspaceFiles = Effect.fn("AgenticGraphScanner.collectWorkspaceFil
     const names = yield* fs
       .readDirectory(current.dir)
       .pipe(Effect.orElseSucceed(() => [] as string[]));
+    // Skip any nested git worktree checkout inside the workspace regardless of directory name.
+    if (current.depth > 0 && names.includes(".git")) {
+      const dotGitPath = path.join(current.dir, ".git");
+      const dotGitInfo = yield* fs.stat(dotGitPath).pipe(Effect.orElseSucceed(() => null));
+      if (dotGitInfo?.type === "File") {
+        const dotGitText = yield* fs
+          .readFileString(dotGitPath)
+          .pipe(Effect.orElseSucceed(() => ""));
+        if (/^\s*gitdir:\s*.*[/\\]worktrees[/\\]/im.test(dotGitText)) {
+          continue;
+        }
+      }
+    }
     const sortedNames = [...names].sort((a, b) => {
       const aPri = PRIORITY_DIRS.has(a) || ALWAYS_ON_RULE_FILENAMES.has(a) ? 0 : 1;
-      const bPri = PRIORITY_DIRS.has(b) || ALWAYS_ON_RULE_FILENAMES.has(b) ? 0 : 1;
+      const bPri = PRIORITY_DIRS.has(a) || ALWAYS_ON_RULE_FILENAMES.has(b) ? 0 : 1;
       if (aPri !== bPri) return aPri - bPri;
       return a.localeCompare(b);
     });
@@ -1655,7 +1676,7 @@ const collectWorkspaceFiles = Effect.fn("AgenticGraphScanner.collectWorkspaceFil
       if (IGNORED_DIRS.has(entryName)) continue;
       const absolutePath = path.join(current.dir, entryName);
       const relativePath = toPosixPath(path.relative(root, absolutePath), path.sep);
-      if (relativePath.includes(".claude/worktrees")) continue;
+      if (/(?:^|\/)\.?worktrees?(?:\/|$)/i.test(relativePath)) continue;
       // Enforce realPath containment so symlinks pointing outside the workspace or forming cycles are never read
       const realEntry = yield* fs.realPath(absolutePath).pipe(Effect.orElseSucceed(() => null));
       if (!realEntry) continue;
@@ -1720,14 +1741,33 @@ function classifyRuleFramework(relativePath: string, fileName: string): string {
 }
 
 function classifySkillEcosystem(relativePath: string): string {
-  if (relativePath.startsWith(".claude/") || relativePath.includes("/.claude/"))
-    return "Claude Code";
-  if (relativePath.startsWith(".cursor/") || relativePath.includes("/.cursor/")) return "Cursor";
-  if (relativePath.startsWith(".codex/") || relativePath.includes("/.codex/")) return "Codex";
-  if (relativePath.startsWith(".gemini/") || relativePath.includes("/.gemini/")) return "Gemini";
-  if (relativePath.startsWith(".agents/") || relativePath.includes("/.agents/"))
-    return "Agent Skills";
+  const lower = relativePath.toLowerCase();
+  if (/(?:^|\/)\.claude\//.test(lower)) return "Claude Code";
+  if (/(?:^|\/)\.cursor\//.test(lower)) return "Cursor";
+  if (/(?:^|\/)\.codex\//.test(lower)) return "Codex";
+  if (/(?:^|\/)\.gemini\//.test(lower)) return "Gemini";
+  if (/(?:^|\/)\.github\//.test(lower)) return "GitHub Copilot";
+  if (/(?:^|\/)\.windsurf\//.test(lower)) return "Windsurf";
+  if (/(?:^|\/)\.opencode\//.test(lower)) return "OpenCode";
+  if (/(?:^|\/)\.roo\//.test(lower)) return "Roo Code";
+  if (/(?:^|\/)\.cline\//.test(lower)) return "Cline";
+  if (/(?:^|\/)\.kiro\//.test(lower)) return "Kiro";
+  if (/(?:^|\/)\.cinderdeck\//.test(lower)) return "Cinderdeck";
+  if (/(?:^|\/)\.agents\//.test(lower)) return "Agent Skills";
   return "Agent Skills";
+}
+
+function isIdeSkillFile(file: ScannedFile): boolean {
+  if (file.name !== "SKILL.md") return false;
+  if (
+    isTestOrFixturePath(file.relativePath) ||
+    /(?:^|\/)(?:templates?|examples?|evals|samples?|bundled)\//i.test(file.relativePath)
+  ) {
+    return false;
+  }
+  return /(?:^|\/)\.(?:agents|claude|cursor|codex|gemini|github|windsurf|opencode|roo|cline|kiro|cinderdeck)\/skills\/.+\/SKILL\.md$/i.test(
+    file.relativePath,
+  );
 }
 
 function isRuleFile(file: ScannedFile): boolean {
@@ -4951,8 +4991,8 @@ export const scanWorkspaceAgenticGraph = Effect.fn("AgenticGraphScanner.scanWork
     const skillsBySlug = new Map<string, Array<{ id: string; hash: string; filePath: string }>>();
 
     for (const file of files) {
-      // 1. Skills (SKILL.md)
-      if (file.name === "SKILL.md") {
+      // 1. IDE & coding-agent skills (only standard hidden IDE skill directories)
+      if (isIdeSkillFile(file)) {
         const content = yield* safeReadText(fs, file.absolutePath);
         if (content === null) continue;
         const fm = parseFrontmatter(content);
