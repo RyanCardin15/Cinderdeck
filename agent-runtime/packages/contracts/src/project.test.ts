@@ -6,6 +6,10 @@ import { describe, expect, it } from "vite-plus/test";
 import { OrchestrationProjectShell } from "./orchestrationProject.ts";
 
 import {
+  ProjectEntry,
+  ProjectContentMatch,
+  ProjectIgnoredFile,
+  ProjectListEntriesInput,
   ProjectFaviconPath,
   ReceivedProjectIcon,
   StoredProjectIcon,
@@ -25,8 +29,47 @@ import {
 const decodeProjectCreatePayload = Schema.decodeUnknownSync(ProjectCreatePayload);
 const decodeProjectUpdatePayload = Schema.decodeUnknownSync(ProjectUpdatePayload);
 const decodeProjectMutation = Schema.decodeUnknownSync(ProjectMutation);
+const decodeProjectEntry = Schema.decodeSync(ProjectEntry);
+const decodeProjectIgnoredFile = Schema.decodeSync(ProjectIgnoredFile);
+const decodeProjectContentMatch = Schema.decodeSync(ProjectContentMatch);
 
 describe("project RPC errors", () => {
+  it("preserves exact entry, search and ignored paths on the wire", () => {
+    const roundTrip = <S extends Schema.Codec<unknown, unknown>>(schema: S, value: S["Type"]) =>
+      Schema.decodeUnknownSync(schema)(Schema.encodeSync(schema)(value));
+
+    for (const path of [" ", " report.txt", "report.txt\t", "dir /notes "]) {
+      expect(roundTrip(ProjectEntry, { path, kind: "file" }).path).toBe(path);
+      expect(roundTrip(ProjectIgnoredFile, { path, byteLength: 0 }).path).toBe(path);
+      expect(
+        roundTrip(ProjectContentMatch, {
+          path,
+          lineNumber: 1,
+          lineContent: "match",
+          matchRanges: [],
+        }).path,
+      ).toBe(path);
+      expect(
+        roundTrip(ProjectListEntriesInput, {
+          cwd: "/workspace",
+          directoryPath: path,
+        }).directoryPath,
+      ).toBe(path);
+    }
+    expect(() => decodeProjectEntry({ path: "", kind: "file" })).toThrow();
+    expect(() =>
+      decodeProjectIgnoredFile({ path: "", byteLength: 0 }),
+    ).toThrow();
+    expect(() =>
+      decodeProjectContentMatch({
+        path: "",
+        lineNumber: 1,
+        lineContent: "",
+        matchRanges: [],
+      }),
+    ).toThrow();
+  });
+
   it("keeps whitespace in file paths across the wire", () => {
     const roundTrip = <S extends Schema.Codec<unknown, unknown>>(schema: S, value: S["Type"]) =>
       Schema.decodeUnknownSync(schema)(Schema.encodeSync(schema)(value));

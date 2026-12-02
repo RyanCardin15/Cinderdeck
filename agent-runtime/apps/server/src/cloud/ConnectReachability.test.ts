@@ -2,7 +2,10 @@
 import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
 
-import { T3_CONNECT_TROUBLESHOOTING_SECTIONS } from "@cinderdeck/contracts";
+import {
+  CINDERDECK_CONNECT_TROUBLESHOOTING_SECTIONS,
+  cinderdeckConnectTroubleshootingUrl,
+} from "@cinderdeck/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
@@ -464,8 +467,14 @@ describe("Cinderdeck Connect troubleshooting links", () => {
           .replace(/ /g, "-"),
       ),
     );
-    for (const section of T3_CONNECT_TROUBLESHOOTING_SECTIONS) {
+    for (const section of CINDERDECK_CONNECT_TROUBLESHOOTING_SECTIONS) {
       expect(anchors, section).toContain(section);
+      const helpUrl = new URL(cinderdeckConnectTroubleshootingUrl(section));
+      const repositoryPath = helpUrl.pathname.split("/blob/main/")[1];
+      expect(repositoryPath).toBeDefined();
+      const linkedGuide = new URL(repositoryPath!, new URL("../../../../../", import.meta.url));
+      expect(NodeFS.readFileSync(linkedGuide, "utf8")).toBe(guide);
+      expect(helpUrl.hash).toBe(`#${section}`);
     }
   });
 });

@@ -150,6 +150,15 @@ describe("resolveSearchUrlTemplate", () => {
 
 describe("normalizePreviewUrl", () => {
   it.each([
+    ["0.0.0.0.:44605/health", "http://0.0.0.0:44605/health"],
+    ["0.0.0.0?debug=1", "http://0.0.0.0/?debug=1"],
+    ["[::]#health", "http://[::]/#health"],
+    ["[::0]:443/health", "http://[::]:443/health"],
+  ])("infers http for wildcard address %s", (input, expected) => {
+    expect(normalizePreviewUrl(input)).toBe(expected);
+  });
+
+  it.each([
     ["127.0.0.2:3000/path", "http://127.0.0.2:3000/path"],
     ["127.255.255.254:443/path", "http://127.255.255.254:443/path"],
     ["0x7f.0.0.2:3000", "http://127.0.0.2:3000/"],

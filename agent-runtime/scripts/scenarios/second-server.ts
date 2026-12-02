@@ -8,10 +8,10 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Path from "effect/Path";
 
-import { APP_DIR, T3_HOME } from "../e2e.config.ts";
+import { APP_DIR, CINDERDECK_HOME } from "../e2e.config.ts";
 import { prepareHome, start } from "./start-app.ts";
 
-export const SECOND_HOME = `${T3_HOME}-second-environment`;
+export const SECOND_HOME = `${CINDERDECK_HOME}-second-environment`;
 
 /** A second server on its own Cinderdeck home, running until interrupted. `--dev-url` admits the web
  * origin through CORS and registers the replay agent; `paired` gets the Add environment input. */

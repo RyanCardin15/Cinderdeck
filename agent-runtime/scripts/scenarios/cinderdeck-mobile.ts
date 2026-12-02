@@ -7,7 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
-import { APP_DIR, MOBILE, MOBILE_T3_HOME } from "../e2e.config.ts";
+import { APP_DIR, MOBILE, MOBILE_CINDERDECK_HOME } from "../e2e.config.ts";
 import { run, ScenarioError } from "./shell.ts";
 import { makeState, runPromise, type CinderdeckState } from "./cinderdeck.ts";
 
@@ -46,7 +46,7 @@ let paired = false;
 
 export const test = base.extend<{ cinderdeck: MobileT3 }>({
   cinderdeck: async ({ device, screen }, use) => {
-    const { state, cli, cleanup } = makeState(MOBILE_T3_HOME, {
+    const { state, cli, cleanup } = makeState(MOBILE_CINDERDECK_HOME, {
       T3CODE_PORT: String(MOBILE.serverPort),
     });
     const pairingUrl = Effect.gen(function* () {

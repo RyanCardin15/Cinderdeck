@@ -508,22 +508,22 @@ export function formatConnectReachable(
  * Sections of docs/user/cinderdeck-connect-troubleshooting.md. Each is the GitHub anchor of a
  * heading there; the test fails when a heading is renamed without updating this list.
  */
-export const T3_CONNECT_TROUBLESHOOTING_SECTIONS = [
+export const CINDERDECK_CONNECT_TROUBLESHOOTING_SECTIONS = [
   "the-hosts-tunnel-is-offline",
   "port-7844-is-blocked-on-the-host",
-  "the-tunnel-works-but-t3-code-does-not-answer",
-  "the-t3-connect-address-does-not-resolve-or-answer",
-  "this-device-cant-reach-t3-connect",
+  "the-tunnel-works-but-cinderdeck-does-not-answer",
+  "the-cinderdeck-connect-address-does-not-resolve-or-answer",
+  "this-device-cant-reach-cinderdeck-connect",
   "sign-in-account-or-link-problems",
   "the-clock-is-off",
-  "the-host-runs-an-older-t3-code",
-  "t3-connect-returned-an-error",
+  "the-host-runs-an-older-cinderdeck",
+  "cinderdeck-connect-returned-an-error",
 ] as const;
-export type CinderdeckConnectTroubleshootingSection = (typeof T3_CONNECT_TROUBLESHOOTING_SECTIONS)[number];
+export type CinderdeckConnectTroubleshootingSection = (typeof CINDERDECK_CONNECT_TROUBLESHOOTING_SECTIONS)[number];
 
 /** Clients, the CLI, and server logs link here as "More info". */
 export function cinderdeckConnectTroubleshootingUrl(section: CinderdeckConnectTroubleshootingSection): string {
-  return `https://github.com/RyanCardin15/Cinderdeck/blob/main/docs/user/cinderdeck-connect-troubleshooting.md#${section}`;
+  return `https://github.com/RyanCardin15/Cinderdeck/blob/main/agent-runtime/docs/user/cinderdeck-connect-troubleshooting.md#${section}`;
 }
 
 const REACHABILITY_SECTION = {
@@ -532,10 +532,10 @@ const REACHABILITY_SECTION = {
   connector_not_ready: "the-hosts-tunnel-is-offline",
   no_connector: "the-hosts-tunnel-is-offline",
   edge_unreachable: "port-7844-is-blocked-on-the-host",
-  origin_unreachable: "the-tunnel-works-but-t3-code-does-not-answer",
-  unexpected_response: "the-tunnel-works-but-t3-code-does-not-answer",
-  dns_failed: "the-t3-connect-address-does-not-resolve-or-answer",
-  timeout: "the-t3-connect-address-does-not-resolve-or-answer",
+  origin_unreachable: "the-tunnel-works-but-cinderdeck-does-not-answer",
+  unexpected_response: "the-tunnel-works-but-cinderdeck-does-not-answer",
+  dns_failed: "the-cinderdeck-connect-address-does-not-resolve-or-answer",
+  timeout: "the-cinderdeck-connect-address-does-not-resolve-or-answer",
 } satisfies Record<EnvironmentConnectReachabilityCause, CinderdeckConnectTroubleshootingSection>;
 
 export function connectReachabilityHelpUrl(cause: EnvironmentConnectReachabilityCause): string {

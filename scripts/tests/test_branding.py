@@ -119,6 +119,37 @@ class BrandingTests(unittest.TestCase):
             self.assertTrue(branding.violations("resources/strings.xml", content), content)
         self.assertEqual(branding.violations("resources/app.config.ts", 'scheme: "t3-code-nightly"'), [])
 
+    def test_html_product_titles_cannot_borrow_legacy_scheme_exceptions(self):
+        for tag in ("title", "h1", "h2"):
+            for name in ("t3-code", "t3code-dev", "t3_code-nightly"):
+                content = f'<{tag} class="heading">\n {name}\n</{tag}>'
+                self.assertTrue(branding.violations("resources/index.html", content), content)
+            self.assertEqual(branding.violations("resources/index.html", f"<{tag}>Cinderdeck</{tag}>"), [])
+        self.assertEqual(branding.violations("resources/index.html", '<a href="t3code://thread/1">Open thread</a>'), [])
+
+    def test_uppercase_helper_declarations_use_owned_branding(self):
+        for declaration in (
+            "const T3_MCP_TOOLS = {};",
+            "const CODEX_DIRECT_ONLY_T3_TOOLS = [];",
+            'export const T3_CHAT_THEME_ID = "t3-chat";',
+            'const T3_MCP_URL_ENV = "T3_MCP_URL";',
+            "export const MOBILE_T3_HOME = resolved.home;",
+        ):
+            self.assertTrue(branding.violations("agent-runtime/packages/shared/src/helper.ts", declaration), declaration)
+        self.assertEqual(branding.violations("agent-runtime/packages/shared/src/helper.ts", 'const CINDERDECK_MCP_URL_ENV = "T3_MCP_URL";'), [])
+        fixture = "agent-runtime/apps/server/src/orchestration-v2/testkit/fixtures/simple/protocol.ts"
+        self.assertEqual(branding.violations(fixture, "const T3_MCP_TOOLS = {};"), [])
+
+    def test_help_links_do_not_borrow_legacy_scheme_exceptions(self):
+        for value in (
+            '"the-tunnel-works-but-t3-code-does-not-answer"',
+            '"this-device-cant-reach-t3-connect"',
+            '"t3-connect-returned-an-error"',
+            '"https://example.com/guide#the-t3-connect-address-does-not-resolve"',
+        ):
+            self.assertTrue(branding.violations("agent-runtime/packages/contracts/src/environmentHttp.ts", value), value)
+        self.assertEqual(branding.violations("resources/app.config.ts", 'scheme: "t3-code"'), [])
+
     def test_rejects_product_labels_urls_and_package_identity(self):
         for value in ('<h1>T3 Code</h1>', '<strong>T3</strong>', '"T3Code"', '"@t3tools/web"', '"https://app.t3.codes"'):
             self.assertTrue(branding.violations("agent-runtime/apps/web/src/NewPanel.tsx", value), value)

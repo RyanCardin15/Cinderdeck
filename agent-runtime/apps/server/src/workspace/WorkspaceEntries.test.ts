@@ -8,6 +8,8 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import * as Schema from "effect/Schema";
+import { ProjectListEntriesInput, ProjectListEntriesResult } from "@cinderdeck/contracts";
 import { vi } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
@@ -32,6 +34,9 @@ const layerTest = Layer.empty.pipe(
   ),
   Layer.provideMerge(NodeServices.layer),
 );
+
+const decodeProjectListEntriesInput = Schema.decodeUnknownEffect(ProjectListEntriesInput);
+const encodeProjectListEntriesResult = Schema.encodeEffect(ProjectListEntriesResult);
 
 const makeTempDir = Effect.fn(function* (opts?: { prefix?: string; git?: boolean }) {
   const fileSystem = yield* FileSystem.FileSystem;
@@ -150,6 +155,21 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
           entries: [],
           truncated: false,
         });
+      }),
+    );
+
+    it.effect("keeps trailing spaces in listed paths on the wire", () =>
+      Effect.gen(function* () {
+        if ((yield* HostProcess.Platform) === "win32") return;
+        const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
+        const cwd = yield* makeTempDir({ prefix: "cinderdeck-workspace-list-padded-" });
+        yield* writeTextFile(cwd, "dir /notes ", "x");
+
+        const input = yield* decodeProjectListEntriesInput({ cwd, directoryPath: "dir " });
+        const listed = yield* workspaceEntries.list(input);
+        const encoded = yield* encodeProjectListEntriesResult(listed);
+
+        expect(encoded.entries.map((entry) => entry.path)).toEqual(["dir /notes "]);
       }),
     );
 
