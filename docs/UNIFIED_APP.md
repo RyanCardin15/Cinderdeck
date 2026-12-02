@@ -63,6 +63,8 @@ The November 26 selected fixes preserve whole Unicode characters after terminal 
 
 The November 29 selected fixes preserve command output after interrupted or cancelled terminal escapes, recognize plan headings after a leading byte-order mark, keep whole Unicode characters in truncated local traces, and preserve significant whitespace in review-comment and file-mention paths across desktop and companion serialization. Branding validation rejects upstream display names with channel suffixes as well as the base name. The ledger records the exact ports and pending inventory; the full-source baseline remains unchanged.
 
+The December 2 selected fixes preserve exact filenames in directory listings, search results and ignored-file metadata across the desktop/companion wire; infer HTTP for canonical wildcard preview addresses; reject lone commas in lenient JSON; and preserve Codex citation, follow-up and artifact offsets after a leading byte-order mark. HTML product titles and headings now receive the same strict branding checks as other display names. These are selected ports with the full-source baseline unchanged; the ledger records exact incorporated and pending revisions.
+
 ## Icon verification
 
 The runtime's three Icon Composer documents use the native Cinderdeck artwork in `assets/cinderdeck-icon.png`. Repository validation rejects different source artwork, additional hidden graphic files, and document layers that do not reference that artwork. The icon exporter checks all 42 generated assets, including macOS renditions and the canonical production copies.

@@ -30,6 +30,11 @@ ANDROID_DISPLAY_IDENTITY = re.compile(
     r"t3(?:[-_ ]?code)?(?:[-_][a-z0-9]+)*\s*</string>",
     re.I,
 )
+# Product titles and headings are display text even when legacy scheme tokens match.
+HTML_DISPLAY_IDENTITY = re.compile(
+    r"<(title|h[1-6])\b[^>]*>\s*t3(?:[-_ ]?code)?(?:[-_][a-z0-9]+)*\s*</\1\s*>",
+    re.I,
+)
 # Exact native registration names and wrappers outside their ABI source folders.
 NATIVE_REFERENCES = re.compile(r"\b(?:t3_highlights_[a-z_]+|HybridT3Highlights|HybridT3HighlightsSpec|T3Highlights|T3HighlightsNative|T3HighlightsNativeAutolinking|T3HighlightsPackage|T3SourceText|T3SourceTextCls|T3SourceTextComponentDescriptor|T3SourceTextComponentName|T3SourceTextEllipsizeMode|T3SourceTextEventEmitter|T3SourceTextManager|T3SourceTextNativeComponent|T3SourceTextNativeComponent_h|T3SourceTextOutsideTapCoordinator|T3SourceTextOutsideTapCoordinatorForWindow|T3SourceTextOutsideTapCoordinatorKey|T3SourceTextOutsideTapTarget|T3SourceTextProps|T3SourceTextRun|T3SourceTextRunCls|T3SourceTextRunComponentDescriptor|T3SourceTextRunComponentName|T3SourceTextRunEventEmitter|T3SourceTextRunFontStyle|T3SourceTextRunFontWeight|T3SourceTextRunManager|T3SourceTextRunNativeComponent|T3SourceTextRunNativeComponent_h|T3SourceTextRunProps|T3SourceTextRunShadowNode|T3SourceTextRunSpec_registerComponentDescriptorsFromCodegen|T3SourceTextRunState|T3SourceTextRunTextAlign|T3SourceTextRunTextDecorationLine|T3SourceTextRunTextDecorationStyle|T3SourceTextShadowNode|T3SourceTextSpec|T3SourceTextSpec_registerComponentDescriptorsFromCodegen|T3SourceTextStateReal|T3SourceTextView|T3VoiceTranscription|T3VoiceTranscriptionModule|T3WebSocket|T3WebSocketModule|T3ChipIcons|T3AgentNotifications|T3ComposerEditor|T3KeyboardCommands|T3NativeControls|T3NativeFilePresentation|T3NativePresentation|T3NativeVideoPresentation|T3ReviewDiffSurface|T3ReviewDiffView|T3SelectableMarkdownText|T3ShowcaseReadyScene|T3ShowcaseScene|T3TerminalNative|T3TerminalSurface|T3WidgetExpiry)\b")
 # These are data and API identifiers, never product labels. Limit exceptions to tokens,
@@ -298,7 +303,7 @@ def exemption(path: str, line: str) -> str | None:
 
 def violations(path: str, content: str) -> list[tuple[int, str]]:
     findings = []
-    patterns = (DISPLAY_IDENTITY, PLIST_DISPLAY_IDENTITY, ANDROID_DISPLAY_IDENTITY)
+    patterns = (DISPLAY_IDENTITY, PLIST_DISPLAY_IDENTITY, ANDROID_DISPLAY_IDENTITY, HTML_DISPLAY_IDENTITY)
     matches = sorted((match for pattern in patterns for match in pattern.finditer(content)), key=lambda match: match.start())
     for match in matches:
         number = content.count("\n", 0, match.start()) + 1

@@ -1,7 +1,7 @@
 import type { BrowserSearchEngine } from "@cinderdeck/contracts";
 import * as Schema from "effect/Schema";
 
-import { isLocalLoopbackHost } from "./hostClassification.ts";
+import { isLocalLoopbackHost, isWildcardHost } from "./hostClassification.ts";
 
 const TAB_ID_PREFIX = "tab_";
 let nextPreviewTabSequence = 0;
@@ -215,7 +215,11 @@ export function normalizePreviewUrl(rawUrl: string): string {
     });
   }
   // Re-parse rather than swap the protocol so an explicit :443 survives as a non-default HTTP port.
-  if (!hasExplicitScheme && !useHttp && isLocalLoopbackHost(parsed.hostname)) {
+  if (
+    !hasExplicitScheme &&
+    !useHttp &&
+    (isLocalLoopbackHost(parsed.hostname) || isWildcardHost(parsed.hostname))
+  ) {
     return new URL(`http://${trimmed}`).href;
   }
   return parsed.href;
