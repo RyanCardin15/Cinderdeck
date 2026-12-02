@@ -10,7 +10,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
 
-import { APP_DIR, T3_HOME } from "../e2e.config.ts";
+import { APP_DIR, CINDERDECK_HOME } from "../e2e.config.ts";
 import { run } from "./shell.ts";
 
 export interface CinderdeckState {
@@ -135,7 +135,7 @@ export function makeState(home: string, env: NodeJS.ProcessEnv = {}) {
 const readPairingPath = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  return yield* fs.readFileString(path.join(T3_HOME, "pairing-path"));
+  return yield* fs.readFileString(path.join(CINDERDECK_HOME, "pairing-path"));
 });
 
 /** The id every thread link starts with, asked of the server the app talks to. */
@@ -151,7 +151,7 @@ const environmentId = (baseUrl: string) =>
 
 export const test = base.extend<{ cinderdeck: Cinderdeck }>({
   cinderdeck: async ({ app, browser }, use) => {
-    const { state, cleanup } = makeState(T3_HOME);
+    const { state, cleanup } = makeState(CINDERDECK_HOME);
     await use({
       ...state,
       open: async (target = "/") => {

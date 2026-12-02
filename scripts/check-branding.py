@@ -12,6 +12,11 @@ ROOT = Path(__file__).resolve().parent.parent
 BRAND = re.compile(r"\bt3dotgg\b|\bt3chat\b|\bt3code\b|\bT3\s+Code\b|\bT3Code\b|[>\"\x27]T3[<\"\x27]|\bt3\s+(?:serve|connect|pair|service|update|app|project)\b|@t3tools/|\bcom\.t3tools\b|\b(?:[\w-]+\.)*t3\.(?:codes|gg)\b|\bpingdotgg/t3code\b", re.I)
 BARE_BRAND = re.compile(r"\bT3\b", re.I)
 INTERNAL_BRAND = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*T3ProjectFile[A-Za-z0-9_]*\b|\bT3_PROJECT_FILE_[A-Z0-9_]+\b|\bT3_CODE_[A-Z][A-Z0-9_]*\b|\b(?:T3|t3)[A-Z][a-z][A-Za-z0-9_]*\b|\bt3_[a-z0-9_]+\b")
+UPPERCASE_DECLARATION_BRAND = re.compile(r"\b(?:const|let|var|function|class)\s+[A-Z0-9_]*T3_[A-Z0-9_]+\b")
+HELP_LINK_BRAND = re.compile(
+    r"#[a-z0-9-]*t3-(?:code|connect)[a-z0-9-]*|[\"'][a-z0-9-]+-t3-(?:code|connect)[a-z0-9-]*|[\"']t3-connect-returned-an-error",
+    re.I,
+)
 TEMPORARY_BRAND = re.compile(r"(?:\bprefix\s*:\s*|\btmpdir\(\)\s*,\s*)[\"'`]\.?t3-", re.I)
 # Display identities cannot borrow exceptions for legacy schemes and storage prefixes.
 DISPLAY_IDENTITY = re.compile(
@@ -246,7 +251,7 @@ COMPATIBILITY_LINES = {
     ('agent-runtime/apps/web/src/themePalette.ts', '"t3-iris": IRIS_THEME_ID,'): 'historical theme and icon names',
     ('agent-runtime/apps/web/src/themePalette.ts', '"t3-ocean": OCEAN_THEME_ID,'): 'historical theme and icon names',
     ('agent-runtime/apps/web/src/themePalette.ts', '// Earlier builds shipped every maintainer theme under a t3- prefix; only the'): 'historical theme and icon names',
-    ('agent-runtime/apps/web/src/themePalette.ts', 'const LEGACY_T3_CHAT_DARK_THEME_ID = "t3-chat-dark";'): 'historical theme and icon names',
+    ('agent-runtime/apps/web/src/themePalette.ts', 'const LEGACY_CINDERDECK_CHAT_DARK_THEME_ID = "t3-chat-dark";'): 'historical theme and icon names',
     ('agent-runtime/apps/web/src/themePalette.ts', 'export const CINDERDECK_CHAT_THEME_ID = "t3-chat" as const;'): 'historical theme and icon names',
     ('agent-runtime/packages/contracts/src/resourceTelemetry.ts', '"unknown-t3",'): 'telemetry wire discriminator',
     ('agent-runtime/packages/shared/src/cinderdeckMcpToolPresentation.ts', '/^(?:mcp[-_]{1,2})?(?:cinderdeck(?:[-_ ]code)?|deckhand|t3[-_ ]?code)(?:__|[-_.:/ ])(?<tool>.+)$/i.exec('): 'historical MCP server aliases',
@@ -315,6 +320,9 @@ def violations(path: str, content: str) -> list[tuple[int, str]]:
         if "t3" not in line.lower():
             continue
         if exemption(path, line):
+            continue
+        if UPPERCASE_DECLARATION_BRAND.search(line) or HELP_LINK_BRAND.search(line):
+            findings.append((number, line.strip()))
             continue
         # Disposable directory names are not stored/wire identifiers. Check them
         # before removing compatibility tokens used elsewhere in the same file.

@@ -15,7 +15,7 @@ import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } fr
 import { RpcClient, RpcSerialization } from "effect/rpc";
 import { Socket } from "effect/socket";
 
-import { T3_HOME } from "../e2e.config.ts";
+import { CINDERDECK_HOME } from "../e2e.config.ts";
 import { SECOND_HOME, startSecondServer } from "./second-server.ts";
 import { makeState, runPromise, test, WEB } from "./cinderdeck.ts";
 
@@ -74,7 +74,7 @@ const linkEnvironments = Effect.fn("scenario.linkEnvironments")(function* (
   primaryOrigin: string,
   secondOrigin: string,
 ) {
-  const primary = yield* rpcClient(T3_HOME, primaryOrigin);
+  const primary = yield* rpcClient(CINDERDECK_HOME, primaryOrigin);
   const second = yield* rpcClient(SECOND_HOME, secondOrigin);
   for (const client of [primary, second]) {
     yield* client["server.updateSettings"]({ patch: { linkedEnvironmentsEnabled: true } });

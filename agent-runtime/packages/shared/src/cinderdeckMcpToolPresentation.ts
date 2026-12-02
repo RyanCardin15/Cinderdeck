@@ -90,7 +90,7 @@ function tool(
 }
 
 // Codex registers "t3-code-direct" for Cinderdeck tools kept out of Code Mode.
-const T3_MCP_SERVER_ALIASES = new Set([
+const CINDERDECK_MCP_SERVER_ALIASES = new Set([
   "t3-code",
   "t3_code",
   "t3code",
@@ -104,7 +104,7 @@ const T3_MCP_SERVER_ALIASES = new Set([
   "t3_code_direct",
 ]);
 
-const T3_MCP_TOOLS: Readonly<Record<string, CinderdeckMcpToolDefinition>> = {
+const CINDERDECK_MCP_TOOLS: Readonly<Record<string, CinderdeckMcpToolDefinition>> = {
   link_pull_request: tool(
     ["Link", "Linking", "Linked", "a pull request"],
     "link-pr",
@@ -389,7 +389,7 @@ const T3_MCP_TOOLS: Readonly<Record<string, CinderdeckMcpToolDefinition>> = {
   send_to_user: tool(["Send", "Sending", "Sent", "a message"], "send-to-user"),
 };
 
-export const T3_MCP_TOOL_NAMES: ReadonlySet<string> = new Set(Object.keys(T3_MCP_TOOLS));
+export const CINDERDECK_MCP_TOOL_NAMES: ReadonlySet<string> = new Set(Object.keys(CINDERDECK_MCP_TOOLS));
 
 function normalizeT3McpToolLabel(value: string): string {
   return value.replace(/\s+(?:complete|completed)\s*$/i, "").trim();
@@ -419,7 +419,7 @@ function parseT3McpToolName(value: string): string | null {
     const { server, tool } = mcpMatch.groups;
     return server !== undefined &&
       tool !== undefined &&
-      T3_MCP_SERVER_ALIASES.has(server.toLowerCase())
+      CINDERDECK_MCP_SERVER_ALIASES.has(server.toLowerCase())
       ? tool
       : null;
   }
@@ -437,11 +437,11 @@ function parseT3McpToolName(value: string): string | null {
       label,
     );
   const candidate = prefixed?.groups?.tool ?? label;
-  if (Object.hasOwn(T3_MCP_TOOLS, candidate)) return candidate;
+  if (Object.hasOwn(CINDERDECK_MCP_TOOLS, candidate)) return candidate;
   // OpenCode 2 thread prefixes can contain underscores; choose the longest known tool-name suffix.
   if (!/^(?:t3-code|cinderdeck-code|cinderdeck|deckhand)-/i.test(label)) return null;
   let longest: string | null = null;
-  for (const tool of Object.keys(T3_MCP_TOOLS)) {
+  for (const tool of Object.keys(CINDERDECK_MCP_TOOLS)) {
     if (label.endsWith(`_${tool}`) && tool.length > (longest?.length ?? 0)) longest = tool;
   }
   return longest;
@@ -449,7 +449,7 @@ function parseT3McpToolName(value: string): string | null {
 
 export function resolveT3McpToolId(toolName: string | null | undefined): string | null {
   const name = toolName == null ? null : resolveT3McpToolName(toolName);
-  return name !== null && Object.hasOwn(T3_MCP_TOOLS, name) ? name : null;
+  return name !== null && Object.hasOwn(CINDERDECK_MCP_TOOLS, name) ? name : null;
 }
 
 type SummaryInput = Readonly<Record<string, unknown>>;
@@ -474,12 +474,12 @@ export function resolveT3McpToolDefinition(
   input?: unknown,
 ): CinderdeckMcpToolDefinition | null {
   const name = toolName == null ? null : resolveT3McpToolName(toolName);
-  if (name === null || !Object.hasOwn(T3_MCP_TOOLS, name)) return null;
+  if (name === null || !Object.hasOwn(CINDERDECK_MCP_TOOLS, name)) return null;
   const action = asSummaryInput(input)?.action;
   const actionTool = typeof action === "string" ? ACTION_TOOLS[name]?.(action) : undefined;
-  return actionTool !== undefined && Object.hasOwn(T3_MCP_TOOLS, actionTool)
-    ? T3_MCP_TOOLS[actionTool]!
-    : T3_MCP_TOOLS[name]!;
+  return actionTool !== undefined && Object.hasOwn(CINDERDECK_MCP_TOOLS, actionTool)
+    ? CINDERDECK_MCP_TOOLS[actionTool]!
+    : CINDERDECK_MCP_TOOLS[name]!;
 }
 
 /** Tools whose summary depends on which fields a call sets. */
