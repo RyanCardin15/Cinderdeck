@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parent.parent
 BRAND = re.compile(r"\bt3dotgg\b|\bt3chat\b|\bt3code\b|\bT3\s+Code\b|\bT3Code\b|[>\"\x27]T3[<\"\x27]|\bt3\s+(?:serve|connect|pair|service|update|app|project)\b|@t3tools/|\bcom\.t3tools\b|\b(?:[\w-]+\.)*t3\.(?:codes|gg)\b|\bpingdotgg/t3code\b", re.I)
 BARE_BRAND = re.compile(r"\bT3\b", re.I)
 INTERNAL_BRAND = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*T3ProjectFile[A-Za-z0-9_]*\b|\bT3_PROJECT_FILE_[A-Z0-9_]+\b|\bT3_CODE_[A-Z][A-Z0-9_]*\b|\b(?:T3|t3)[A-Z][a-z][A-Za-z0-9_]*\b|\bt3_[a-z0-9_]+\b")
-UPPERCASE_DECLARATION_BRAND = re.compile(r"\b(?:const|let|var|function|class)\s+[A-Z0-9_]*T3_[A-Z0-9_]+\b")
+UPPERCASE_DECLARATION_BRAND = re.compile(r"\b(?:const|let|var|function|class|type|interface|enum)\s+[A-Z0-9_]*T3_[A-Z0-9_]+\b")
 HELP_LINK_BRAND = re.compile(
     r"#[a-z0-9-]*t3-(?:code|connect)[a-z0-9-]*|[\"'][a-z0-9-]+-t3-(?:code|connect)[a-z0-9-]*|[\"']t3-connect-returned-an-error",
     re.I,
@@ -315,13 +315,19 @@ def violations(path: str, content: str) -> list[tuple[int, str]]:
         line = content.splitlines()[number - 1]
         if not exemption(path, line):
             findings.append((number, "removable upstream application display identity"))
+    # A declaration can wrap before its name; scan it before splitting into lines.
+    for match in UPPERCASE_DECLARATION_BRAND.finditer(content):
+        number = content.count("\n", 0, match.start()) + 1
+        line = content.splitlines()[number - 1]
+        if not exemption(path, line):
+            findings.append((number, "removable upstream helper declaration"))
     lines = content.splitlines()
     for number, line in enumerate(lines, 1):
         if "t3" not in line.lower():
             continue
         if exemption(path, line):
             continue
-        if UPPERCASE_DECLARATION_BRAND.search(line) or HELP_LINK_BRAND.search(line):
+        if HELP_LINK_BRAND.search(line):
             findings.append((number, line.strip()))
             continue
         # Disposable directory names are not stored/wire identifiers. Check them
