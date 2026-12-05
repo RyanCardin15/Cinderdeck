@@ -61,6 +61,15 @@ class BrandingTests(unittest.TestCase):
             "agent-runtime/packages/provider-core/src/new.ts",
             'const T3_CODE_NEW_FEATURE = process.env.T3_ACP_MCP_NODE;'))
 
+    def test_wrapped_and_typed_helper_declarations_are_detected(self):
+        path = "agent-runtime/apps/web/src/new.ts"
+        for declaration in ("const", "let", "var", "function", "class", "type", "interface", "enum"):
+            for separator in (" ", "\n  "):
+                content = f'export {declaration}{separator}T3_NEW_HELPER'
+                self.assertTrue(branding.violations(path, content), content)
+                self.assertEqual(branding.violations(path, content.replace("T3_NEW_HELPER", "CINDERDECK_NEW_HELPER")), [])
+        self.assertEqual(branding.violations(path, 'const value = process.env.T3_ACP_MCP_NODE;'), [])
+
     def test_display_identity_cannot_use_compatibility_exceptions(self):
         for value in (
             'productName: "t3-code"',
