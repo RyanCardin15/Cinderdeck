@@ -7,9 +7,9 @@ import {
   TextGeneratorError,
   type TextGeneratorModel,
   textGeneratorForSelection,
-} from "@cinderdeck/contracts";
-import * as TextGenerationOperations from "@cinderdeck/provider-core/server/textGenerationOperations";
-import * as SecretResolver from "@cinderdeck/secret-provider-core/server/SecretResolver";
+} from "@t3tools/contracts";
+import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
+import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
@@ -39,7 +39,7 @@ export class TextGenerators extends Context.Service<
       input: ListTextGeneratorModelsInput,
     ) => Effect.Effect<ListTextGeneratorModelsResult, TextGeneratorError>;
   }
->()("@cinderdeck/server/textGeneration/TextGenerators") {}
+>()("t3/textGeneration/TextGenerators") {}
 
 interface CachedModels {
   readonly config: TextGeneratorConfig;
@@ -134,7 +134,11 @@ export const make = Effect.gen(function* () {
         input.config === undefined
           ? saved
           : input.config.apiKey === SECRET_REDACTED
-            ? { ...input.config, apiKey: saved?.apiKey ?? "" }
+            ? // The saved key goes only to the endpoint it was saved for.
+              {
+                ...input.config,
+                apiKey: saved?.baseUrl === input.config.baseUrl ? saved.apiKey : "",
+              }
             : input.config;
       if (config === undefined) {
         return yield* new TextGeneratorRequestError({

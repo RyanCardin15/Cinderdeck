@@ -5,9 +5,9 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 
-import { CINDERDECK_HOME } from "../e2e.config.ts";
+import { T3_HOME } from "../e2e.config.ts";
 import { ScenarioError } from "./shell.ts";
-import { makeState, runPromise, test, WEB } from "./cinderdeck.ts";
+import { makeState, runPromise, test, WEB } from "./t3.ts";
 
 const SettingsJson = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown));
 const decodeSettings = Schema.decodeEffect(SettingsJson);
@@ -16,7 +16,7 @@ const encodeSettings = Schema.encodeEffect(SettingsJson);
 // A token from `auth session issue` acts at most in approval-required mode, so the thread must too.
 const approvalRequiredThreads = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
-  const settingsPath = (yield* Path.Path).join(CINDERDECK_HOME, "userdata/settings.json");
+  const settingsPath = (yield* Path.Path).join(T3_HOME, "userdata/settings.json");
   const original = yield* fs.readFileString(settingsPath);
   const settings = yield* decodeSettings(original);
   return {
@@ -36,7 +36,7 @@ const archiveOverMcp = Effect.fn("scenario.archiveOverMcp")(function* (
   baseUrl: string,
   threadId: string,
 ) {
-  const { cli } = makeState(CINDERDECK_HOME);
+  const { cli } = makeState(T3_HOME);
   const { stdout } = yield* cli([
     "auth",
     "session",
@@ -92,13 +92,13 @@ const archiveOverMcp = Effect.fn("scenario.archiveOverMcp")(function* (
 test(
   "Settings Archived lists a thread archived elsewhere while it is open",
   WEB,
-  async ({ cinderdeck, app, screen }) => {
+  async ({ t3, app, screen }) => {
     const settings = await runPromise(approvalRequiredThreads);
     try {
       await runPromise(settings.apply);
-      const project = await cinderdeck.project("demo");
-      const thread = await cinderdeck.thread({ project, title: "Archived elsewhere", messages: ["first"] });
-      await cinderdeck.open("/settings/archived");
+      const project = await t3.project("demo");
+      const thread = await t3.thread({ project, title: "Archived elsewhere", messages: ["first"] });
+      await t3.open("/settings/archived");
       await expect(screen.getByText("No archived threads")).toBeVisible();
 
       await runPromise(archiveOverMcp(app.baseUrl ?? "", thread.threadId));

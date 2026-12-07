@@ -6,31 +6,32 @@ import {
   ProviderSessionId,
   ThreadId,
   type ProviderReplayTranscript,
-} from "@cinderdeck/contracts";
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as UrlParams from "effect/http/UrlParams";
 
-import * as OpenCode2Client from "@cinderdeck/provider-opencode/server/v2/OpenCode2Client";
-import * as OpenCode2Server from "@cinderdeck/provider-opencode/server/v2/OpenCode2Server";
-import * as IdAllocator from "@cinderdeck/provider-core/server/IdAllocator";
-import * as ProviderHost from "@cinderdeck/provider-core/server/ProviderHost";
+import * as OpenCode2Client from "@t3tools/provider-opencode/server/v2/OpenCode2Client";
+import * as OpenCode2Server from "@t3tools/provider-opencode/server/v2/OpenCode2Server";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import * as ProviderAdapterRegistry from "../ProviderAdapterRegistry.ts";
-import type { ProviderReplayGate } from "@cinderdeck/provider-testing/replayGate";
+import type { ProviderReplayGate } from "@t3tools/provider-testing/replayGate";
 import type { OrchestratorV2ProviderReplayHarness } from "../testkit/ProviderReplayHarness.ts";
-import * as TestProviderHost from "@cinderdeck/provider-testing/TestProviderHost";
-import { OPENCODE_PROVIDER } from "@cinderdeck/provider-opencode/testing";
+import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
+import { OPENCODE_PROVIDER } from "@t3tools/provider-opencode/testing";
 import {
   OpenCodeReplayController,
   OpenCodeReplayTranscriptDecodeError,
 } from "./OpenCodeAdapterV2.testkit.ts";
-import * as OpenCode2Adapter from "@cinderdeck/provider-opencode/server/v2/adapter";
+import * as OpenCode2Adapter from "@t3tools/provider-opencode/server/v2/adapter";
 
 export const OPENCODE2_HTTP_PROTOCOL = "opencode2-http.sse" as const;
 const BASE_URL = "http://opencode2.replay";
@@ -130,6 +131,11 @@ const operationOf = (
       return { type: "session.inbox.cancel", input: { ...input, inboxID } };
     }
     if (method === "GET" && rest === "/message") return { type: "message.list", input };
+    const message = /^\/message\/([^/]+)$/.exec(rest);
+    if (method === "GET" && message !== null) {
+      const messageID = decodeURIComponent(message[1] ?? "");
+      return { type: "session.message.get", input: { ...input, messageID } };
+    }
     if (method === "GET" && rest === "/permission") return { type: "permission.list", input };
     if (method === "GET" && rest === "/form") return { type: "session.form.list", input };
     const form = /^\/form\/([^/]+)(\/reply)?$/.exec(rest);
@@ -270,6 +276,7 @@ export const replayServer = (
                 }),
             ),
       forget: Effect.void,
+      connections: Stream.never,
     });
   });
 

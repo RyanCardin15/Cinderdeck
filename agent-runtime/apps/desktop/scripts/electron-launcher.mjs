@@ -13,11 +13,11 @@ const repoRoot = NodePath.resolve(desktopDir, "..", "..");
 const devBundleIdSuffix = NodePath.basename(repoRoot)
   .toLowerCase()
   .replaceAll(/[^a-z0-9]+/g, "");
-const APP_DISPLAY_NAME = isDevelopment ? "Cinderdeck (Dev)" : "Cinderdeck (Beta)";
+const APP_DISPLAY_NAME = isDevelopment ? "T3 Code (Dev)" : "T3 Code (Beta)";
 const APP_BUNDLE_ID = isDevelopment
-  ? `com.ryancardin.cinderdeck.dev.${devBundleIdSuffix || "local"}`
-  : "com.ryancardin.cinderdeck";
-const APP_PROTOCOL_SCHEMES = isDevelopment ? ["t3code-dev"] : ["cinderdeck"];
+  ? `com.t3tools.t3code.dev.${devBundleIdSuffix || "local"}`
+  : "com.t3tools.t3code";
+const APP_PROTOCOL_SCHEMES = isDevelopment ? ["t3code-dev"] : ["t3code"];
 const LAUNCHER_VERSION = 20;
 const developmentMacIconPngPath = NodePath.join(
   repoRoot,
@@ -26,7 +26,7 @@ const developmentMacIconPngPath = NodePath.join(
   "blueprint-macos-1024.png",
 );
 const productionMacIconPngPath = NodePath.join(repoRoot, "assets", "prod", "black-macos-1024.png");
-// oxlint-disable-next-line cinderdeck/no-global-process-runtime -- Standalone launcher script has no Effect runtime.
+// oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher script has no Effect runtime.
 const hostPlatform = NodeOS.platform();
 
 function setPlistString(plistPath, key, value) {
@@ -106,7 +106,7 @@ function shellSingleQuote(value) {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
-export function makeDevelopmentEnvironmentScript(environment) {
+function makeDevelopmentEnvironmentScript(environment) {
   const envEntries = [
     ["VITE_DEV_SERVER_URL", environment.VITE_DEV_SERVER_URL],
     ["T3CODE_PORT", environment.T3CODE_PORT],
@@ -127,7 +127,7 @@ export function makeDevelopmentEnvironmentScript(environment) {
   ].join("\n");
 }
 
-export function makeDevelopmentLauncherScript({
+function makeDevelopmentLauncherScript({
   electronBinaryPath,
   mainEntryPath,
   desktopRoot,
@@ -155,7 +155,7 @@ function writeDevelopmentEnvironmentScript() {
   );
 }
 
-export function writeDevelopmentLauncherScript(targetBinaryPath, electronBinaryPath) {
+function writeDevelopmentLauncherScript(targetBinaryPath, electronBinaryPath) {
   const script = makeDevelopmentLauncherScript({
     electronBinaryPath,
     mainEntryPath: NodePath.join(desktopDir, "dist-electron", "main.cjs"),
@@ -268,8 +268,8 @@ function resolveMacBundleInfoPlistStrings(executableName) {
     CFBundleExecutable: executableName,
     CFBundleIconFile: "icon.icns",
     NSScreenCaptureUsageDescription:
-      "Cinderdeck captures the active window when you use the snapshot shortcut.",
-    NSDocumentsFolderUsageDescription: "Cinderdeck reads project files you open in the desktop app.",
+      "T3 Code captures the active window when you use the snapshot shortcut.",
+    NSDocumentsFolderUsageDescription: "T3 Code reads project files you open in the desktop app.",
   };
 }
 
@@ -331,7 +331,7 @@ function readJson(path) {
   }
 }
 
-export function resolveMacLauncherPaths(appBundlePath, displayName = APP_DISPLAY_NAME) {
+function resolveMacLauncherPaths(appBundlePath, displayName = APP_DISPLAY_NAME) {
   const executableDir = NodePath.posix.join(appBundlePath, "Contents", "MacOS");
   const launcherExecutableName = `${displayName} Launcher`;
   return {
@@ -449,7 +449,7 @@ export function resolveElectronLaunchCommand(args = []) {
   };
 }
 
-export function resolveElectronBinaryPath({
+function resolveElectronBinaryPath({
   ensureRuntime = ensureElectronRuntime,
   createRequire = NodeModule.createRequire,
   moduleUrl = import.meta.url,

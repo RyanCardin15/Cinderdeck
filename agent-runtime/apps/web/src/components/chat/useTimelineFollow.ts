@@ -1,6 +1,6 @@
 import { useStableCallback } from "../../hooks/useStableCallback";
-import { type MessageId, type RunId } from "@cinderdeck/contracts";
-import { CHAT_LIST_ANCHOR_OFFSET } from "@cinderdeck/shared/chatList";
+import { type MessageId, type RunId } from "@t3tools/contracts";
+import { CHAT_LIST_ANCHOR_OFFSET } from "@t3tools/shared/chatList";
 import { Debouncer } from "@tanstack/react-pacer";
 import {
   type SetStateAction,
@@ -35,9 +35,9 @@ import {
   shouldReleaseTimelineAnchorForToolActivity,
 } from "../ChatView.logic";
 import type { Dispatch, RefObject } from "react";
-import type { ThreadStructure } from "@cinderdeck/client-runtime/state/shell";
-import type { deriveThreadActivityRun } from "@cinderdeck/client-runtime/state/thread-execution";
-import type { EnvironmentThreadStatus } from "@cinderdeck/client-runtime/state/threads";
+import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
+import type { deriveThreadActivityRun } from "@t3tools/client-runtime/state/thread-execution";
+import type { EnvironmentThreadStatus } from "@t3tools/client-runtime/state/threads";
 import type { TimelineEntry } from "../../session-logic";
 
 interface TimelineAnchor {
@@ -111,7 +111,6 @@ function createTimelineFollowStore() {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
-    snapshot: () => snapshot,
     read,
     /** Ref callback for the composer overlay. */
     attachComposerOverlay: (element: HTMLElement | null) => {
@@ -178,10 +177,10 @@ export function useTimelineFollow(input: TimelineFollowInput) {
     timelineAnchorMessageId,
     setTimelineAnchor,
   } = input;
-  const [visitState, setVisit] = useState<TimelineFollowVisit>({
+  const [visitState, setVisit] = useState<TimelineFollowVisit>(() => ({
     threadKey: activeThreadKey,
-    followEnd: true,
-  });
+    followEnd: readTimelinePosition(routeThreadKey)?.atEnd !== false,
+  }));
   let visit = visitState;
   if (visit.threadKey !== activeThreadKey) {
     visit = {
@@ -193,7 +192,7 @@ export function useTimelineFollow(input: TimelineFollowInput) {
   // Keyed by visit, so a pill decision from the previous thread (a pending
   // debounce) never shows here.
   const [pill, setPill] = useState<{ readonly visit: TimelineFollowVisit; readonly show: boolean }>(
-    { visit, show: false },
+    () => ({ visit, show: !visit.followEnd }),
   );
   const showScrollToBottom = pill.visit === visit ? pill.show : !visit.followEnd;
   // Called on every streamed chunk while following; an unchanged pill must
@@ -203,13 +202,15 @@ export function useTimelineFollow(input: TimelineFollowInput) {
       current.visit === visit && current.show === show ? current : { visit, show },
     );
   const [followStore] = useState(createTimelineFollowStore);
-  const followSnapshot = useSyncExternalStore(followStore.subscribe, followStore.snapshot);
-  const follow =
-    followSnapshot.visit === visit ? followSnapshot.follow : initialTimelineFollow(visit.followEnd);
-  const timelineLiveFollowEnabled = follow.mode === "following";
+  // Only the mode is rendered; the whole state would re-render ChatView on every atEnd flip while scrolling.
+  const timelineLiveFollowEnabled = useSyncExternalStore(
+    followStore.subscribe,
+    () => followStore.read(visit).mode === "following",
+  );
   const readFollow = () => followStore.read(visit);
   // Async settles outlive their render; this reads the visit shown now.
   const readCurrentFollow = useStableCallback(readFollow);
+  const readCurrentVisit = useStableCallback(() => visit);
   const isTimelineAtLogicalEnd = () => {
     const current = readFollow();
     return (
@@ -313,7 +314,9 @@ export function useTimelineFollow(input: TimelineFollowInput) {
     // list lands short of the real end.
     requestAnimationFrame(() => {
       const list = legendListRef.current;
-      if (!list) return;
+      // The list is reused across threads; a frame that outlived its visit
+      // would scroll the next thread.
+      if (!list || readCurrentVisit() !== visit) return;
       void Promise.resolve(
         list.scrollToEnd?.({
           animated: animated && !window.matchMedia("(prefers-reduced-motion: reduce)").matches,
@@ -331,7 +334,7 @@ export function useTimelineFollow(input: TimelineFollowInput) {
   // The list does not follow footer layout, so the resting composer cannot scroll it. Growth
   // above the composer (a new notice) would cover the last rows instead.
   const followedInsetRef = useRef(composerTimelineInset);
-  // oxlint-disable-next-line cinderdeck/no-unreasoned-state-sync -- scrolls the list after its bottom inset grows
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- scrolls the list after its bottom inset grows
   useLayoutEffect(() => {
     const grew = composerTimelineInset > followedInsetRef.current;
     followedInsetRef.current = composerTimelineInset;
@@ -499,7 +502,7 @@ export function useTimelineFollow(input: TimelineFollowInput) {
   // the anchored end space; the trigger is streamed thread data. A
   // totalSize listener cannot replace it: the anchored end space can already
   // be 0, so dropping it changes no size and no list event fires.
-  // oxlint-disable-next-line cinderdeck/no-unreasoned-state-sync -- scrolls the timeline to the end after the commit that drops anchored end space
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- scrolls the timeline to the end after the commit that drops anchored end space
   useLayoutEffect(() => {
     if (timelineAnchorMessageId === null || !timelineLiveFollowEnabled) return;
     if (
@@ -536,7 +539,7 @@ export function useTimelineFollow(input: TimelineFollowInput) {
     onComposerPageScrollKeyDownStable,
     onComposerPageScrollKeyUpStable,
     onComposerPageScrollReleaseStable,
-    scrollToEnd,
+    scrollToEnd: scrollToEndStable,
     onTimelineAnchorReadyStable,
     onTimelineAnchorSizeChangedStable,
     onTimelineFooterGrowStable,

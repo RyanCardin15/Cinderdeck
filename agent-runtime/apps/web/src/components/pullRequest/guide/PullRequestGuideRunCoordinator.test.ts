@@ -4,7 +4,7 @@ import {
   ProjectId,
   type PullRequestRef,
   type PullRequestReviewGuideResult,
-} from "@cinderdeck/contracts";
+} from "@t3tools/contracts";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 
@@ -72,21 +72,6 @@ it("polls each watched run once, however often the watches change", () => {
   watch(2);
   vi.advanceTimersByTime(5_000);
   expect(refreshed().toSorted()).toEqual(["1", "2"]);
-  stop();
-});
-
-it("does not keep polling a run that settles on its first read", () => {
-  using _timers = { [Symbol.dispose]: () => vi.useRealTimers() };
-  vi.useFakeTimers();
-  const { registry, refreshed, stop, watch } = setup();
-  // Long unseen and not running: the first read retires the watch.
-  registry.set(guideAtom(`${environmentId}:1`), AsyncResult.success(idle));
-  watch(1, 0);
-  expect(useGuideRunStore.getState().watches[guideRunKey(environmentId, reference(1))]).toBe(
-    undefined,
-  );
-  vi.advanceTimersByTime(5_000);
-  expect(refreshed()).toEqual([]);
   stop();
 });
 

@@ -1,4 +1,4 @@
-import type { OrchestrationV2ThreadProjection, TurnItemId } from "@cinderdeck/contracts";
+import type { OrchestrationV2ThreadProjection, TurnItemId } from "@t3tools/contracts";
 
 type Projection = OrchestrationV2ThreadProjection;
 

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { isInSideChatPane } from "../../lib/sideChatPane";
 import type { AssistantCitationRequest, AssistantCitationTarget } from "./AssistantCitationSource";
 import type { CitationPhase } from "./citationProcedure";
 
@@ -89,7 +90,14 @@ export function useAssistantCitationTarget({
         setSettlement({ target, dismissed: true });
       };
       const onKeyDown = (event: KeyboardEvent) => {
+        if (event.isComposing || event.keyCode === 229) return;
         if (event.key === "Escape") {
+          // Find in Thread closes on window bubble after this document listener.
+          if (!event.defaultPrevented) {
+            const inSideChat = isInSideChatPane(event.target);
+            const findBars = document.querySelectorAll("[data-thread-find-bar]");
+            if (Array.from(findBars).some((bar) => isInSideChatPane(bar) === inSideChat)) return;
+          }
           dismiss(false);
         } else if (
           CITATION_SCROLL_KEYS.has(event.key) &&
@@ -121,7 +129,7 @@ export function useAssistantCitationTarget({
   // in a cleanup: StrictMode and <Activity> replay cleanups on a live activation.
   // Unmounting needs no retire; the rows observing it unmount with the list.
   const activatedRef = useRef<CitationNavigation | null>(null);
-  // oxlint-disable-next-line cinderdeck/no-unreasoned-state-sync -- retires the replaced citation scroll and activates the new one, releasing the timeline follow
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- retires the replaced citation scroll and activates the new one, releasing the timeline follow
   useEffect(() => {
     if (activatedRef.current === current) return;
     activatedRef.current?.retire();
@@ -130,7 +138,7 @@ export function useAssistantCitationTarget({
   }, [current]);
   // Escape and pointerdown dismiss before the viewport mounts; the viewport
   // listeners join once it exists.
-  // oxlint-disable-next-line cinderdeck/no-unreasoned-state-sync -- subscribes document and viewport listeners that dismiss the pending citation scroll
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes document and viewport listeners that dismiss the pending citation scroll
   useEffect(() => current?.attachDismissal(viewport), [current, viewport]);
 
   const settled = current !== null && settlement?.target === current.target ? settlement : null;

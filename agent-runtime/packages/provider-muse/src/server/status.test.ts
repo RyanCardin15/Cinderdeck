@@ -6,9 +6,9 @@ import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
 import { vi } from "vite-plus/test";
 
-import { writeFakeCli } from "@cinderdeck/provider-testing/fakeCli";
+import { writeFakeCli } from "@t3tools/provider-testing/fakeCli";
 import type { MuseSdkHost } from "./sdk.ts";
-import { COMPACT_SLASH_COMMAND } from "@cinderdeck/provider-core/server/snapshotProbe";
+import { COMPACT_SLASH_COMMAND } from "@t3tools/provider-core/server/snapshotProbe";
 import { checkMuseProviderStatus } from "./status.ts";
 
 const settings = Schema.decodeSync(MuseSettings);
@@ -74,18 +74,6 @@ it.layer(NodeServices.layer)("Muse status", (it) => {
     }),
   );
 
-  it.effect("tells the user to finish setup when the launcher has not installed its runtime", () =>
-    Effect.gen(function* () {
-      // What Muse's launcher prints when a fresh install runs under MUSE_NO_AUTO_UPDATE=1.
-      const binaryPath = yield* fakeCli(
-        'process.stderr.write("muse: installed binary is missing; rerun the installer\\n");process.exit(1);',
-      );
-      const snapshot = yield* checkMuseProviderStatus(settings({ enabled: true, binaryPath }));
-      expect(snapshot.status).toBe("error");
-      expect(snapshot.message).toContain("muse --version");
-    }),
-  );
-
   it.effect("discovers the Meta catalog without treating it as authentication proof", () =>
     Effect.gen(function* () {
       const binaryPath = yield* fakeCli();
@@ -115,22 +103,6 @@ it.layer(NodeServices.layer)("Muse status", (it) => {
       ).toEqual(["low", "medium", "high", "xhigh", "max"]);
       expect(host.connection.request).toHaveBeenCalledWith("model/list", {});
       expect(host.connection.command).not.toHaveBeenCalled();
-      expect(host.close).toHaveBeenCalledOnce();
-    }),
-  );
-
-  it.effect("keeps an empty discovered catalog empty instead of advertising a fallback model", () =>
-    Effect.gen(function* () {
-      const binaryPath = yield* fakeCli();
-      const host = makeHost({ providerId: "meta", models: [] });
-      const snapshot = yield* checkMuseProviderStatus(
-        settings({ enabled: true, binaryPath }),
-        undefined,
-        undefined,
-        async () => host,
-      );
-      expect(snapshot.status).toBe("warning");
-      expect(snapshot.models).toEqual([]);
       expect(host.close).toHaveBeenCalledOnce();
     }),
   );

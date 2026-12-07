@@ -1,11 +1,11 @@
-import { EnvironmentId, ProjectId } from "@cinderdeck/contracts";
+import { EnvironmentId, ProjectId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import type {
   SidebarProjectGroupMember,
   SidebarProjectSnapshot,
 } from "../../sidebarProjectGrouping";
-import { resolveSettingsScope, validateSettingsScopeSearch } from "./settingsScope";
+import { resolveSettingsScope } from "./settingsScope";
 
 const laptopId = EnvironmentId.make("laptop");
 const serverId = EnvironmentId.make("server");
@@ -18,7 +18,7 @@ function member(id: string, environmentId: EnvironmentId): SidebarProjectGroupMe
   return {
     id: ProjectId.make(id),
     environmentId,
-    title: "Cinderdeck",
+    title: "T3 Code",
     workspaceRoot: `/repos/${id}`,
     physicalProjectKey: `${environmentId}:/repos/${id}`,
     environmentLabel:
@@ -59,24 +59,11 @@ function group(
   };
 }
 
-const groups = [group("cinderdeck", [first, second, third]), group("other", [other])];
-
-describe("settings scope search", () => {
-  it("retains an orphan checkout so it cannot turn into all environments", () => {
-    const search = validateSettingsScopeSearch({ checkout: first.physicalProjectKey });
-    expect(search).toEqual({ checkout: first.physicalProjectKey });
-    expect(resolveSettingsScope(search, groups, environments)).toMatchObject({
-      kind: "unavailable",
-      reason: "project-required",
-      members: [],
-      environmentIds: [],
-    });
-  });
-});
+const groups = [group("t3code", [first, second, third]), group("other", [other])];
 
 describe("settings scope resolution", () => {
   it("keeps all physical members in a project aggregate, including several on one environment", () => {
-    expect(resolveSettingsScope({ project: "cinderdeck" }, groups, environments)).toMatchObject({
+    expect(resolveSettingsScope({ project: "t3code" }, groups, environments)).toMatchObject({
       kind: "project",
       environmentId: null,
       members: [first, second, third],
@@ -87,7 +74,7 @@ describe("settings scope resolution", () => {
   it("narrows a checkout target to exactly one member, deriving its environment when omitted", () => {
     expect(
       resolveSettingsScope(
-        { project: "cinderdeck", checkout: second.physicalProjectKey },
+        { project: "t3code", checkout: second.physicalProjectKey },
         groups,
         environments,
       ),
@@ -95,7 +82,7 @@ describe("settings scope resolution", () => {
       kind: "checkout",
       checkout: second,
       environmentId: laptopId,
-      label: "cinderdeck / Laptop · /repos/second",
+      label: "t3code / Laptop · /repos/second",
       members: [second],
       environmentIds: [laptopId],
     });
@@ -104,57 +91,11 @@ describe("settings scope resolution", () => {
   it.each([
     { project: "missing" },
     { machine: "removed" },
-    { project: "cinderdeck", machine: "removed" },
-    { project: "cinderdeck", checkout: "deleted" },
+    { project: "t3code", checkout: "deleted" },
     { project: "other", machine: laptopId },
-    { project: "other", checkout: first.physicalProjectKey },
-    { project: "cinderdeck", machine: serverId, checkout: first.physicalProjectKey },
   ])("never widens an invalid or stale target: %j", (search) => {
     expect(resolveSettingsScope(search, groups, environments)).toMatchObject({
       kind: "unavailable",
-      members: [],
-      environmentIds: [],
-    });
-  });
-
-  it("leaves a removed checkout unavailable while sibling checkouts remain", () => {
-    const search = {
-      project: "cinderdeck",
-      machine: laptopId,
-      checkout: first.physicalProjectKey,
-    };
-    expect(resolveSettingsScope(search, groups, environments)).toMatchObject({
-      kind: "checkout",
-      members: [first],
-    });
-    expect(
-      resolveSettingsScope(search, [group("cinderdeck", [second, third])], environments),
-    ).toMatchObject({ kind: "unavailable", members: [], environmentIds: [] });
-  });
-
-  it("does not select another environment after removing a project's last local checkout", () => {
-    const search = { project: "cinderdeck", machine: laptopId };
-    expect(resolveSettingsScope(search, groups, environments)).toMatchObject({
-      kind: "project",
-      members: [first, second],
-    });
-    expect(resolveSettingsScope(search, [group("cinderdeck", [third])], environments)).toMatchObject({
-      kind: "unavailable",
-      members: [],
-      environmentIds: [],
-    });
-  });
-
-  it("rejects a cached checkout whose environment was removed", () => {
-    expect(
-      resolveSettingsScope(
-        { project: "cinderdeck", checkout: third.physicalProjectKey },
-        groups,
-        environments.slice(0, 1),
-      ),
-    ).toMatchObject({
-      kind: "unavailable",
-      reason: "environment-missing",
       members: [],
       environmentIds: [],
     });

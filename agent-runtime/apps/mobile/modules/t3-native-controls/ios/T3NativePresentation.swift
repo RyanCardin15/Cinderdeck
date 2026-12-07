@@ -1,7 +1,7 @@
 import ExpoModulesCore
 import UIKit
 
-final class CinderdeckPresentationSources {
+final class T3PresentationSources {
   private class Entry {
     weak var view: UIView?
     init(_ view: UIView) { self.view = view }
@@ -32,8 +32,8 @@ final class CinderdeckPresentationSources {
   }
 }
 
-final class CinderdeckPresentationSourceView: ExpoView {
-  weak var sources: CinderdeckPresentationSources?
+final class T3PresentationSourceView: ExpoView {
+  weak var sources: T3PresentationSources?
   var identifier = "" {
     didSet {
       sources?.remove(self, identifier: oldValue)
@@ -46,7 +46,7 @@ final class CinderdeckPresentationSourceView: ExpoView {
   }
 }
 
-final class CinderdeckContextSheetSizeView: ExpoView {
+final class T3ContextSheetSizeView: ExpoView {
   var contentHeight: CGFloat = 0 {
     didSet { updateSheet() }
   }

@@ -1,9 +1,9 @@
-import type { ScopedThreadRef } from "@cinderdeck/contracts";
+import type { ScopedThreadRef } from "@t3tools/contracts";
 import { useEffect } from "react";
 
 import { restoreFocusOnThreadEnter } from "../../lib/terminalFocus";
 
-/** Restores thread focus, landing the caret a frame after composer entry. */
+/** Restores thread focus as soon as the composer mounts. */
 export function useFocusComposerOnThreadOpen(
   threadRef: ScopedThreadRef | null,
   root: HTMLElement | null,
@@ -11,24 +11,18 @@ export function useFocusComposerOnThreadOpen(
   terminalOpen: boolean,
   focusComposer: () => void,
 ) {
-  // oxlint-disable-next-line cinderdeck/no-unreasoned-state-sync -- restores DOM focus on thread entry and after the drawer opens or closes
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- restores DOM focus on thread entry and after the drawer opens or closes
   useEffect(() => {
     if (!threadRef || !enabled || !root) return;
-    let frame: number | undefined;
-    const leave = restoreFocusOnThreadEnter(threadRef, {
+    return restoreFocusOnThreadEnter(threadRef, {
       root,
       focusComposer: () => {
-        frame = window.requestAnimationFrame(() => {
-          // Double-clicking a sidebar row opens its thread and its rename field in one gesture.
-          if (document.activeElement?.matches("[data-sidebar-row] input")) return;
-          focusComposer();
-        });
+        // Keep focus on a sidebar rename input or the draft project picker trigger.
+        const active = root.ownerDocument.activeElement;
+        if (active?.matches("[data-sidebar-row] input, [data-draft-project-trigger]")) return;
+        focusComposer();
       },
     });
-    return () => {
-      leave();
-      if (frame !== undefined) window.cancelAnimationFrame(frame);
-    };
   }, [
     threadRef,
     root,

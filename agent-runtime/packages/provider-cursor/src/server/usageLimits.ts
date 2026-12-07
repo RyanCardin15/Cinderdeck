@@ -1,6 +1,6 @@
-import type { ServerProviderUsageWindow } from "@cinderdeck/contracts";
+import type { ServerProviderUsageWindow } from "@t3tools/contracts";
 import type { CursorSettings } from "../settings.ts";
-import { CURSOR_USAGE_WINDOWS } from "@cinderdeck/shared/usageLimits";
+import { CURSOR_USAGE_WINDOWS } from "@t3tools/shared/usageLimits";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -12,7 +12,7 @@ import {
   clampPercent,
   makeUnavailableUsageLimits,
   makeUsageLimits,
-} from "@cinderdeck/provider-core/server/usageLimits";
+} from "@t3tools/provider-core/server/usageLimits";
 import { DEFAULT_CURSOR_API_ENDPOINT, exchangeCursorApiKey } from "./apiKey.ts";
 
 const CursorUsageResponse = Schema.Struct({
@@ -80,7 +80,7 @@ export const readCursorUsageLimits = Effect.fn("readCursorUsageLimits")(function
         return makeUnavailableUsageLimits({
           checkedAt,
           reason: "unsupported",
-          message: "Cursor usage for an API key requires the default Cursor endpoint.",
+          message: "Grok Build usage for an API key requires the default Cursor endpoint.",
         });
       }
       token = yield* exchangeCursorApiKey(apiKey);
@@ -107,7 +107,7 @@ export const readCursorUsageLimits = Effect.fn("readCursorUsageLimits")(function
       makeUnavailableUsageLimits({
         checkedAt,
         reason: "probeFailed",
-        message: "Cursor could not read usage limits.",
+        message: "Grok Build could not read usage limits.",
       }),
     ),
   );

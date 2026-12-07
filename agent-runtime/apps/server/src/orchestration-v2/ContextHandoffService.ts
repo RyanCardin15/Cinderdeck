@@ -8,7 +8,7 @@ import {
   ProviderThreadId,
   RunId,
   ThreadId,
-} from "@cinderdeck/contracts";
+} from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -18,14 +18,17 @@ import * as Schema from "effect/Schema";
 import {
   DEFAULT_HANDOFF_TOKEN_CAP,
   handoffTokenCapConfig,
+  handoffByteCap,
   handoffCoverage,
   historicalMessage,
+  limitCommandOutput,
   renderHistory,
   selectHistory,
-} from "@cinderdeck/provider-core/server/handoffBudget";
-import * as IdAllocator from "@cinderdeck/provider-core/server/IdAllocator";
-import { createOrchestrationV2TurnItemVisibility } from "@cinderdeck/shared/orchestrationV2Timeline";
-import type { ProjectionStoreV2Shape } from "./ProjectionStore.ts";
+} from "@t3tools/provider-core/server/handoffBudget";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { createOrchestrationV2TurnItemVisibility } from "@t3tools/shared/orchestrationV2Timeline";
+import { turnItemsSinceContextBoundary } from "./contextBoundary.ts";
+import type { ProjectionStoreV2Shape, ProviderSwitchHistoryItem } from "./ProjectionStore.ts";
 
 export class ContextHandoffPrepareError extends Schema.TaggedError<ContextHandoffPrepareError>()(
   "ContextHandoffPrepareError",
@@ -83,7 +86,7 @@ export interface ContextHandoffServiceV2Shape {
       OrchestrationV2ContextHandoff["strategy"],
       "delta_since_target_last_seen" | "full_thread_summary"
     >;
-    readonly items: ReadonlyArray<OrchestrationV2TurnItem>;
+    readonly items: ReadonlyArray<ProviderSwitchHistoryItem>;
     readonly createdAt: DateTime.Utc;
   }) => Effect.Effect<OrchestrationV2ContextHandoff, ContextHandoffServiceV2Error>;
   /** Parent activity after the fork point, prepended to a side chat's first provider turn. */
@@ -104,7 +107,7 @@ export interface ContextHandoffServiceV2Shape {
 export class ContextHandoffServiceV2 extends Context.Service<
   ContextHandoffServiceV2,
   ContextHandoffServiceV2Shape
->()("@cinderdeck/server/orchestration-v2/ContextHandoffService/ContextHandoffServiceV2") {}
+>()("t3/orchestration-v2/ContextHandoffService/ContextHandoffServiceV2") {}
 
 function compactText(text: string, maxLength = 240): string {
   const compacted = text.replace(/\s+/g, " ").trim();
@@ -147,20 +150,41 @@ export function visibleConversationItems(
 
 type ForkHistorySource = Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "attempts">;
 
-/** Visible rows of `source`'s own runs through `throughRun`, plus its v1 imported rows. */
+/** Visible rows of `source`'s own runs through `throughRun` since its latest `/clear` boundary. */
 const readOwnHistoryItems = Effect.fn("orchestrationV2.contextHandoff.readOwnHistoryItems")(
   function* (
-    projectionStore: Pick<ProjectionStoreV2Shape, "getThreadRecords">,
+    projectionStore: Pick<ProjectionStoreV2Shape, "getThreadRecords" | "getForkSourceRunIds">,
     source: ForkHistorySource,
     throughRun: Pick<OrchestrationV2Run, "ordinal">,
+    fork: OrchestrationV2AppThread,
   ) {
+    const inheritedRunIds = fork.lineage.sideChat
+      ? null
+      : new Set(yield* projectionStore.getForkSourceRunIds(fork.id));
+    const throughRuns = source.runs
+      .filter((run) => run.ordinal <= throughRun.ordinal && (inheritedRunIds?.has(run.id) ?? true))
+      .map((run) =>
+        run.status === "rolled_back" && inheritedRunIds !== null
+          ? {
+              ...run,
+              status: run.startedAt === null ? ("cancelled" as const) : ("completed" as const),
+            }
+          : run,
+      );
     const { turnItems } = yield* projectionStore.getThreadRecords(source.thread.id, ["turnItems"], {
       turnItemRunIds: [
-        ...source.runs.filter((run) => run.ordinal <= throughRun.ordinal).map((run) => run.id),
+        ...throughRuns.map((run) => run.id),
         ...(source.thread.historyOrigin === "v1_import" ? [null] : []),
       ],
     });
-    return visibleConversationItems(source, turnItems);
+    const bounded = turnItemsSinceContextBoundary({ runs: throughRuns, turnItems });
+    return {
+      items: visibleConversationItems(
+        { runs: throughRuns, attempts: source.attempts },
+        bounded.turnItems,
+      ),
+      cleared: bounded.boundary > 0,
+    };
   },
 );
 
@@ -168,7 +192,7 @@ const readOwnHistoryItems = Effect.fn("orchestrationV2.contextHandoff.readOwnHis
 export const readInheritedHandoffItems = Effect.fn(
   "orchestrationV2.contextHandoff.readInheritedHandoffItems",
 )(function* (
-  projectionStore: Pick<ProjectionStoreV2Shape, "getThreadRecords">,
+  projectionStore: Pick<ProjectionStoreV2Shape, "getThreadRecords" | "getForkSourceRunIds">,
   thread: OrchestrationV2AppThread,
 ) {
   const segments: Array<ReadonlyArray<OrchestrationV2TurnItem>> = [];
@@ -186,7 +210,9 @@ export const readInheritedHandoffItems = Effect.fn(
       .pipe(Effect.catchTags({ ProjectionStoreThreadNotFoundError: () => Effect.succeed(null) }));
     const forkRun = source?.runs.find((run) => run.id === runId);
     if (source === null || forkRun === undefined) break;
-    segments.unshift(yield* readOwnHistoryItems(projectionStore, source, forkRun));
+    const own = yield* readOwnHistoryItems(projectionStore, source, forkRun, current);
+    segments.unshift(own.items);
+    if (own.cleared) break;
     current = source.thread;
   }
   return segments.flat();
@@ -196,14 +222,14 @@ export const readInheritedHandoffItems = Effect.fn(
 export const readForkHistoryItems = Effect.fn(
   "orchestrationV2.contextHandoff.readForkHistoryItems",
 )(function* (
-  projectionStore: Pick<ProjectionStoreV2Shape, "getThreadRecords">,
+  projectionStore: Pick<ProjectionStoreV2Shape, "getThreadRecords" | "getForkSourceRunIds">,
   source: ForkHistorySource,
   throughRun: Pick<OrchestrationV2Run, "ordinal">,
+  fork: OrchestrationV2AppThread,
 ) {
-  return [
-    ...(yield* readInheritedHandoffItems(projectionStore, source.thread)),
-    ...(yield* readOwnHistoryItems(projectionStore, source, throughRun)),
-  ];
+  const own = yield* readOwnHistoryItems(projectionStore, source, throughRun, fork);
+  if (own.cleared) return own.items;
+  return [...(yield* readInheritedHandoffItems(projectionStore, source.thread)), ...own.items];
 });
 
 function summarizeDeltaItem(item: OrchestrationV2TurnItem): string | null {
@@ -298,7 +324,7 @@ function makeLegacyImportSummary(items: ReadonlyArray<OrchestrationV2TurnItem>):
     }
   });
   const header =
-    "Imported conversation history from the previous Cinderdeck orchestrator. Use it as context; do not repeat it unless the user asks.";
+    "Imported conversation history from before this thread ran here. Use it as context; do not repeat it unless the user asks.";
   const maxChars = 32_000;
   const selected: Array<string> = [];
   let remaining = maxChars - header.length - 2;
@@ -347,8 +373,8 @@ function makeLegacyImportSummary(items: ReadonlyArray<OrchestrationV2TurnItem>):
 const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffService.layer")(
   function* () {
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
-    const tokenCap = yield* handoffTokenCapConfig.pipe(
-      Effect.orElseSucceed(() => DEFAULT_HANDOFF_TOKEN_CAP),
+    const historyBudget = handoffByteCap(
+      yield* handoffTokenCapConfig.pipe(Effect.orElseSucceed(() => DEFAULT_HANDOFF_TOKEN_CAP)),
     );
 
     const prepareLegacyImport = Effect.fn("orchestrationV2.contextHandoff.prepareLegacyImport")(
@@ -381,11 +407,11 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
         const coverage = handoffCoverage({ ...input, coveredRunOrdinals: { from: 1, to: 1 } });
         const selected = selectHistory({
           messages: input.items.flatMap((item) => {
-            const message = historicalMessage(item);
+            const message = historicalMessage(limitCommandOutput(item));
             return message === null ? [] : [message];
           }),
           coverage,
-          budget: tokenCap,
+          budget: historyBudget,
         });
         return {
           id: handoffId,
@@ -451,11 +477,11 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
         });
         const selected = selectHistory({
           messages: input.deltaItems.flatMap((item) => {
-            const message = historicalMessage(item);
+            const message = historicalMessage(limitCommandOutput(item));
             return message === null ? [] : [message];
           }),
           coverage,
-          budget: tokenCap,
+          budget: historyBudget,
         });
         return {
           id: handoffId,
@@ -499,7 +525,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
         OrchestrationV2ContextHandoff["strategy"],
         "delta_since_target_last_seen" | "full_thread_summary"
       >;
-      readonly items: ReadonlyArray<OrchestrationV2TurnItem>;
+      readonly items: ReadonlyArray<ProviderSwitchHistoryItem>;
       readonly createdAt: DateTime.Utc;
     }) {
       const handoffId = yield* idAllocator.allocate
@@ -527,7 +553,8 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
       });
       const selected = selectHistory({
         messages: input.items.flatMap((item) => {
-          const message = historicalMessage(item);
+          if ("skipped" in item) return [];
+          const message = historicalMessage(limitCommandOutput(item));
           return message === null
             ? []
             : [
@@ -538,7 +565,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
               ];
         }),
         coverage,
-        budget: tokenCap,
+        budget: historyBudget,
       });
       return {
         id: handoffId,

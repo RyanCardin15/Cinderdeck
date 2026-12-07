@@ -18,9 +18,9 @@ import {
   VcsProcessSpawnError,
   VcsProcessStdinWriteError,
   VcsProcessTimeoutError,
-} from "@cinderdeck/contracts";
-import * as HostProcess from "@cinderdeck/shared/HostProcess";
-import type { SourceControlProcessInput } from "@cinderdeck/source-control-core/server/SourceControlHost";
+} from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import type { SourceControlProcessInput } from "@t3tools/source-control-core/server/SourceControlHost";
 
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
 import * as ProcessRunner from "../processRunner.ts";
@@ -60,7 +60,7 @@ export class VcsProcess extends Context.Service<
   {
     readonly run: (input: VcsProcessInput) => Effect.Effect<VcsProcessOutput, VcsError>;
   }
->()("@cinderdeck/server/vcs/VcsProcess") {}
+>()("t3/vcs/VcsProcess") {}
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 1_000_000;
@@ -69,11 +69,26 @@ const VCS_PROCESS_CONCURRENCY = 8;
 // Forge CLIs can take seconds per call; cap them together so git, checkpoints included, keeps slots.
 const NON_GIT_PROCESS_CONCURRENCY = VCS_PROCESS_CONCURRENCY / 2;
 
+/**
+ * Background non-git calls, such as the pull request sync sweep's, get slots of their own and take
+ * none from foreground reads or git.
+ */
+export const Background = Context.Reference<boolean>("t3/vcs/VcsProcess/Background", {
+  defaultValue: () => false,
+});
+
 /** Shown to users when a Git command fails because another process holds the index lock. */
 export const GIT_INDEX_LOCKED_DETAIL =
   "Git's index is locked. Wait for other Git operations to finish, then try again.";
 
 export const CHECKPOINT_CAPTURE_OPERATION = "GitVcsDriver.checkpoints.captureCheckpoint";
+
+export const WORKSPACE_GIT_HARDENED_CONFIG_ARGS = [
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "core.untrackedCache=false",
+] as const;
 
 // Caller operations are diagnostic strings; only known labels may become metric attributes.
 const gitMetricOperations = new Set([
@@ -136,7 +151,7 @@ export const explicitBareRepositoryEnv = (env: NodeJS.ProcessEnv, platform: Node
   gitConfigEnv(env, "safe.bareRepository", "explicit", platform);
 
 // A failing `gc --auto` (say, missing objects) reruns after every fetch and strands a full-size
-// `tmp_pack_*` each time, so Cinderdeck's frequent background Git calls could fill the disk.
+// `tmp_pack_*` each time, so T3's frequent background Git calls could fill the disk.
 const SERVER_GIT_CONFIG = [
   ["safe.bareRepository", "explicit"],
   ["maintenance.auto", "false"],
@@ -226,6 +241,7 @@ export const make = Effect.gen(function* () {
   const hostPlatform = yield* HostProcess.Platform;
   const vcsProcesses = yield* Semaphore.make(VCS_PROCESS_CONCURRENCY);
   const nonGitProcesses = yield* Semaphore.make(NON_GIT_PROCESS_CONCURRENCY);
+  const backgroundProcesses = yield* Semaphore.make(NON_GIT_PROCESS_CONCURRENCY - 1);
   const keyedProcesses = new Map<string, Semaphore.Semaphore>();
   const keyedPermit = (concurrency: NonNullable<VcsProcessInput["concurrency"]>) => {
     let semaphore = keyedProcesses.get(concurrency.key);
@@ -415,8 +431,16 @@ export const make = Effect.gen(function* () {
         }),
       );
     }
-    const shared = input.command === "git" ? bounded : nonGitProcesses.withPermits(1)(bounded);
-    return yield* input.concurrency === undefined ? shared : keyedPermit(input.concurrency)(shared);
+    const background = input.command !== "git" && (yield* Background);
+    const shared =
+      input.command === "git"
+        ? bounded
+        : background
+          ? runUnbounded(input)
+          : nonGitProcesses.withPermits(1)(bounded);
+    const keyed = input.concurrency === undefined ? shared : keyedPermit(input.concurrency)(shared);
+    // Taken first, so a background call still waiting holds no keyed permit another call needs.
+    return yield* background ? backgroundProcesses.withPermits(1)(keyed) : keyed;
   });
 
   return VcsProcess.of({ run });

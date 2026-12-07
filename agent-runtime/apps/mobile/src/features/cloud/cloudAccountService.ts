@@ -3,13 +3,13 @@ import {
   createCloudAccountService,
   ManagedRelay,
   setManagedRelaySession,
-} from "@cinderdeck/client-runtime/relay";
+} from "@t3tools/client-runtime/relay";
 import {
   reportAtomCommandResult,
   runAtomCommand,
   settleAsyncResult,
   squashAtomCommandFailure,
-} from "@cinderdeck/client-runtime/state/runtime";
+} from "@t3tools/client-runtime/state/runtime";
 import * as Effect from "effect/Effect";
 
 import { runtime } from "../../lib/runtime";

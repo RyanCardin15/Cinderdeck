@@ -1,5 +1,5 @@
-import { OrchestratorMcpFailure } from "@cinderdeck/contracts";
-import { SEND_TO_USER_MAX_LENGTH, SEND_TO_USER_TOOL_NAME } from "@cinderdeck/shared/toolOutput";
+import { OrchestratorMcpFailure } from "@t3tools/contracts";
+import { SEND_TO_USER_MAX_LENGTH, SEND_TO_USER_TOOL_NAME } from "@t3tools/shared/toolOutput";
 import * as Schema from "effect/Schema";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
 

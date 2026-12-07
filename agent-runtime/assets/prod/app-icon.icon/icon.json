@@ -1,37 +1,31 @@
 {
   "fill": {
-    "solid": "display-p3:0,0,0,1"
+    "solid": "display-p3:0.00000,0.00000,0.00000,1.00000"
   },
   "groups": [
     {
       "layers": [
         {
-          "glass": false,
-          "image-name": "cinderdeck.png",
-          "name": "Cinderdeck",
+          "image-name": "text.svg",
+          "name": "Text",
           "position": {
-            "scale": 0.8165869218500797,
-            "translation-in-points": [
-              0,
-              0
-            ]
+            "scale": 8.5,
+            "translation-in-points": [0, 0]
           }
         }
       ],
       "shadow": {
         "kind": "neutral",
-        "opacity": 0
+        "opacity": 0.5
       },
       "translucency": {
-        "enabled": false,
-        "value": 0
+        "enabled": true,
+        "value": 0.5
       }
     }
   ],
   "supported-platforms": {
-    "circles": [
-      "watchOS"
-    ],
+    "circles": ["watchOS"],
     "squares": "shared"
   }
 }

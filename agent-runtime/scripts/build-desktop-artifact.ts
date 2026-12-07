@@ -15,10 +15,10 @@ import {
   type DirectoryRecord,
 } from "@electron/asar";
 
-import { fromYaml } from "@cinderdeck/shared/schemaYaml";
-import * as HostProcess from "@cinderdeck/shared/HostProcess";
-import { clerkFrontendApiHostnameFromPublishableKey } from "@cinderdeck/shared/relayAuth";
-import { resolveSpawnCommand } from "@cinderdeck/shared/shell";
+import { fromYaml } from "@t3tools/shared/schemaYaml";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { clerkFrontendApiHostnameFromPublishableKey } from "@t3tools/shared/relayAuth";
+import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import rootPackageJson from "../package.json" with { type: "json" };
 import desktopPackageJson from "../apps/desktop/package.json" with { type: "json" };
 import gnomeCaptureBundle from "../apps/desktop/gnome-extension/bundle.json" with { type: "json" };
@@ -155,7 +155,7 @@ export function resolveResourceMonitorRustTargets(
 }
 
 export function resourceMonitorExecutableName(platform: typeof BuildPlatform.Type): string {
-  return platform === "win" ? "cinderdeck-resource-monitor.exe" : "cinderdeck-resource-monitor";
+  return platform === "win" ? "t3-resource-monitor.exe" : "t3-resource-monitor";
 }
 
 const PLATFORM_CONFIG: Record<typeof BuildPlatform.Type, PlatformConfig> = {
@@ -383,7 +383,7 @@ export class LinuxDesktopBuildPrerequisitesMissingError extends Schema.TaggedErr
         ? ["Add the requested Rust target with:", `  rustup target add ${this.rustTarget}`]
         : []),
       "",
-      "For other distributions, see docs/operations/development.md#linux-appimage-prerequisites.",
+      "For other distributions, see docs/operations/00_development.md#linux-appimage-prerequisites.",
       "Then rerun `vp run dist:desktop:linux`.",
     ].join("\n");
   }
@@ -455,7 +455,7 @@ export class WindowsDesktopBuildPrerequisitesMissingError extends Schema.TaggedE
       "Install Rust from https://rustup.rs and add the requested target:",
       `  rustup target add ${this.rustTarget}`,
       "Install Python 3 and the Visual Studio Build Tools components listed in",
-      "docs/operations/development.md#windows-installer-prerequisites.",
+      "docs/operations/00_development.md#windows-installer-prerequisites.",
       "",
       "Then rerun the desktop artifact command.",
     ].join("\n");
@@ -966,8 +966,8 @@ interface StagePackageJson {
   readonly name: string;
   readonly version: string;
   readonly buildVersion: string;
-  readonly cinderdeckCommitHash: string;
-  readonly cinderdeckWebAuthn?: MacWebAuthnEntitlements;
+  readonly t3codeCommitHash: string;
+  readonly t3codeWebAuthn?: MacWebAuthnEntitlements;
   readonly private: true;
   readonly packageManager: string;
   readonly description: string;
@@ -997,6 +997,8 @@ export const DESKTOP_FILE_EXCLUSIONS = [
   "!apps/desktop/resources/browser-secret/**/*",
   "!apps/desktop/prod-resources/browser-secret",
   "!apps/desktop/prod-resources/browser-secret/**/*",
+  "!apps/desktop/prod-resources/apple-speech",
+  "!apps/desktop/prod-resources/apple-speech/**/*",
   "!apps/desktop/prod-resources/windows-server",
   "!apps/desktop/prod-resources/windows-server/**/*",
   "!apps/desktop/prod-resources/wsl-runtime.tar.gz",
@@ -1118,6 +1120,15 @@ export const LINUX_CAPTURE_EXTRA_RESOURCES = [
 ] as const;
 export const LINUX_BROWSER_SECRET_EXTRA_RESOURCES = [
   { from: "apps/desktop/prod-resources/browser-secret", to: "browser-secret" },
+] as const;
+export const LINUX_REQUIRED_RESOURCE_EXECUTABLES = [
+  `resource-monitor/${resourceMonitorExecutableName("linux")}`,
+  "kde-capture/t3-kde-snap-shot",
+  "hyprland-capture/t3-hyprland-snap-shot",
+  "browser-secret/t3-browser-secret",
+] as const;
+export const MAC_APPLE_SPEECH_EXTRA_RESOURCES = [
+  { from: "apps/desktop/prod-resources/apple-speech", to: "apple-speech" },
 ] as const;
 
 export interface MacPasskeySigningConfiguration {
@@ -1390,6 +1401,8 @@ ${associatedDomains}
     <true/>
     <key>com.apple.security.cs.disable-library-validation</key>
     <true/>
+    <key>com.apple.security.automation.apple-events</key>
+    <true/>
     <!-- The hardened runtime denies camera and microphone to the app and every
          child process, with no prompt, unless the app claims these. Terminals
          and coding agents inherit the app's TCC identity, so without these a
@@ -1422,10 +1435,9 @@ export function resolveFffNativeDependencies(
     );
   }
 
+  // Linux builds link glibc, so a musl host cannot start them and never loads fff's musl binary.
   return Object.fromEntries(
-    architectures.flatMap((architecture) =>
-      ["gnu", "musl"].map((libc) => [`@ff-labs/fff-bin-linux-${architecture}-${libc}`, version]),
-    ),
+    architectures.map((architecture) => [`@ff-labs/fff-bin-linux-${architecture}-gnu`, version]),
   );
 }
 
@@ -2106,6 +2118,10 @@ const NativeMarkerManifest = Schema.Struct({
   dependencies: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   optionalDependencies: Schema.optional(Schema.Record(Schema.String, Schema.String)),
 });
+const decodeServerSourceMap = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(Schema.Struct({ sources: Schema.Array(Schema.String) })),
+);
+
 const decodeNativeMarkerManifest = Schema.decodeUnknownOption(
   Schema.fromJsonString(NativeMarkerManifest),
 );
@@ -2223,7 +2239,7 @@ export const verifyPackagedBundleIsSelfContained = Effect.fn("verifyPackagedBund
     const path = yield* Path.Path;
 
     const probeRoot = yield* fs.makeTempDirectoryScoped({
-      prefix: "cinderdeck-bundle-selfcheck-",
+      prefix: "t3code-bundle-selfcheck-",
     });
     const extractedApp = path.join(probeRoot, "extracted");
     const probeApp = path.join(probeRoot, "app");
@@ -2311,7 +2327,7 @@ export const stageLinuxCaptureHelper = Effect.fn("stageLinuxCaptureHelper")(func
     input.repoRoot,
     `native/${input.backend}-snap-shot/target`,
     rustTarget!,
-    `release/cinderdeck-${input.backend}-snap-shot`,
+    `release/t3-${input.backend}-snap-shot`,
   );
   if (!reuseHelpers) {
     const spawnCommand = yield* resolveSpawnCommand("cargo", [
@@ -2343,7 +2359,7 @@ export const stageLinuxCaptureHelper = Effect.fn("stageLinuxCaptureHelper")(func
   }
   const destination = path.join(input.stageResourcesDir, `${input.backend}-capture`);
   yield* fs.makeDirectory(destination, { recursive: true });
-  const executable = path.join(destination, `cinderdeck-${input.backend}-snap-shot`);
+  const executable = path.join(destination, `t3-${input.backend}-snap-shot`);
   yield* fs.copyFile(binaryPath, executable);
   yield* fs.chmod(executable, 0o755);
   if (input.backend === "hyprland") {
@@ -2468,6 +2484,31 @@ export const stageBrowserSecret = Effect.fn("stageBrowserSecret")(function* (inp
   );
 });
 
+export const stageAppleSpeech = Effect.fn("stageAppleSpeech")(function* (input: {
+  readonly repoRoot: string;
+  readonly stageResourcesDir: string;
+  readonly platform: typeof BuildPlatform.Type;
+  readonly arch: typeof BuildArch.Type;
+  readonly verbose: boolean;
+}) {
+  if (input.platform !== "mac") return;
+  const path = yield* Path.Path;
+  yield* runCommand(
+    ChildProcess.make(
+      "node",
+      [
+        path.join(input.repoRoot, "apps/desktop/scripts/build-apple-speech.mjs"),
+        "--arch",
+        input.arch,
+        "--output",
+        path.join(input.stageResourcesDir, "apple-speech", "t3-apple-speech"),
+      ],
+      { cwd: input.repoRoot },
+    ),
+    { label: "build macOS Apple Speech helper", verbose: input.verbose },
+  );
+});
+
 const generateMacIconSet = Effect.fn("build-desktop-artifact.generateMacIconSet")(function* (
   sourcePng: string,
   targetIcns: string,
@@ -2518,7 +2559,7 @@ const stageMacIcons = Effect.fn("build-desktop-artifact.stageMacIcons")(function
   }
 
   const tmpRoot = yield* fs.makeTempDirectoryScoped({
-    prefix: "cinderdeck-icon-build-",
+    prefix: "t3code-icon-build-",
   });
 
   const iconPngPath = path.join(stageResourcesDir, "icon.png");
@@ -2765,8 +2806,10 @@ export function resolvePackageManagerUserAgent(packageManager: string): string {
   return `${trimmed.slice(0, versionSeparator)}/${trimmed.slice(versionSeparator + 1)}`;
 }
 
-export function resolveDesktopProductName(_version: string): string {
-  return "Cinderdeck";
+export function resolveDesktopProductName(version: string): string {
+  return resolveDesktopUpdateChannel(version) === "nightly"
+    ? "Cinderdeck (Nightly)"
+    : (desktopPackageJson.productName ?? "Cinderdeck");
 }
 
 export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
@@ -2789,8 +2832,15 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     afterPack: (yield* Path.Path).join(yield* RepoRoot, "scripts/prepare-server-compile-cache.cjs"),
     appId: DESKTOP_APP_ID,
     productName: resolveDesktopProductName(version),
-    artifactName: "T3-Code-${version}-${arch}.${ext}",
+    artifactName: "Cinderdeck-${version}-${arch}.${ext}",
     electronLanguages: [...DESKTOP_ELECTRON_LANGUAGES],
+    // runAsNode stays on: the app starts its server, helpers and the `t3` shim by running this
+    // binary as Node, and that mode still accepts inspector flags.
+    electronFuses: {
+      enableNodeCliInspectArguments: false,
+      // Nothing signs an unsigned macOS build after the flip, which voids its ad hoc signature.
+      resetAdHocDarwinSignature: platform === "mac" && !signed,
+    },
     files: [
       ...DESKTOP_FILE_EXCLUSIONS,
       ...(platform === "mac"
@@ -2808,13 +2858,17 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
       : {
           asarUnpack: [
             "**/node_modules/@transcribe-cpp/**/*.{dylib,so,so.*}",
-            ...(platform === "mac" ? ["apps/server/dist/native/**"] : []),
+            // Independent ZIP entries let the Mac updater reuse these assets across ASAR changes.
+            ...(platform === "mac"
+              ? ["apps/server/dist/client/assets/*.{otf,ttf,woff,woff2,glb}"]
+              : []),
           ],
         }),
     extraResources: [
       ...DESKTOP_EXTRA_RESOURCES,
       ...(platform === "linux" ? LINUX_CAPTURE_EXTRA_RESOURCES : []),
       ...(platform === "linux" ? LINUX_BROWSER_SECRET_EXTRA_RESOURCES : []),
+      ...(platform === "mac" ? MAC_APPLE_SPEECH_EXTRA_RESOURCES : []),
       ...(platform === "win" ? WINDOWS_SERVER_EXTRA_RESOURCES : []),
       ...(platform === "win" && wslRuntimeBundled ? WSL_RUNTIME_EXTRA_RESOURCES : []),
     ],
@@ -2822,6 +2876,20 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
   const updateChannel = resolveDesktopUpdateChannel(version);
   // Missing publish config infers a GitHub feed from tokens; staging has no repository, so manifest generation would crash.
   buildConfig.publish = null;
+  if (!isDesktopPreviewVersion(version)) {
+    const publishConfig = yield* resolveGitHubPublishConfig(updateChannel);
+    if (publishConfig) {
+      buildConfig.publish = [publishConfig];
+    } else if (mockUpdates) {
+      buildConfig.publish = [
+        {
+          provider: "generic",
+          url: resolveMockUpdateServerUrl(mockUpdateServerPort),
+        },
+      ];
+    }
+  }
+
   if (platform === "mac") {
     const path = yield* Path.Path;
     const repoRoot = yield* RepoRoot;
@@ -2846,8 +2914,32 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
           "Cinderdeck lets commands run by terminals and coding agents use the camera.",
         NSMicrophoneUsageDescription:
           "Cinderdeck lets commands run by terminals and coding agents use the microphone.",
-        LSUIElement: true,
+        NSAppleEventsUsageDescription:
+          "Cinderdeck lets commands run by terminals and coding agents control other apps.",
+        NSSpeechRecognitionUsageDescription:
+          "Cinderdeck transcribes your dictation on this Mac when you choose Apple Speech.",
+        // macOS lists an app under Default web browser only when it opens web
+        // pages as documents as well as http and https links (see protocols).
+        CFBundleDocumentTypes: [
+          {
+            CFBundleTypeName: "Web page",
+            CFBundleTypeRole: "Viewer",
+            LSHandlerRank: "Alternate",
+            LSItemContentTypes: ["public.html", "public.xhtml"],
+          },
+        ],
       },
+      protocols: [
+        {
+          name: "Cinderdeck",
+          schemes: ["t3code", "t3code-dev"],
+        },
+        {
+          name: "Web site URL",
+          schemes: ["http", "https"],
+          role: "Viewer",
+        },
+      ],
       ...(signed ? { sign: path.join(repoRoot, "scripts/sign-macos.ts") } : {}),
       ...(macPasskeySigning
         ? {
@@ -2885,21 +2977,21 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     buildConfig.afterPack = path.join(repoRoot, "scripts/linux-after-pack.ts");
     buildConfig.linux = {
       target: target === "AppImage" ? [target, "deb"] : [target],
-      executableName: "cinderdeck",
+      executableName: "t3code",
       icon: "icons",
       category: "Development",
       synopsis: "Desktop GUI for coding agents",
-      maintainer: "Ryan Cardin",
+      maintainer: "T3 Tools <hello@t3.codes>",
       protocols: [
         {
           name: "Cinderdeck",
-          schemes: ["cinderdeck", "t3code-dev"],
+          schemes: ["t3code", "t3code-dev"],
         },
       ],
       desktop: {
         entry: {
           // Match Electron's WM_CLASS from setDesktopName so docks use this launcher.
-          StartupWMClass: "com.ryancardin.Cinderdeck",
+          StartupWMClass: "com.t3tools.T3Code",
         },
       },
     };
@@ -2913,8 +3005,8 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     buildConfig.deb = {
       // FPM runs outside the staged app directory, so source paths must be absolute.
       fpm: [
-        `${path.join(repoRoot, "apps/desktop/resources/linux/com.ryancardin.cinderdeck.metainfo.xml")}=/usr/share/metainfo/com.ryancardin.cinderdeck.metainfo.xml`,
-        `${path.join(repoRoot, "LICENSE")}=/usr/share/doc/cinderdeck/copyright`,
+        `${path.join(repoRoot, "apps/desktop/resources/linux/com.t3tools.t3code.metainfo.xml")}=/usr/share/metainfo/com.t3tools.t3code.metainfo.xml`,
+        `${path.join(repoRoot, "LICENSE")}=/usr/share/doc/t3code/copyright`,
       ],
       // Debian 13 and Ubuntu 24.04 use 64-bit-time names; retain old-name fallbacks.
       depends: [
@@ -3014,7 +3106,7 @@ export const stageWslRuntimeArchive = Effect.fn("stageWslRuntimeArchive")(functi
 
 // Match cliArchiveStem without its circular import. WSL uses the Windows host's architecture.
 export const wslRuntimeArchiveStem = (version: string, arch: typeof BuildArch.Type): string =>
-  `cinderdeck-${version}-linux-${arch}`;
+  `t3-${version}-linux-${arch}`;
 
 export const parseWslRuntimeArchiveMembers = (listing: string): ReadonlyArray<string> =>
   listing
@@ -3099,7 +3191,7 @@ export const stageWindowsServerSidecar = Effect.fn("stageWindowsServerSidecar")(
     sidecarDependencies,
   );
   const sidecarPackageJson = {
-    name: "cinderdeck-server",
+    name: "t3code-server",
     version: input.appVersion,
     private: true,
     packageManager: rootPackageJson.packageManager,
@@ -3218,7 +3310,7 @@ export const verifyWindowsPrimaryFffNativeLoad = Effect.fn(
   if (hostPlatform !== "win32" || hostArchitecture !== input.targetArch) return;
 
   const probeRoot = yield* fs.makeTempDirectoryScoped({
-    prefix: "cinderdeck-windows-primary-native-probe-",
+    prefix: "t3code-windows-primary-native-probe-",
   });
   const fffEntryPath = path.join(input.asarPath, "node_modules/@ff-labs/fff-node/dist/index.js");
   const probeEnv = { ...process.env };
@@ -3398,7 +3490,7 @@ export const validateWindowsPackagedPayload = Effect.fn(
     return yield* new WindowsPackagedPayloadValidationError({
       reason: "resource-monitor-missing",
       packagedAppDir,
-      missingFiles: ["resource-monitor/cinderdeck-resource-monitor.exe"],
+      missingFiles: ["resource-monitor/t3-resource-monitor.exe"],
     });
   }
 
@@ -3465,7 +3557,7 @@ export const validateWindowsPackagedPayload = Effect.fn(
       );
     }
     const members = parseWslRuntimeArchiveMembers(listing.stdout);
-    // The WSL installer finds cinderdeck under the archive's single stem-named directory.
+    // The WSL installer finds t3 under the archive's single stem-named directory.
     const stem = wslRuntimeArchiveStem(input.appVersion, input.targetArch);
     const topLevel = new Set(members.map((member) => member.split("/")[0]));
     if (topLevel.size !== 1 || !topLevel.has(stem)) {
@@ -3475,7 +3567,7 @@ export const validateWindowsPackagedPayload = Effect.fn(
         ),
       );
     }
-    const requiredMembers = [`${stem}/cinderdeck`, `${stem}/client`, `${stem}/node_modules`];
+    const requiredMembers = [`${stem}/t3`, `${stem}/client`, `${stem}/node_modules`];
     const missingMembers = requiredMembers.filter((member) => !members.includes(member));
     const ptyCandidates = [
       `${stem}/node_modules/node-pty/build/Release/pty.node`,
@@ -3568,22 +3660,132 @@ export class LinuxPackagedAppMissingError extends Schema.TaggedError<LinuxPackag
   }
 }
 
+export class LinuxPackagedPayloadValidationError extends Schema.TaggedError<LinuxPackagedPayloadValidationError>()(
+  "LinuxPackagedPayloadValidationError",
+  {
+    packagedAppDir: Schema.String,
+    targetArch: Schema.String,
+    missingFiles: Schema.Array(Schema.String),
+    wrongArchitectureFiles: Schema.Array(Schema.String),
+    cause: Schema.optionalKey(Schema.Defect()),
+  },
+) {
+  override get message(): string {
+    const problems = [
+      ...this.missingFiles.map((file) => `missing ${file}`),
+      ...this.wrongArchitectureFiles.map((file) => `not built for ${this.targetArch}: ${file}`),
+    ];
+    return problems.length === 0
+      ? `Linux packaged payload at ${this.packagedAppDir} could not be validated.`
+      : `Linux packaged payload at ${this.packagedAppDir} is invalid:\n  ${problems.join("\n  ")}`;
+  }
+}
+
+const LINUX_ELF_MACHINES = { x64: 0x3e, arm64: 0xb7 } as const;
+
+/** Returns ELF e_machine, or undefined when the file is not ELF. */
+const readElfMachine = Effect.fn("desktopArtifact.readElfMachine")(function* (filePath: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const header = yield* Effect.scoped(
+    fs.open(filePath).pipe(Effect.flatMap((file) => file.readAlloc(20))),
+  );
+  if (Option.isNone(header)) return undefined;
+  const bytes = header.value;
+  if (
+    bytes.length < 20 ||
+    bytes[0] !== 0x7f ||
+    bytes[1] !== 0x45 ||
+    bytes[2] !== 0x4c ||
+    bytes[3] !== 0x46
+  ) {
+    return undefined;
+  }
+  // EI_DATA 2 is big-endian.
+  return bytes[5] === 2 ? (bytes[18]! << 8) | bytes[19]! : bytes[18]! | (bytes[19]! << 8);
+});
+
 export const validateLinuxPackagedPayload = Effect.fn(
   "desktopArtifact.validateLinuxPackagedPayload",
 )(function* (input: { readonly stageDistDir: string; readonly verbose?: boolean }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const asarPaths = (yield* fs.readDirectory(input.stageDistDir))
-    .filter((entry) => entry.startsWith("linux") && entry.endsWith("-unpacked"))
-    .map((entry) => path.join(input.stageDistDir, entry, "resources/app.asar"));
-  if (asarPaths.length === 0) {
+  const hostArch = yield* HostProcess.Architecture;
+  const appDirs = (yield* fs.readDirectory(input.stageDistDir)).filter(
+    (entry) => entry.startsWith("linux") && entry.endsWith("-unpacked"),
+  );
+  if (appDirs.length === 0) {
     return yield* new LinuxPackagedAppMissingError({ stageDistDir: input.stageDistDir });
   }
-  for (const asarPath of asarPaths) {
-    yield* verifyPackagedBundleIsSelfContained({ asarPath, verbose: input.verbose ?? false });
+  for (const appDir of appDirs) {
+    const packagedAppDir = path.join(input.stageDistDir, appDir);
+    // electron-builder names the x64 output linux-unpacked and others linux-<arch>-unpacked.
+    const targetArch =
+      appDir === "linux-unpacked" ? "x64" : appDir.slice("linux-".length, -"-unpacked".length);
+    const expectedMachine =
+      targetArch === "x64" || targetArch === "arm64" ? LINUX_ELF_MACHINES[targetArch] : undefined;
+    const resourcesDir = path.join(packagedAppDir, "resources");
+    const asarPath = path.join(resourcesDir, "app.asar");
+    const invalid = (fields: {
+      readonly missingFiles?: readonly string[];
+      readonly wrongArchitectureFiles?: readonly string[];
+      readonly cause?: unknown;
+    }) =>
+      new LinuxPackagedPayloadValidationError({
+        packagedAppDir,
+        targetArch,
+        missingFiles: fields.missingFiles ?? [],
+        wrongArchitectureFiles: fields.wrongArchitectureFiles ?? [],
+        ...(fields.cause === undefined ? {} : { cause: fields.cause }),
+      });
+    if (expectedMachine === undefined) {
+      return yield* invalid({ cause: new Error(`Unsupported Linux architecture ${targetArch}`) });
+    }
+
+    const unpackedFiles = yield* Effect.try({
+      try: () => collectUnpackedAsarFiles(getRawHeader(asarPath).header),
+      catch: (cause) => invalid({ cause }),
+    });
+    const missingFiles: string[] = [];
+    const wrongArchitectureFiles: string[] = [];
+    const checkFile = Effect.fn(function* (relativePath: string, mustBeElf: boolean) {
+      const filePath = path.join(resourcesDir, ...relativePath.split("/"));
+      const stat = yield* fs.stat(filePath).pipe(Effect.orElseSucceed(() => null));
+      if (stat?.type !== "File") {
+        missingFiles.push(relativePath);
+        return;
+      }
+      const machine = yield* readElfMachine(filePath).pipe(
+        Effect.mapError((cause) => invalid({ cause })),
+      );
+      if (machine === undefined ? !mustBeElf : machine === expectedMachine) return;
+      // node-gyp-build picks prebuilds/<platform>-<arch>/ at runtime, so packages ship every arch's.
+      const machineArch = Object.entries(LINUX_ELF_MACHINES).find(([, m]) => m === machine)?.[0];
+      if (machineArch !== undefined && relativePath.includes(`/prebuilds/linux-${machineArch}/`)) {
+        return;
+      }
+      wrongArchitectureFiles.push(relativePath);
+    });
+    for (const unpackedFile of unpackedFiles) {
+      yield* checkFile(`app.asar.unpacked/${unpackedFile}`, false);
+    }
+    for (const helper of LINUX_REQUIRED_RESOURCE_EXECUTABLES) {
+      yield* checkFile(helper, true);
+    }
+    if (missingFiles.length > 0 || wrongArchitectureFiles.length > 0) {
+      return yield* invalid({ missingFiles, wrongArchitectureFiles });
+    }
+
+    // The probe runs the server on the host Node, which cannot load another arch's natives.
+    if (targetArch === hostArch) {
+      yield* verifyPackagedBundleIsSelfContained({ asarPath, verbose: input.verbose ?? false });
+    } else {
+      yield* Effect.log(
+        `[desktop-artifact] Skipped the bundle self-check for ${targetArch} on a ${hostArch} host.`,
+      );
+    }
   }
   yield* Effect.log(
-    `[desktop-artifact] Validated Linux payload (${String(asarPaths.length)} app bundle(s)).`,
+    `[desktop-artifact] Validated Linux payload (${String(appDirs.length)} app bundle(s)).`,
   );
 });
 
@@ -3669,7 +3871,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
   const commitHash = yield* resolveGitCommitHash(repoRoot);
   const mkdir = options.keepStage ? fs.makeTempDirectory : fs.makeTempDirectoryScoped;
   const stageRoot = yield* mkdir({
-    prefix: `cinderdeck-desktop-${options.platform}-stage-`,
+    prefix: `t3code-desktop-${options.platform}-stage-`,
   });
 
   const stageAppDir = path.join(stageRoot, "app");
@@ -3702,16 +3904,19 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
 
   // Inlined native loaders resolve relative to the bundle and can silently fall back to slower JS; reject them.
   {
-    const chunkNames = (yield* fs.readDirectory(distDirs.serverDist)).filter((entry) =>
-      entry.endsWith(".mjs"),
+    // The bundle is minified, so its module paths survive only in the source maps.
+    const sourceMapNames = (yield* fs.readDirectory(distDirs.serverDist)).filter((entry) =>
+      entry.endsWith(".mjs.map"),
     );
-    let totalRegions = 0;
+    let totalModules = 0;
     const inlined = new Set<string>();
     const inlinedPackages = new Set<string>();
-    for (const chunkName of chunkNames) {
-      const source = yield* fs.readFileString(path.join(distDirs.serverDist, chunkName));
-      const scan = findInlinedExternalPackages(source);
-      totalRegions += scan.regionCount;
+    for (const sourceMapName of sourceMapNames) {
+      const sourceMap = yield* decodeServerSourceMap(
+        yield* fs.readFileString(path.join(distDirs.serverDist, sourceMapName)),
+      );
+      const scan = findInlinedExternalPackages(sourceMap.sources);
+      totalModules += scan.moduleCount;
       for (const name of scan.inlined) inlined.add(name);
       for (const name of scan.inlinedPackages) inlinedPackages.add(name);
     }
@@ -3720,10 +3925,10 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
         packages: [...inlined].sort(),
       });
     }
-    // Zero regions means the marker scan failed, not that the bundle is clean.
-    if (totalRegions === 0) {
+    // Zero modules means the scan failed (no source maps), not that the bundle is clean.
+    if (totalModules === 0) {
       return yield* new InlinedExternalPackageError({
-        packages: ["<no module regions found; the bundle scan needs updating>"],
+        packages: ["<no source-mapped modules found; the bundle scan needs updating>"],
       });
     }
     const nativeInlined: string[] = [];
@@ -3785,17 +3990,6 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
   if (options.platform !== "win") {
     yield* fs.copy(distDirs.serverDist, path.join(stageAppDir, "apps/server/dist"));
   }
-  if (options.platform === "mac") {
-    const helperPath = path.join(stageAppDir, "apps/server/dist/native/deckhand-mac-computer-use");
-    yield* runCommand(
-      ChildProcess.make(
-        process.execPath,
-        [path.join(repoRoot, "scripts/deckhand/build-mac-computer-use.mjs"), helperPath],
-        { cwd: repoRoot },
-      ),
-      { label: "build bundled native computer-use helper", verbose: options.verbose },
-    );
-  }
   yield* stageResourceMonitor({
     repoRoot,
     stageResourcesDir,
@@ -3814,6 +4008,13 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
       });
   }
   yield* stageBrowserSecret({
+    repoRoot,
+    stageResourcesDir,
+    platform: options.platform,
+    arch: options.arch,
+    verbose: options.verbose,
+  });
+  yield* stageAppleSpeech({
     repoRoot,
     stageResourcesDir,
     platform: options.platform,
@@ -3894,19 +4095,19 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
       ? path.join(stageAppDir, WINDOWS_SERVER_RESOURCE_SOURCE_DIR, WINDOWS_SERVER_ASAR_RESOURCE)
       : undefined;
   const stagePackageJson: StagePackageJson = {
-    name: "cinderdeck-runtime",
+    name: "t3code",
     version: appVersion,
     buildVersion: appVersion,
-    cinderdeckCommitHash: commitHash,
+    t3codeCommitHash: commitHash,
     // Read by apps/desktop/src/preview/Passkeys.ts; must match the signed entitlements.
-    ...(macWebAuthn ? { cinderdeckWebAuthn: macWebAuthn } : {}),
+    ...(macWebAuthn ? { t3codeWebAuthn: macWebAuthn } : {}),
     private: true,
     packageManager: rootPackageJson.packageManager,
     description:
-      "Cinderdeck combines coding agents, project folders, terminals, previews and native capture history in one macOS application, with a mobile companion.",
+      "Cinderdeck is an open-source desktop app for coding agents. Work with your existing agent subscriptions, review code changes, and run commands in your projects. Connect from desktop, web, or mobile to continue working remotely.",
     license: "MIT",
-    homepage: "https://github.com/RyanCardin15/Cinderdeck",
-    author: "Ryan Cardin",
+    homepage: "https://t3.codes",
+    author: "T3 Tools",
     main: "apps/desktop/dist-electron/boot.cjs",
     build: yield* createBuildConfig(
       options.platform,
@@ -4049,7 +4250,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
   const builderArgs = [
     "exec",
     "--filter",
-    "@cinderdeck/desktop",
+    "@t3tools/desktop",
     "--",
     "electron-builder",
     "--projectDir",
@@ -4067,7 +4268,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
       shell: builderCommand.shell,
     }),
     {
-      label: `vp exec --filter @cinderdeck/desktop -- electron-builder --projectDir ${stageAppDir} ${platformConfig.cliFlag} --${options.arch} --publish never`,
+      label: `vp exec --filter @t3tools/desktop -- electron-builder --projectDir ${stageAppDir} ${platformConfig.cliFlag} --${options.arch} --publish never`,
       verbose: options.verbose,
     },
   );
@@ -4094,12 +4295,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
       verbose: options.verbose,
     });
   }
-  // The probe runs on the host Node, so a cross-arch build skips it.
-  if (
-    options.platform === "linux" &&
-    hostPlatform === "linux" &&
-    options.arch === (yield* HostProcess.Architecture)
-  ) {
+  if (options.platform === "linux") {
     yield* validateLinuxPackagedPayload({ stageDistDir, verbose: options.verbose });
   }
   // x64 builds on arm64 runners; the arm64 check covers the shared JS bundle.
@@ -4226,7 +4422,7 @@ const buildDesktopArtifactCli = Command.make("build-desktop-artifact", {
   ),
   wslRuntime: Flag.String("wsl-runtime").pipe(
     Flag.withDescription(
-      "Path to the Linux CLI release archive (cinderdeck-<version>-linux-x64.tar.gz) to embed as the WSL runtime of a Windows build (env: T3CODE_DESKTOP_WSL_RUNTIME).",
+      "Path to the Linux CLI release archive (t3-<version>-linux-x64.tar.gz) to embed as the WSL runtime of a Windows build (env: T3CODE_DESKTOP_WSL_RUNTIME).",
     ),
     Flag.optional,
   ),

@@ -1,13 +1,15 @@
 // TEMPORARY one-time workaround for a Node --build-sea bug on Linux arm64.
 // It breaks kernels with 16 KiB or 64 KiB pages. Revert when Node ships a fix.
 // Node issue: https://github.com/nodejs/node/issues/67048
-// Workaround PR: https://github.com/RyanCardin15/Cinderdeck/pull/25825
+// Workaround PR: https://github.com/pingdotgg/t3code/pull/25825
 import * as NodeModule from "node:module";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+
+import { cliAssets } from "./cli-assets.ts";
 
 class LinuxArm64SeaError extends Schema.TaggedError<LinuxArm64SeaError>()("LinuxArm64SeaError", {
   message: Schema.String,
@@ -32,7 +34,7 @@ const run = Effect.fn("LinuxArm64Sea.run")(function* (args: Array<string>, verbo
 // Builds the SEA blob with this Node and injects it into a copy of this Node with postject.
 export const injectLinuxArm64Sea = Effect.fn("LinuxArm64Sea.inject")(function* (input: {
   bundlePath: string;
-  cliAssetPath: string;
+  cliAssetDir: string;
   outputPath: string;
   nodeVersion: string;
   verbose: boolean;
@@ -45,14 +47,14 @@ export const injectLinuxArm64Sea = Effect.fn("LinuxArm64Sea.inject")(function* (
   }
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const temp = yield* fs.makeTempDirectoryScoped({ prefix: "cinderdeck-sea-" });
+  const temp = yield* fs.makeTempDirectoryScoped({ prefix: "t3-sea-" });
   const blobPath = path.join(temp, "sea.blob");
   const configPath = path.join(temp, "sea.json");
   yield* fs.writeFileString(
     configPath,
     yield* encodeJson({
       main: input.bundlePath,
-      assets: { "binMain.mjs": input.cliAssetPath },
+      assets: cliAssets(input.cliAssetDir),
       output: blobPath,
       mainFormat: "module",
       disableExperimentalSEAWarning: true,

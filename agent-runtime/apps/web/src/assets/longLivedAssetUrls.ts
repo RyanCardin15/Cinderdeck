@@ -1,11 +1,12 @@
+import { useMessages } from "gt-react";
 import { useAtomValue } from "@effect/atom-react";
 import {
   type AssetUrlState,
   assetUrlStateFromResult,
   blockedAssetUrlState,
   EMPTY_ASSET_URL_ATOM,
-} from "@cinderdeck/client-runtime/state/assets";
-import { AssetResource, type AssetCreateUrlResult, EnvironmentId } from "@cinderdeck/contracts";
+} from "@t3tools/client-runtime/state/assets";
+import { AssetResource, type AssetCreateUrlResult, EnvironmentId } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { AsyncResult, Atom } from "effect/reactivity";
 
@@ -72,7 +73,10 @@ export function useLongLivedAssetUrl(
   environmentId: EnvironmentId | null,
   resource: AssetResource,
 ): AssetUrlState {
-  const blocked = blockedAssetUrlState(resource, useFilesystemReadAccess(environmentId));
+  const blocked = blockedAssetUrlState(
+    resource,
+    useFilesystemReadAccess(environmentId, useMessages()),
+  );
   const preparedConnection = usePreparedConnection(environmentId);
   const result = useAtomValue(
     blocked !== null || environmentId === null

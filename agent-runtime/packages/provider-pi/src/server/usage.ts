@@ -3,7 +3,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
-import { expandHomePath } from "@cinderdeck/provider-core/server/pathExpansion";
+import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import {
   parseTimestampMs,
   tokenCount,
@@ -11,8 +11,8 @@ import {
   type ProviderUsageReader,
   type TranscriptUsageFormat,
   type UsageRecord,
-} from "@cinderdeck/provider-core/server/usage";
-import * as HostProcess from "@cinderdeck/shared/HostProcess";
+} from "@t3tools/provider-core/server/usage";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import type { PiSettings } from "../settings.ts";
 import { PI_ARGUMENTS_WITH_VALUES, resolvePiLaunchArgs } from "./mcpInjection.ts";
 
@@ -149,7 +149,7 @@ export const piUsageReader: ProviderUsageReader<PiSettings, Path.Path> = {
   }),
 };
 
-function piLaunchSessionDir(launchArgs: string): string | undefined {
+export function piLaunchSessionDir(launchArgs: string): string | undefined {
   const resolved = resolvePiLaunchArgs(launchArgs);
   if (!resolved.ok) return undefined;
   let sessionDir: string | undefined;
@@ -177,9 +177,9 @@ export function resolvePiSessionsDir(
   home: string,
   path: Path.Path,
 ): string {
-  const sessionDir = environment.PI_CODING_AGENT_SESSION_DIR?.trim();
+  const sessionDir = environment.PI_CODING_AGENT_SESSION_DIR;
   if (sessionDir) return path.resolve(expandHomePath(sessionDir, home));
-  const agentDir = environment.PI_CODING_AGENT_DIR?.trim();
+  const agentDir = environment.PI_CODING_AGENT_DIR;
   return path.resolve(
     agentDir ? expandHomePath(agentDir, home) : path.join(home, ".pi", "agent"),
     "sessions",

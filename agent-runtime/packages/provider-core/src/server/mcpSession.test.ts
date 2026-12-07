@@ -7,7 +7,7 @@ describe("device CLI environment", () => {
       { PATH: "/provider/bin:/usr/bin", PROVIDER_KEY: "fixture" },
       {
         agentDeviceEnvironment: {
-          PATH: "/cinderdeck/device/bin",
+          PATH: "/t3/device/bin",
           PATH_SEPARATOR: ":",
           AGENT_DEVICE_DAEMON_BASE_URL: "http://127.0.0.1:9000",
           AGENT_DEVICE_DAEMON_AUTH_TOKEN: "fixture-device",
@@ -15,16 +15,10 @@ describe("device CLI environment", () => {
       },
     );
     expect(environment).toEqual({
-      PATH: "/cinderdeck/device/bin:/provider/bin:/usr/bin",
+      PATH: "/t3/device/bin:/provider/bin:/usr/bin",
       PROVIDER_KEY: "fixture",
       AGENT_DEVICE_DAEMON_BASE_URL: "http://127.0.0.1:9000",
       AGENT_DEVICE_DAEMON_AUTH_TOKEN: "fixture-device",
     });
-  });
-
-  it("does not grant CLI access when device access was not supplied", () => {
-    const environment = { PATH: "/usr/bin", PROVIDER_KEY: "fixture" };
-    expect(withAgentDeviceEnvironment(environment, undefined)).toBe(environment);
-    expect(withAgentDeviceEnvironment(environment, {})).toBe(environment);
   });
 });

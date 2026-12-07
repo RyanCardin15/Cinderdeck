@@ -1,17 +1,17 @@
-import { availableScratchWorkspaceRoot } from "@cinderdeck/client-runtime/operations/projects";
-import { isScratchProject } from "@cinderdeck/client-runtime/state/projects";
-import type { EnvironmentProject } from "@cinderdeck/client-runtime/state/shell";
+import { availableScratchWorkspaceRoot } from "@t3tools/client-runtime/operations/projects";
+import { isScratchProject } from "@t3tools/client-runtime/state/projects";
+import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
   type EnvironmentId,
   type ProjectId,
   resolveEnvironmentMachineKind,
-} from "@cinderdeck/contracts";
+} from "@t3tools/contracts";
 
 import type { EnvironmentOption } from "../components/BranchToolbar.logic";
 import {
   deriveLogicalProjectKeyFromSettings,
   selectProjectGroupingSettings,
-} from "@cinderdeck/client-runtime/state/project-grouping";
+} from "@t3tools/client-runtime/state/project-grouping";
 import { useProjects } from "../state/entities";
 import { useEnvironments, usePrimaryEnvironmentId } from "../state/environments";
 import { useClientSettings } from "./useSettings";
@@ -37,6 +37,7 @@ export function useLogicalProjectEnvironments(
       projectId,
       label: environment?.label ?? environmentId,
       isPrimary: environmentId === primaryEnvironmentId,
+      pinned: environment?.pinned === true,
       machine: resolveEnvironmentMachineKind(environment?.serverConfig ?? null),
     });
   };
@@ -68,8 +69,11 @@ export function useLogicalProjectEnvironments(
     }
   }
   envs.sort((a, b) => {
+    const aPinned = a.pinned === true;
+    const bPinned = b.pinned === true;
+    if (aPinned !== bPinned) return aPinned ? -1 : 1;
     if (a.isPrimary !== b.isPrimary) return a.isPrimary ? -1 : 1;
-    return a.label.localeCompare(b.label);
+    return a.label.localeCompare(b.label) || a.environmentId.localeCompare(b.environmentId);
   });
   return envs;
 }

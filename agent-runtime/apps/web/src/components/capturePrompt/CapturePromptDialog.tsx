@@ -8,14 +8,14 @@ import {
   type CapturePromptSource,
   type ProviderInstanceId,
   type ThreadId,
-} from "@cinderdeck/contracts";
+} from "@t3tools/contracts";
 import {
   wasBootstrapThreadDeleted,
   wasBootstrapThreadNotCreated,
-} from "@cinderdeck/client-runtime/errors";
-import { deriveThreadTitleSeed } from "@cinderdeck/client-runtime/operations";
-import { squashAtomCommandFailure } from "@cinderdeck/client-runtime/state/runtime";
-import { resolveProjectSettings } from "@cinderdeck/shared/projectSettings";
+} from "@t3tools/client-runtime/errors";
+import { deriveThreadTitleSeed } from "@t3tools/client-runtime/operations";
+import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { Button } from "../ui/button";
 import {
   Dialog,

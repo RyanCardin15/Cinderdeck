@@ -1,3 +1,4 @@
+import { useGT } from "gt-react";
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { ChevronDownIcon, ChevronUpIcon, XIcon } from "lucide-react";
 import { Button } from "../ui/button";
@@ -12,18 +13,19 @@ interface PreviewFindBarProps {
 }
 
 export function PreviewFindBar({ tabId, focusRequestId, onClose }: PreviewFindBarProps) {
+  const gt = useGT();
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [query, setQuery] = useState("");
   const [result, setResult] = useState<{ active: number; matches: number } | null>(null);
 
-  // oxlint-disable-next-line cinderdeck/no-unreasoned-state-sync -- focuses and selects the input DOM node when the bar opens or a find shortcut fires
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- focuses and selects the input DOM node when the bar opens or a find shortcut fires
   useEffect(() => {
     inputRef.current?.focus();
     inputRef.current?.select();
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- Each find shortcut bumps the request id, so an already-open bar refocuses and reselects its query.
   }, [focusRequestId]);
 
-  // oxlint-disable-next-line cinderdeck/no-unreasoned-state-sync -- subscribes to Chromium find results for this tab and stops the search on unmount
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to Chromium find results for this tab and stops the search on unmount
   useEffect(() => {
     if (!previewBridge) return;
     const unsubscribe = previewBridge.onFindResult((event) => {
@@ -80,12 +82,12 @@ export function PreviewFindBar({ tabId, focusRequestId, onClose }: PreviewFindBa
   const navigationDisabled = !result || result.matches === 0;
 
   return (
-    <div className="absolute top-3 right-3 z-40 w-[min(22rem,calc(100%-1.5rem))]">
+    <div className="pointer-events-auto absolute top-3 right-3 z-40 w-[min(22rem,calc(100%-1.5rem))]">
       <InputGroup
         variant="popover"
         size="lg"
         role="search"
-        aria-label="Find in page"
+        aria-label={gt`Find in page`}
         className="w-full"
       >
         <InputGroupInput
@@ -93,8 +95,8 @@ export function PreviewFindBar({ tabId, focusRequestId, onClose }: PreviewFindBa
           type="search"
           size="sm"
           value={query}
-          aria-label="Find in page"
-          placeholder="Find in page"
+          aria-label={gt`Find in page`}
+          placeholder={gt`Find in page`}
           maxLength={200}
           spellCheck={false}
           autoComplete="off"
@@ -114,7 +116,7 @@ export function PreviewFindBar({ tabId, focusRequestId, onClose }: PreviewFindBa
           <Button
             size="icon-xs"
             variant="ghost"
-            aria-label="Previous match"
+            aria-label={gt`Previous match`}
             disabled={navigationDisabled}
             onClick={() => step(false)}
           >
@@ -123,13 +125,13 @@ export function PreviewFindBar({ tabId, focusRequestId, onClose }: PreviewFindBa
           <Button
             size="icon-xs"
             variant="ghost"
-            aria-label="Next match"
+            aria-label={gt`Next match`}
             disabled={navigationDisabled}
             onClick={() => step(true)}
           >
             <ChevronDownIcon />
           </Button>
-          <Button size="icon-xs" variant="ghost" aria-label="Close find" onClick={onClose}>
+          <Button size="icon-xs" variant="ghost" aria-label={gt`Close find`} onClick={onClose}>
             <XIcon />
           </Button>
         </InputGroupAddon>

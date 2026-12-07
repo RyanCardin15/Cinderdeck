@@ -1,5 +1,5 @@
-import { ProviderDriverKind, type ServerProvider } from "@cinderdeck/contracts";
-import { compareSemverVersions } from "@cinderdeck/shared/semver";
+import { ProviderDriverKind, type ServerProvider } from "@t3tools/contracts";
+import { compareSemverVersions } from "@t3tools/shared/semver";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
@@ -13,9 +13,9 @@ import {
   type ProviderMaintenanceCapabilities,
   type ProviderMaintenanceCapabilitiesResolver,
   resolveMiseProviderMaintenance,
-} from "@cinderdeck/provider-core/server/maintenanceResolver";
-import * as ProviderLatestVersions from "@cinderdeck/provider-core/server/ProviderLatestVersions";
-import { parseGenericCliVersion } from "@cinderdeck/provider-core/server/snapshotProbe";
+} from "@t3tools/provider-core/server/maintenanceResolver";
+import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
+import { parseGenericCliVersion } from "@t3tools/provider-core/server/snapshotProbe";
 
 const DRIVER = ProviderDriverKind.make("muse");
 const MUSE_CHANNELS = new Set(["muse-stable", "muse-canary"]);
@@ -118,7 +118,7 @@ export const latestMuseVersion = Effect.fn("latestMuseVersion")(function* (
       Effect.timeout(4_000),
       Effect.orElseSucceed(() => null),
     ),
-    options,
+    { ...options, fallbackToStale: options?.fresh !== true },
   );
 });
 

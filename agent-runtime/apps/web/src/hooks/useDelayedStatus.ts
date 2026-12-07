@@ -2,7 +2,7 @@ import {
   delayedStatusDeadline,
   shownDelayedStatus,
   stepDelayedStatus,
-} from "@cinderdeck/client-runtime/delayed-status";
+} from "@t3tools/client-runtime/delayed-status";
 import { useState } from "react";
 
 import { useDeadlinePassed } from "./useDeadline";

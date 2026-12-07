@@ -1,13 +1,18 @@
-import type { ArchivedSnapshotEntry } from "@cinderdeck/client-runtime/state/threads";
+import type { ArchivedSnapshotEntry } from "@t3tools/client-runtime/state/threads";
 import {
   scopeProject,
   scopeThreadShell,
   type EnvironmentProject,
   type EnvironmentThreadShell,
-} from "@cinderdeck/client-runtime/state/shell";
-import { threadSearchSubject } from "@cinderdeck/client-runtime/state/thread-search";
-import type { EnvironmentId } from "@cinderdeck/contracts";
-import { foldSearchQuery, rankSearchItems, scoreThreadSearch } from "@cinderdeck/shared/paletteSearch";
+} from "@t3tools/client-runtime/state/shell";
+import { threadSearchSubject } from "@t3tools/client-runtime/state/thread-search";
+import type { EnvironmentId } from "@t3tools/contracts";
+import {
+  foldSearchQuery,
+  projectSearchPathTerm,
+  rankSearchItems,
+  scoreThreadSearch,
+} from "@t3tools/shared/paletteSearch";
 import * as Arr from "effect/Array";
 import * as Order from "effect/Order";
 
@@ -63,7 +68,7 @@ export function buildArchivedThreadGroups(input: {
       const groupMatches =
         query.length === 0 ||
         matchesQuery(project.title, query) ||
-        matchesQuery(project.workspaceRoot, query) ||
+        matchesQuery(projectSearchPathTerm(project.workspaceRoot), query) ||
         matchesQuery(environmentLabel, query);
       // Threads match as in every other thread search; the list keeps its own order.
       const matchingThreads = groupMatches

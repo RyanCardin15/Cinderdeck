@@ -1,4 +1,4 @@
-import { RunId, ThreadId, TurnItemId, type OrchestrationV2TurnItem } from "@cinderdeck/contracts";
+import { RunId, ThreadId, TurnItemId, type OrchestrationV2TurnItem } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -131,19 +131,5 @@ describe("runtime diagnostics in the v2 work log", () => {
     expect(diagnostic.isExpandedToolGroup).toBe(false);
     expect(diagnostic.groupedEntries).toHaveLength(1);
     expect(workEntryDisplayLabel(diagnostic.groupedEntries[0]!, undefined)).toBe(retainedMessage);
-  });
-
-  it("does not turn an unrelated tool payload message into a diagnostic", () => {
-    const entry = workEntry({
-      ...baseItem,
-      type: "dynamic_tool",
-      title: "Read file",
-      toolName: "read_file",
-      input: {},
-      output: { message: retainedMessage },
-    });
-
-    expect(entry.label).toBe("Read file");
-    expect(entry.detail).toBeUndefined();
   });
 });

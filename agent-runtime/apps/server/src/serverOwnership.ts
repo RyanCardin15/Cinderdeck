@@ -3,8 +3,8 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
-import { SERVER_EXIT_CODE_STATE_DIR_OWNED } from "@cinderdeck/contracts";
-import * as HostProcess from "@cinderdeck/shared/HostProcess";
+import { SERVER_EXIT_CODE_STATE_DIR_OWNED } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -48,7 +48,7 @@ export class ServerAlreadyRunningError extends Schema.TaggedError<ServerAlreadyR
   override readonly [Runtime.errorExitCode] = SERVER_EXIT_CODE_STATE_DIR_OWNED;
 
   override get message(): string {
-    return `A Cinderdeck server already owns ${this.stateDir}. Stop that server, or use a separate Cinderdeck home and pair with it, then retry. No server was stopped. server-owner.sqlite is the ownership lock; do not delete it while a server is running.`;
+    return `A T3 Code server already owns ${this.stateDir}. Stop that server, or use a separate T3 home and pair with it, then retry. No server was stopped. server-owner.sqlite is the ownership lock; do not delete it while a server is running.`;
   }
 }
 
@@ -59,7 +59,7 @@ export class OlderBootServiceError extends Schema.TaggedError<OlderBootServiceEr
   override readonly [Runtime.errorExitCode] = SERVER_EXIT_CODE_STATE_DIR_OWNED;
 
   override get message(): string {
-    return `A Cinderdeck background service set up for ${this.baseDir} may still run a release without the ownership lock. On that machine, try \`cinderdeck update\` and let it restart (or run \`cinderdeck service restart\` if the update is already installed). If the older launcher cannot update, run \`cinderdeck service uninstall\`, then reinstall with \`cinderdeck service install\` from a current CLI. You can also leave the service uninstalled. Pass \`--base-dir ${this.baseDir}\` to each command, and use \`npx cinderdeck@latest\` if \`cinderdeck\` is not installed or is outdated. Then retry. No server was stopped.`;
+    return `A T3 Code background service set up for ${this.baseDir} may still run a release without the ownership lock. On that machine, try \`t3 update\` and let it restart (or run \`t3 service restart\` if the update is already installed). If the older launcher cannot update, run \`t3 service uninstall\`, then reinstall with \`t3 service install\` from a current CLI. You can also leave the service uninstalled. Pass \`--base-dir ${this.baseDir}\` to each command, and use \`npx t3@latest\` if \`t3\` is not installed or is outdated. Then retry. No server was stopped.`;
   }
 }
 
@@ -88,7 +88,7 @@ const legacyOwnerIsLive = Effect.fn("legacyOwnerIsLive")(function* (
   const runner = yield* ProcessRunner.ProcessRunner;
   const result = yield* runner
     .run({
-      ...legacyOwnerStartTimeCommand(state.pid, platform),
+      ...legacyOwnerStartTimeCommand(state.pid, platform, yield* HostProcess.Environment),
       timeout: Duration.seconds(2),
       maxOutputBytes: 16_384,
     })
@@ -207,6 +207,23 @@ const openOwnershipLock = (stateDir: string) =>
         : new ServerOwnershipError({ stateDir, cause }),
   });
 
+/** Whether a running server holds the ownership lock. Read-only, so it never creates the lock file. */
+export const isServerOwnershipHeld = (statePath: string): boolean => {
+  let db: NodeSqlite.DatabaseSync | undefined;
+  try {
+    db = new NodeSqlite.DatabaseSync(ownershipLockPath(NodePath.dirname(statePath)), {
+      readOnly: true,
+      timeout: 0,
+    });
+    db.prepare("SELECT 1 FROM sqlite_schema").get();
+    return false;
+  } catch (cause) {
+    return isSqliteBusy(cause);
+  } finally {
+    db?.close();
+  }
+};
+
 /** Hold only the ownership lock until the scope closes, without claiming the runtime state. */
 export const holdServerOwnershipLock = Effect.fn("holdServerOwnershipLock")(function* (
   statePath: string,
@@ -259,13 +276,14 @@ export const acquireServerOwnership = Effect.fn("acquireServerOwnership")(functi
     while (!lost) {
       yield* Effect.sleep("5 seconds");
       // Closing another descriptor for this inode releases SQLite's POSIX locks. Stat by path only.
-      const current = yield* Effect.sync(() => {
-        try {
-          return NodeFS.statSync(lockPath, { bigint: true, throwIfNoEntry: false });
-        } catch (cause) {
-          return cause instanceof Error && "code" in cause ? String(cause.code) : "unknown";
-        }
-      });
+      // Off the event loop: a synchronous stat freezes the server until the volume answers.
+      const current = yield* Effect.promise(() =>
+        NodeFS.promises.stat(lockPath, { bigint: true }).catch((cause: unknown) => {
+          const code = cause instanceof Error && "code" in cause ? String(cause.code) : "unknown";
+          // ENOTDIR: a file replaced the state directory, so the lock is gone too.
+          return code === "ENOENT" || code === "ENOTDIR" ? undefined : code;
+        }),
+      );
       if (typeof current === "string") {
         if (!statWarningLogged) {
           yield* Effect.logWarning(
@@ -282,7 +300,7 @@ export const acquireServerOwnership = Effect.fn("acquireServerOwnership")(functi
         current.ino !== lock.identity.ino;
     }
     yield* Effect.logError(
-      `Server ownership lock at ${lockPath} was deleted or replaced. Another server may now share this Cinderdeck home. Stop any other server using this home, then restart this server. Do not delete server-owner.sqlite while a server is running.`,
+      `Server ownership lock at ${lockPath} was deleted or replaced. Another server may now share this T3 home. Stop any other server using this home, then restart this server. Do not delete server-owner.sqlite while a server is running.`,
     );
   }).pipe(Effect.forkScoped);
 

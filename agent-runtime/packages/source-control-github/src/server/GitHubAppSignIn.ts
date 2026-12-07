@@ -3,9 +3,9 @@ import {
   SourceControlSignInError,
   type SourceControlSignInFailure,
   type SourceControlSignInPrompt,
-} from "@cinderdeck/contracts";
-import * as SourceControlHost from "@cinderdeck/source-control-core/server/SourceControlHost";
-import { readSourceControlHostSettings } from "@cinderdeck/source-control-core/shared/definition";
+} from "@t3tools/contracts";
+import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
+import { readSourceControlHostSettings } from "@t3tools/source-control-core/shared/definition";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -19,15 +19,9 @@ import * as Schema from "effect/Schema";
 import * as Schedule from "effect/Schedule";
 import * as Semaphore from "effect/Semaphore";
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
-import * as HostProcess from "@cinderdeck/shared/HostProcess";
+import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
 
 import * as GitHubClient from "../shared/definition.ts";
-
-/**
- * The public client ID of the Cinderdeck for GitHub app, which the device flow needs (no secret).
- * Unset turns the app sign-in off: no app tokens, no sign-in, nothing for clients to show.
- */
-export const CLIENT_ID_VARIABLE = "T3CODE_GITHUB_APP_CLIENT_ID";
 
 const KIND = SourceControlProviderKind.make("github");
 const REQUEST_TIMEOUT = Duration.seconds(15);
@@ -73,7 +67,7 @@ export class GitHubAppSessionError extends Schema.TaggedError<GitHubAppSessionEr
   { host: Schema.String, cause: Schema.Defect() },
 ) {
   override get message(): string {
-    return `Could not refresh the ${GitHubClient.APP_SIGN_IN.appName} sign-in for ${this.host}. Check the server's connection to GitHub, or sign in again in Settings → Source Control.`;
+    return `Could not refresh the ${GitHubClient.APP_SIGN_IN.appName} sign-in for ${this.host}. Check the server's connection to GitHub, or sign in again in Settings → Source control & issues.`;
   }
 }
 
@@ -93,7 +87,7 @@ export class GitHubAppSignIn extends Context.Service<
     readonly wait: (host: string) => Effect.Effect<void, SourceControlSignInError>;
     readonly cancel: (host: string) => Effect.Effect<void>;
   }
->()("@cinderdeck/source-control-github/server/GitHubAppSignIn") {}
+>()("@t3tools/source-control-github/server/GitHubAppSignIn") {}
 
 interface PendingSignIn {
   readonly deferred: Deferred.Deferred<void, SourceControlSignInError>;
@@ -107,7 +101,8 @@ const signInError = (host: string, reason: SourceControlSignInFailure, detail: s
 export const make = Effect.gen(function* () {
   const sourceControlHost = yield* SourceControlHost.SourceControlHost;
   const httpClient = yield* HttpClient.HttpClient;
-  const clientId = (yield* HostProcess.Environment)[CLIENT_ID_VARIABLE]?.trim() ?? "";
+  // Unset turns the app sign-in off: no app tokens, no sign-in, nothing for clients to show.
+  const clientId = Option.getOrElse((yield* FeatureFlags.FeatureFlags).githubAppClientId, () => "");
   const enabled = clientId !== "";
   const scope = yield* Effect.scope;
   const refreshLock = yield* Semaphore.make(1);
@@ -167,7 +162,7 @@ export const make = Effect.gen(function* () {
     httpClient
       .execute(
         HttpClientRequest.post(`https://${host}${path}`).pipe(
-          HttpClientRequest.setHeaders({ accept: "application/json", "user-agent": "cinderdeck" }),
+          HttpClientRequest.setHeaders({ accept: "application/json", "user-agent": "t3code" }),
           HttpClientRequest.bodyUrlParams(body),
         ),
       )
@@ -213,9 +208,15 @@ export const make = Effect.gen(function* () {
       },
       TokenResponse,
     ).pipe(Effect.mapError((cause) => new GitHubAppSessionError({ host, cause })));
-    if (response.error === "bad_refresh_token") {
-      // Final: the user revoked the app or the session lapsed.
-      yield* Effect.logWarning("GitHub refused the app sign-in refresh; signing out.", { host });
+    if (
+      response.error === "bad_refresh_token" ||
+      response.error === "incorrect_client_credentials"
+    ) {
+      // Final: the user revoked the app, the session lapsed, or this server's client cannot refresh it.
+      yield* Effect.logWarning("GitHub refused the app sign-in refresh; signing out.", {
+        host,
+        error: response.error,
+      });
       yield* replaceSession(host, session, null).pipe(Effect.ignore);
       return Option.none<string>();
     }

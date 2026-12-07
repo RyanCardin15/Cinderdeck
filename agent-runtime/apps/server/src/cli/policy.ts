@@ -1,5 +1,5 @@
 import * as Console from "effect/Console";
-import type { ManagedPolicyDocument } from "@cinderdeck/contracts";
+import type { ManagedPolicyDocument } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -11,7 +11,9 @@ import * as CliError from "effect/cli/CliError";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import { listManageableSettings } from "../policy/managedSettings.ts";
 import { macosProfile, windowsAdml, windowsAdmx } from "../policy/policyTemplates.ts";
+import { expandHomePath } from "../os-jank.ts";
 import { isProcessAlive, readPersistedServerRuntimeState } from "../serverRuntimeState.ts";
 import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
 
@@ -40,14 +42,14 @@ const describePolicy = (
   return `${lines.join("\n")}\n`;
 };
 
-/** Whether the server running from this Cinderdeck home loaded the installed policy, which waits for a restart. */
+/** Whether the server running from this T3 home loaded the installed policy, which waits for a restart. */
 export const describeRunningServer = Effect.fn("cli.policy.describeRunningServer")(function* (
   statePath: string,
   installed: Effect.Success<ReturnType<typeof ManagedPolicy.loadedPolicy>>,
 ) {
   const state = yield* readPersistedServerRuntimeState(statePath);
   if (Option.isNone(state) || !isProcessAlive(state.value.pid)) {
-    return "No Cinderdeck server is running from this Cinderdeck home. The installed policy applies when one starts.";
+    return "No T3 Code server is running from this T3 home. The installed policy applies when one starts.";
   }
   const { pid, startedAt, managedPolicy: loaded } = state.value;
   const server = `The running server (pid ${pid}, started ${startedAt})`;
@@ -63,7 +65,7 @@ export const describeRunningServer = Effect.fn("cli.policy.describeRunningServer
     loaded === null
       ? "no policy"
       : `${loaded.organization}'s policy from ${loaded.source} (fingerprint ${loaded.fingerprint})`;
-  return `${server} loaded ${what}. Restart Cinderdeck to apply the installed policy.`;
+  return `${server} loaded ${what}. Restart T3 Code to apply the installed policy.`;
 });
 
 const showCommand = Command.make("show", projectLocationFlags).pipe(
@@ -94,14 +96,15 @@ const checkCommand = Command.make("check", {
   Command.withDescription("Validate a policy file before deploying it."),
   Command.withHandler(
     Effect.fn("cli.policy.check")(function* ({ file }) {
+      const policyFile = yield* expandHomePath(file);
       // Startup treats a missing file as no policy; a draft that is not there checks nothing.
-      if (!(yield* (yield* FileSystem.FileSystem).exists(file))) {
+      if (!(yield* (yield* FileSystem.FileSystem).exists(policyFile))) {
         return yield* new CliError.UserError({
           cause: file,
           userMessage: `No policy file at ${file}.`,
         });
       }
-      const policy = yield* ManagedPolicy.load(file);
+      const policy = yield* ManagedPolicy.load(policyFile);
       yield* Console.log(describePolicy(policy, yield* ManagedPolicy.loadedPolicy(policy)));
     }),
   ),
@@ -127,17 +130,25 @@ const templatesCommand = Command.make("templates", {
   ),
   Command.withHandler(
     Effect.fn("cli.policy.templates")(function* ({ directory, policy }) {
+      // path.join("", ...) writes into the current folder, which the user did not name.
+      if (directory.trim().length === 0) {
+        return yield* new CliError.UserError({
+          cause: directory,
+          userMessage: "The output directory cannot be empty.",
+        });
+      }
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       let document = SAMPLE_POLICY;
       if (Option.isSome(policy)) {
-        if (!(yield* fs.exists(policy.value))) {
+        const file = yield* expandHomePath(policy.value);
+        if (!(yield* fs.exists(file))) {
           return yield* new CliError.UserError({
             cause: policy.value,
             userMessage: `No policy file at ${policy.value}.`,
           });
         }
-        const loaded = (yield* ManagedPolicy.load(policy.value)).document;
+        const loaded = (yield* ManagedPolicy.load(file)).document;
         if (loaded !== undefined) document = loaded;
       }
       const random = yield* SecureRandom.SecureRandom;
@@ -148,10 +159,11 @@ const templatesCommand = Command.make("templates", {
       if (profile._tag === "Invalid") {
         return yield* new CliError.UserError({ cause: document, userMessage: profile.reason });
       }
+      const outputDir = yield* expandHomePath(directory);
       const files = [
-        [path.join(directory, "windows", "cinderdeck.admx"), windowsAdmx()],
-        [path.join(directory, "windows", "en-US", "cinderdeck.adml"), windowsAdml()],
-        [path.join(directory, "macos", "cinderdeck.mobileconfig"), profile.profile],
+        [path.join(outputDir, "windows", "t3code.admx"), windowsAdmx()],
+        [path.join(outputDir, "windows", "en-US", "t3code.adml"), windowsAdml()],
+        [path.join(outputDir, "macos", "t3code.mobileconfig"), profile.profile],
       ] as const;
       for (const [file, contents] of files) {
         yield* fs.makeDirectory(path.dirname(file), { recursive: true });
@@ -162,7 +174,20 @@ const templatesCommand = Command.make("templates", {
   ),
 );
 
+const describeManageableSettings = () =>
+  listManageableSettings()
+    .map(
+      ([path, value]) =>
+        `${path} = ${value === undefined ? "(no default)" : JSON.stringify(value)}`,
+    )
+    .join("\n");
+
+const settingsCommand = Command.make("settings").pipe(
+  Command.withDescription("List the settings a policy can manage, with their defaults."),
+  Command.withHandler(() => Console.log(describeManageableSettings())),
+);
+
 export const policyCommand = Command.make("policy").pipe(
   Command.withDescription("Inspect the administrator's managed policy."),
-  Command.withSubcommands([showCommand, checkCommand, templatesCommand]),
+  Command.withSubcommands([showCommand, checkCommand, settingsCommand, templatesCommand]),
 );

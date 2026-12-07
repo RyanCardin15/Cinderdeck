@@ -8,7 +8,7 @@ final class T3NativeImageViewer: NSObject {
   let identifier: String
   private let completion: (Error?) -> Void
   private let onFinish: () -> Void
-  private weak var sources: CinderdeckPresentationSources?
+  private weak var sources: T3PresentationSources?
   private let sourceIdentifiers: [String]
   private var titles: [String] = []
   private var urls: [URL?] = []
@@ -22,10 +22,10 @@ final class T3NativeImageViewer: NSObject {
   /// Pages showing their decoded original; only the current page and its neighbours keep one.
   private var decoded: Set<Int> = []
   private var currentIndex = 0
-  private var controller: CinderdeckImageViewerController?
+  private var controller: T3ImageViewerController?
   private var finished = false
 
-  init(identifier: String, sources: CinderdeckPresentationSources, sourceIdentifiers: [String],
+  init(identifier: String, sources: T3PresentationSources, sourceIdentifiers: [String],
        onFinish: @escaping () -> Void, completion: @escaping (Error?) -> Void) {
     self.identifier = identifier
     self.sources = sources
@@ -40,7 +40,7 @@ final class T3NativeImageViewer: NSObject {
     self.titles = titles
     files = Array(repeating: nil, count: urls.count)
     currentIndex = selectedIndex
-    let viewer = CinderdeckImageViewerController(titles: titles, selectedIndex: selectedIndex)
+    let viewer = T3ImageViewerController(titles: titles, selectedIndex: selectedIndex)
     viewer.sourceView = { [weak self] index in self?.sourceView(index) }
     viewer.fileForPage = { [weak self] index in self?.file(at: index) }
     viewer.onRetry = { [weak self] index in self?.load(index, retry: true) }
@@ -52,7 +52,7 @@ final class T3NativeImageViewer: NSObject {
     for (index, placeholder) in placeholders.enumerated() {
       if let placeholder { viewer.setImage(placeholder, at: index, full: false) }
     }
-    presenter.present(CinderdeckImageViewerNavigation(viewer: viewer), animated: false) { viewer.animateIn() }
+    presenter.present(T3ImageViewerNavigation(viewer: viewer), animated: false) { viewer.animateIn() }
     for index in urls.indices { load(index, retry: false) }
   }
 
@@ -272,7 +272,7 @@ private extension Array {
 
 /// One zoomable page. Its content never exceeds its bounds at the fitted zoom, so a vertical
 /// drag has nothing to scroll and always reaches the dismiss gesture.
-private final class CinderdeckImageViewerPage: UIView, UIScrollViewDelegate {
+private final class T3ImageViewerPage: UIView, UIScrollViewDelegate {
   let scroll = UIScrollView()
   let imageView = UIImageView()
   private let spinner = UIActivityIndicatorView(style: .large)
@@ -441,8 +441,8 @@ private final class CinderdeckImageViewerPage: UIView, UIScrollViewDelegate {
 
 /// System bars, so UIKit places Close, the title, Save and Share: at the top and bottom of an iPhone,
 /// and in the side bar of an unfolded iPhone Duo.
-private final class CinderdeckImageViewerNavigation: UINavigationController {
-  init(viewer: CinderdeckImageViewerController) {
+private final class T3ImageViewerNavigation: UINavigationController {
+  init(viewer: T3ImageViewerController) {
     super.init(rootViewController: viewer)
     modalPresentationStyle = .overFullScreen
     modalPresentationCapturesStatusBarAppearance = true
@@ -471,7 +471,7 @@ private final class CinderdeckImageViewerNavigation: UINavigationController {
   override var childForHomeIndicatorAutoHidden: UIViewController? { topViewController }
 }
 
-final class CinderdeckImageViewerController: UIViewController, UIScrollViewDelegate, UIGestureRecognizerDelegate {
+final class T3ImageViewerController: UIViewController, UIScrollViewDelegate, UIGestureRecognizerDelegate {
   var sourceView: (Int) -> UIView? = { _ in nil }
   var fileForPage: (Int) -> URL? = { _ in nil }
   var onRetry: (Int) -> Void = { _ in }
@@ -482,7 +482,7 @@ final class CinderdeckImageViewerController: UIViewController, UIScrollViewDeleg
   private var currentIndex: Int
   private let backdrop = UIView()
   private let pager = UIScrollView()
-  private var pages: [CinderdeckImageViewerPage] = []
+  private var pages: [T3ImageViewerPage] = []
   private let titleLabel = UILabel()
   private let counterLabel = UILabel()
   private lazy var dismissPan = UIPanGestureRecognizer(target: self, action: #selector(handleDismissPan(_:)))
@@ -532,7 +532,7 @@ final class CinderdeckImageViewerController: UIViewController, UIScrollViewDeleg
     pager.isHidden = true
     view.addSubview(pager)
     for index in titles.indices {
-      let page = CinderdeckImageViewerPage()
+      let page = T3ImageViewerPage()
       page.imageView.accessibilityLabel = titles[index]
       page.onRetry = { [weak self] in self?.onRetry(index) }
       page.scroll.panGestureRecognizer.require(toFail: dismissPan)
@@ -870,7 +870,7 @@ final class CinderdeckImageViewerController: UIViewController, UIScrollViewDeleg
     PHPhotoLibrary.requestAuthorization(for: .addOnly) { [weak self] status in
       guard status == .authorized || status == .limited else {
         cleanUp()
-        DispatchQueue.main.async { self?.showSaveError("Allow Cinderdeck to add photos in Settings.") }
+        DispatchQueue.main.async { self?.showSaveError("Allow T3 Code to add photos in Settings.") }
         return
       }
       PHPhotoLibrary.shared().performChanges({

@@ -1,18 +1,18 @@
-import type { AssetResource, ThreadId } from "@cinderdeck/contracts";
+import type { AssetResource, ThreadId } from "@t3tools/contracts";
 import {
   audioMimeTypeFromExtension,
   mediaMimeType,
   mediaMimeTypeFromExtension,
-} from "@cinderdeck/shared/mediaPreview";
+} from "@t3tools/shared/mediaPreview";
 
 import {
   classifyMarkdownImageSource,
   markdownImageSourceFragment,
   type MarkdownImageSource,
 } from "./markdownImages.ts";
-import { fileBasename } from "@cinderdeck/shared/path";
-import { splitFilePathPosition } from "@cinderdeck/shared/fileLinks";
-import { splitMarkdownLinkSearchAndHash } from "@cinderdeck/shared/markdownLinks";
+import { fileBasename } from "@t3tools/shared/path";
+import { splitFilePathPosition } from "@t3tools/shared/fileLinks";
+import { splitMarkdownLinkSearchAndHash } from "@t3tools/shared/markdownLinks";
 import {
   mediaFileReference,
   mediaReferenceFileName,

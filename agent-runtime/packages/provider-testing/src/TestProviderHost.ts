@@ -1,5 +1,9 @@
-import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@cinderdeck/contracts";
-import * as ProviderHost from "@cinderdeck/provider-core/server/ProviderHost";
+import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@t3tools/contracts";
+import {
+  noCompatibilityPolicy,
+  type ProviderCompatibilityLookup,
+} from "@t3tools/provider-core/server/compatibility";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -13,12 +17,13 @@ export interface TestProviderHostOptions {
   readonly cwd?: string;
   readonly settings?: ServerSettings;
   readonly runBackgroundWork?: boolean;
+  readonly compatibility?: ProviderCompatibilityLookup;
 }
 
 export class TestProviderHostSettings extends Context.Service<
   TestProviderHostSettings,
   { readonly set: (settings: ServerSettings) => Effect.Effect<void> }
->()("@cinderdeck/provider-testing/TestProviderHost/TestProviderHostSettings") {}
+>()("@t3tools/provider-testing/TestProviderHost/TestProviderHostSettings") {}
 
 export const layer = (
   options: TestProviderHostOptions = {},
@@ -32,7 +37,7 @@ export const layer = (
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const baseDir = yield* fileSystem
-        .makeTempDirectoryScoped({ prefix: "cinderdeck-provider-host-" })
+        .makeTempDirectoryScoped({ prefix: "t3-provider-host-" })
         .pipe(Effect.orDie);
       const stateDir = path.join(baseDir, "userdata");
       const providerStatusCacheDir = path.join(baseDir, "caches");
@@ -43,6 +48,7 @@ export const layer = (
       const settings = yield* Ref.make(options.settings ?? DEFAULT_SERVER_SETTINGS);
       const credentials = new Map<string, Uint8Array>();
       const host = ProviderHost.ProviderHost.of({
+        compatibility: options.compatibility ?? noCompatibilityPolicy,
         paths: {
           cwd: options.cwd ?? process.cwd(),
           baseDir,

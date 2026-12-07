@@ -1,4 +1,4 @@
-import type { ScopedThreadRef } from "@cinderdeck/contracts";
+import type { ScopedThreadRef } from "@t3tools/contracts";
 import { useParams } from "@tanstack/react-router";
 
 import {

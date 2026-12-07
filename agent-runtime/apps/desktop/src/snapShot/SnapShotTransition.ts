@@ -83,7 +83,7 @@ function snapShotAnimationOverlayBounds(
   return { x: left, y: top, width: right - left, height: bottom - top };
 }
 
-export function snapShotAnimationDisplayBounds(
+function snapShotAnimationDisplayBounds(
   displays: ReadonlyArray<Pick<Electron.Display, "bounds">>,
   source: Electron.Rectangle,
   destination: Electron.Rectangle,
@@ -310,7 +310,7 @@ export class SnapShotTransition {
         }
       }
       if (this.waitForCompositorFrame) {
-        // Renderer frames alone can leave a transparent gap; composite the snapshot before revealing Cinderdeck.
+        // Renderer frames alone can leave a transparent gap; composite the snapshot before revealing T3.
         await Promise.all(
           overlays.map(async (overlay) => {
             if (this.active !== active || overlay.window.isDestroyed()) return;

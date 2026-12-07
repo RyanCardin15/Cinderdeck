@@ -41,7 +41,7 @@ beforeEach(() => {
   forkMock.mockReset().mockReturnValue(worker);
 });
 
-it("keeps Cinderdeck alive when Zoom crashes accessibility extraction", async () => {
+it("keeps T3 alive when Zoom crashes accessibility extraction", async () => {
   const process = startSnapShotAccessibilityProcess("accessibility.cjs");
   const read = process.read(request);
   worker.emit("message", "ready");
@@ -49,15 +49,6 @@ it("keeps Cinderdeck alive when Zoom crashes accessibility extraction", async ()
   await read.started;
   worker.emit("exit", null, "SIGABRT");
 
-  assert.isUndefined(await read.result);
-});
-
-it("returns immediately when accessibility crashes before the screenshot is ready", async () => {
-  const process = startSnapShotAccessibilityProcess("accessibility.cjs");
-  worker.emit("exit", null, "SIGABRT");
-
-  const read = process.read(request);
-  await read.started;
   assert.isUndefined(await read.result);
 });
 

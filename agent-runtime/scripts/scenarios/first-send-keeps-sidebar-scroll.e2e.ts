@@ -1,18 +1,18 @@
 import { expect } from "e2e";
 
-import { test, WEB } from "./cinderdeck.ts";
+import { test, WEB } from "./t3.ts";
 
 test(
   "Sending a new thread's first message leaves the sidebar where it was",
   WEB,
-  async ({ cinderdeck, app, browser, screen }) => {
-    const project = await cinderdeck.project("demo");
+  async ({ t3, app, browser, screen }) => {
+    const project = await t3.project("demo");
     for (let index = 1; index <= 12; index += 1) {
-      await cinderdeck.thread({ project, title: `Earlier work ${index}`, messages: ["first"] });
+      await t3.thread({ project, title: `Earlier work ${index}`, messages: ["first"] });
     }
     // Short enough that the Working shelf, below the listed threads, starts out of view.
     await browser.setViewport({ width: 1280, height: 520 });
-    await cinderdeck.open();
+    await t3.open();
     await expect(screen.getByRole("button", "Earlier work 12", { exact: false })).toBeVisible();
     const sidebarScrollTop = () =>
       browser.evaluate(

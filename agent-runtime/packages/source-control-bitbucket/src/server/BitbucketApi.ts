@@ -8,21 +8,23 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import {
+  GitRefName,
   NonNegativeInt,
   requireSettingsSecretLiteral,
   SettingsSecretUnresolvedError,
   SourceControlProviderKind,
   TrimmedNonEmptyString,
+  trimAsciiWhitespace,
   type ServerSettings,
   type SourceControlProviderAuth,
   type SourceControlProviderInfo,
   type SourceControlRepositoryCloneUrls,
   type SourceControlRepositoryVisibility,
-} from "@cinderdeck/contracts";
+} from "@t3tools/contracts";
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
-import { sanitizeBranchFragment } from "@cinderdeck/shared/git";
-import { isSshRemoteUrl } from "@cinderdeck/shared/sourceControl";
-import { recognizeRemoteWith } from "@cinderdeck/source-control-core/shared/definition";
+import { sanitizeBranchFragment } from "@t3tools/shared/git";
+import { isSshRemoteUrl } from "@t3tools/shared/sourceControl";
+import { recognizeRemoteWith } from "@t3tools/source-control-core/shared/definition";
 import { definition } from "../shared/definition.ts";
 
 import {
@@ -31,13 +33,13 @@ import {
   normalizeBitbucketPullRequestRecord,
   type NormalizedBitbucketPullRequestRecord,
 } from "./bitbucketPullRequests.ts";
-import { collectUint8StreamText } from "@cinderdeck/provider-core/server/collectStreamText";
-import * as SourceControlProvider from "@cinderdeck/source-control-core/server/SourceControlProvider";
-import * as SourceControlHost from "@cinderdeck/source-control-core/server/SourceControlHost";
-import { readSourceControlHostSettings } from "@cinderdeck/source-control-core/shared/definition";
+import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
+import * as SourceControlProvider from "@t3tools/source-control-core/server/SourceControlProvider";
+import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
+import { readSourceControlHostSettings } from "@t3tools/source-control-core/shared/definition";
 
 import * as BitbucketClient from "../shared/definition.ts";
-import * as SourceControlRateLimit from "@cinderdeck/source-control-core/server/SourceControlRateLimit";
+import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 
 const DEFAULT_API_BASE_URL = "https://api.bitbucket.org/2.0";
 const DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
@@ -122,6 +124,7 @@ export class BitbucketResponseError extends Schema.TaggedError<BitbucketResponse
     status: Schema.Int,
     responseBodyLength: NonNegativeInt,
     retryAt: Schema.optional(Schema.Number),
+    userFacingDetail: Schema.optional(Schema.String),
   },
 ) {
   get detail(): string {
@@ -304,7 +307,7 @@ const RawBitbucketRepositorySchema = Schema.Struct({
   mainbranch: Schema.optional(
     Schema.NullOr(
       Schema.Struct({
-        name: TrimmedNonEmptyString,
+        name: GitRefName,
       }),
     ),
   ),
@@ -316,7 +319,7 @@ const RawBitbucketBranchingModelSchema = Schema.Struct({
       branch: Schema.optional(
         Schema.NullOr(
           Schema.Struct({
-            name: Schema.optional(TrimmedNonEmptyString),
+            name: Schema.optional(GitRefName),
           }),
         ),
       ),
@@ -393,7 +396,7 @@ export class BitbucketApi extends Context.Service<
       readonly force?: boolean;
     }) => Effect.Effect<void, BitbucketApiError>;
   }
->()("@cinderdeck/source-control-bitbucket/server/BitbucketApi") {}
+>()("@t3tools/source-control-bitbucket/server/BitbucketApi") {}
 
 function nonEmpty(value: string | undefined): Option.Option<string> {
   const trimmed = value?.trim();
@@ -463,7 +466,7 @@ function requireRepositoryLocator(
 
 function parseBitbucketRemoteUrl(remoteUrl: string): BitbucketRepositoryLocator | null {
   const trimmed = remoteUrl.trim();
-  const scpMatch = /^[a-zA-Z0-9._-]+@[^:/]+:(.+)$/.exec(trimmed);
+  const scpMatch = /^[^-@/\\:\s][^/\\:\s]*@[^@:/]+:(.+)$/.exec(trimmed);
   if (scpMatch?.[1]) {
     return parseBitbucketRepositorySlug(scpMatch[1]);
   }
@@ -500,7 +503,7 @@ function defaultChangeRequestTargetBranch(input: {
     return repositoryMainBranch;
   }
 
-  const developmentBranch = development.branch?.name?.trim() ?? development.name?.trim() ?? "";
+  const developmentBranch = trimAsciiWhitespace(development.branch?.name ?? development.name ?? "");
   if (developmentBranch.length === 0 || developmentBranch === "null") {
     return repositoryMainBranch;
   }
@@ -531,7 +534,7 @@ function checkoutBranchName(input: {
     return input.headBranch;
   }
 
-  return `cinderdeck/pr-${input.pullRequestId}/${sanitizeBranchFragment(input.headBranch)}`;
+  return `t3code/pr-${input.pullRequestId}/${sanitizeBranchFragment(input.headBranch)}`;
 }
 
 function repositoryNameWithOwner(
@@ -609,7 +612,7 @@ function authFromCredential(credential: BitbucketCredential | null): SourceContr
     account: Option.none(),
     host: Option.some("bitbucket.org"),
     detail: Option.some(
-      "Add a Bitbucket token in Settings → Source Control, or set the T3CODE_BITBUCKET_* environment variables on the server.",
+      "Add a Bitbucket token in Settings → Source control & issues, or set the T3CODE_BITBUCKET_* environment variables on the server.",
     ),
   };
 }
@@ -1103,8 +1106,20 @@ export const make = Effect.gen(function* () {
     getPullRequest: Effect.fn("BitbucketApi.getPullRequest")(function (input) {
       return getRawPullRequest(input).pipe(Effect.map(normalizeBitbucketPullRequestRecord));
     }),
-    getRepositoryCloneUrls: Effect.fn("BitbucketApi.getRepositoryCloneUrls")(function (input) {
-      return getRepository(input).pipe(Effect.map(normalizeRepositoryCloneUrls));
+    getRepositoryCloneUrls: Effect.fn("BitbucketApi.getRepositoryCloneUrls")(function* (input) {
+      const locator = yield* resolveRepository(input);
+      return yield* getRepositoryFromLocator(locator).pipe(
+        Effect.mapError((error) => {
+          if (error._tag !== "BitbucketResponseError" || error.status !== 404) return error;
+          return new BitbucketResponseError({
+            ...error,
+            userFacingDetail: SourceControlProvider.repositoryNotFoundDetail(
+              `${locator.workspace}/${locator.repoSlug}`,
+            ),
+          });
+        }),
+        Effect.map(normalizeRepositoryCloneUrls),
+      );
     }),
     createRepository: Effect.fn("BitbucketApi.createRepository")(function (input) {
       return requireRepositoryLocator(input.repository).pipe(

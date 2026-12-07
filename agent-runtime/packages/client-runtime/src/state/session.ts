@@ -8,7 +8,7 @@ import {
   EnvironmentScopeRequiredError,
   type ServerConfig,
   sessionGrantsScope,
-} from "@cinderdeck/contracts";
+} from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -271,6 +271,7 @@ function makeEnvironmentSessionAtoms<R, E>(
     preparedConnectionValueAtom,
     sessionStateAtom,
     sessionStateValueAtom,
+    transportSessionAtom,
   };
 }
 

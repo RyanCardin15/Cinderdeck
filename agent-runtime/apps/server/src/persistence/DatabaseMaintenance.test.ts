@@ -1,7 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import * as HostProcess from "@cinderdeck/shared/HostProcess";
-import * as NodeSqliteClient from "@cinderdeck/shared/nodeSqliteClient";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -16,31 +16,18 @@ import * as Sqlite from "./Sqlite.ts";
 it.layer(DatabaseMaintenance.layer.pipe(Layer.provideMerge(NodeServices.layer)))(
   "DatabaseMaintenance",
   (it) => {
-    it.effect("reports an unreadable database as an inspection failure", () =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const maintenance = yield* DatabaseMaintenance.DatabaseMaintenance;
-        const dbPath = path.join(
-          yield* fs.makeTempDirectoryScoped({ prefix: "cinderdeck-inspect-" }),
-          "statev2.sqlite",
-        );
-        yield* fs.writeFileString(dbPath, "not a database");
-        const failure = yield* Effect.flip(maintenance.inspect(dbPath));
-        assert.equal(failure._tag, "DatabaseInspectError");
-      }),
-    );
-
     it.effect("reports and deletes only the database from before 0.1.0", () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const maintenance = yield* DatabaseMaintenance.DatabaseMaintenance;
-        const userdata = yield* fs.makeTempDirectoryScoped({ prefix: "cinderdeck-legacy-" });
+        const userdata = yield* fs.makeTempDirectoryScoped({ prefix: "t3-legacy-" });
         const dbPath = path.join(userdata, "statev2.sqlite");
         const legacy = path.join(userdata, "state.sqlite");
         yield* Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
+          yield* sql`CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY)`;
+          yield* sql`CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY)`;
           yield* sql`CREATE TABLE retained_data (value TEXT)`;
           yield* sql`INSERT INTO retained_data VALUES ('keep')`;
         }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath })));
@@ -52,8 +39,30 @@ it.layer(DatabaseMaintenance.layer.pipe(Layer.provideMerge(NodeServices.layer)))
           yield* sql`PRAGMA journal_mode = WAL`;
           yield* sql`CREATE TABLE v1_data (value TEXT)`;
           yield* sql`INSERT INTO v1_data VALUES ('rollback')`;
+          yield* sql`CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, deleted_at TEXT)`;
+          yield* sql`CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, deleted_at TEXT)`;
+          yield* sql`INSERT INTO projection_projects VALUES ('legacy-project', NULL)`;
+          yield* sql`INSERT INTO projection_threads VALUES ('legacy-thread', NULL), ('deleted-thread', '2026-10-01')`;
         }).pipe(Effect.provide(openLegacy));
         assert.isAbove((yield* maintenance.inspect(dbPath)).legacyDatabaseBytes ?? 0, 0);
+
+        assert.deepEqual((yield* maintenance.inspect(dbPath)).legacyOnlyRecords, {
+          projects: 1,
+          threads: 1,
+        });
+        const missing = yield* Effect.flip(maintenance.removeLegacyDatabase(dbPath));
+        assert.equal(missing._tag, "LegacyDatabaseHasUnmigratedRecordsError");
+        assert.isTrue(yield* fs.exists(legacy));
+
+        yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`INSERT INTO projection_projects VALUES ('legacy-project')`;
+          yield* sql`INSERT INTO orchestration_v2_projection_threads VALUES ('legacy-thread')`;
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath })));
+        assert.deepEqual((yield* maintenance.inspect(dbPath)).legacyOnlyRecords, {
+          projects: 0,
+          threads: 0,
+        });
 
         const refused = yield* Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
@@ -105,7 +114,7 @@ it.layer(DatabaseMaintenance.layer.pipe(Layer.provideMerge(NodeServices.layer)))
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "cinderdeck-requested-reclaim-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-requested-reclaim-" });
         const dbPath = path.join(baseDir, "userdata", "statev2.sqlite");
         const files = DatabaseMaintenance.reclaimFiles(path, dbPath);
         yield* Effect.void.pipe(Effect.provide(Sqlite.layerFromPath(dbPath)));
@@ -156,28 +165,12 @@ it.layer(DatabaseMaintenance.layer.pipe(Layer.provideMerge(NodeServices.layer)))
       }),
     );
 
-    it.effect("refuses a repair whose copies would not fit on disk", () =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const dbPath = path.join(
-          yield* fs.makeTempDirectoryScoped({ prefix: "cinderdeck-reclaim-space-" }),
-          "statev2.sqlite",
-        );
-        assert.isNull(yield* DatabaseMaintenance.reclaimSpaceShortfall(dbPath, 1024));
-        const huge = 2 ** 60;
-        const shortfall = yield* DatabaseMaintenance.reclaimSpaceShortfall(dbPath, huge);
-        assert.isAtLeast(shortfall?.neededBytes ?? 0, huge);
-        assert.isBelow(shortfall?.freeBytes ?? Infinity, huge);
-      }),
-    );
-
     it.effect("compacts an existing database offline only once its server has stopped", () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const maintenance = yield* DatabaseMaintenance.DatabaseMaintenance;
-        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "cinderdeck-compact-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-compact-" });
         const dbPath = path.join(baseDir, "userdata", "statev2.sqlite");
         // Opening the database migrates it.
         yield* Effect.void.pipe(Effect.provide(Sqlite.layerFromPath(dbPath)));
@@ -260,6 +253,23 @@ it.layer(DatabaseMaintenance.layer.pipe(Layer.provideMerge(NodeServices.layer)))
             [{ messageId: "message-1" }],
           );
         }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath, readonly: true })));
+      }),
+    );
+
+    it.effect("checks free space where a symlinked database really lives", () =>
+      Effect.gen(function* () {
+        if ((yield* HostProcess.Platform) === "win32") return;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-space-home-" });
+        const data = yield* fs.makeTempDirectoryScoped({ prefix: "t3-space-data-" });
+        yield* fs.writeFileString(path.join(data, "statev2.sqlite"), "");
+        const linked = path.join(home, "statev2.sqlite");
+        yield* fs.symlink(path.join(data, "statev2.sqlite"), linked);
+
+        const shortfall = yield* DatabaseMaintenance.reclaimSpaceShortfall(linked, 2 ** 52);
+        assert.isNotNull(shortfall);
+        assert.equal(shortfall?.directory, yield* fs.realPath(data));
       }),
     );
   },

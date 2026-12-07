@@ -28,14 +28,13 @@ export const ComposerImageThumbnail = memo(function ComposerImageThumbnail({
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const src = preview.file === file ? preview.src : readComposerImageThumbnail(file);
 
-  // oxlint-disable-next-line cinderdeck/no-unreasoned-state-sync -- owns the local blob URL and decodes its replacement before swapping the visible image
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- owns the local blob URL and decodes its replacement before swapping the visible image
   useLayoutEffect(() => {
     let disposed = false;
     let localUrl: string | undefined;
     const cached = readComposerImageThumbnail(file);
     if (file.size <= MAX_COMPRESSIBLE_SOURCE_BYTES && !isHeicImageFile(file) && !cached) {
       localUrl = URL.createObjectURL(file);
-      // oxlint-disable-next-line react/set-state-in-effect -- the blob URL is created and revoked by this effect
       setPreview({ file, src: localUrl });
     }
     if (cached === undefined) {

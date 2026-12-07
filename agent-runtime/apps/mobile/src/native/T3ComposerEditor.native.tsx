@@ -1,10 +1,13 @@
-import { PASTED_TEXT_ATTACHMENT_THRESHOLD_BYTES } from "@cinderdeck/client-runtime/text-paste";
-import { PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "@cinderdeck/contracts";
-import { collectComposerInlineTokens } from "@cinderdeck/shared/composerInlineTokens";
+import { PASTED_TEXT_ATTACHMENT_THRESHOLD_BYTES } from "@t3tools/client-runtime/text-paste";
+import { PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "@t3tools/contracts";
+import { collectComposerInlineTokens } from "@t3tools/shared/composerInlineTokens";
+import { markdownMathRanges } from "@t3tools/shared/markdownMath";
+import { fileDisplayName } from "@t3tools/shared/path";
 import { composerContextEditorTokens, composerSkillLabels } from "../lib/composerContext";
 import { DEFAULT_COMPOSER_ENTER_BEHAVIOR } from "../lib/composerEnterBehavior";
 import { useComposerModelTokens } from "./useComposerModelTokens";
 import { requireNativeView } from "expo";
+import { useMessages } from "gt-react-native";
 import { TextInputWrapper } from "expo-paste-input";
 import {
   useCallback,
@@ -22,13 +25,14 @@ import {
   composerChipSizeSuffix,
   contextChipIcon,
   contextChipAccent,
+  contextChipLabel,
   contextChipPresentation,
   contextRecordFileName,
 } from "../lib/composerChipPresentation";
+import { useFormattingLocale } from "../i18n/formattingLocale";
 import { contextChipIconUri, modelChipIcon, modelChipIconUri } from "../lib/contextChipIconSource";
 import { MOBILE_TYPOGRAPHY } from "../lib/typography";
 import { useNativePaste } from "../lib/useNativePaste";
-import { FONT_FAMILIES } from "../lib/fontFamilies";
 import { useAppearancePreferences } from "../features/settings/appearance/AppearancePreferencesProvider";
 import { useUniwindTheme } from "../lib/useUniwindTheme";
 import { createNativeComposerTheme } from "../lib/nativeComposerTheme";
@@ -123,11 +127,6 @@ function settleViewCommand(command: Promise<void> | undefined): void {
   command?.catch(() => undefined);
 }
 
-function basename(path: string): string {
-  const separator = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
-  return separator >= 0 ? path.slice(separator + 1) : path;
-}
-
 export function ComposerEditor({
   ref,
   skills = EMPTY_SKILLS,
@@ -146,6 +145,8 @@ export function ComposerEditor({
   contentInsetVertical = 0,
   ...props
 }: ComposerEditorProps) {
+  const messages = useMessages();
+  const locale = useFormattingLocale();
   const nativeRef = useRef<NativeComposerEditorRef>(null);
   const mostRecentEventCountRef = useRef(0);
   const [mostRecentEventCount, setMostRecentEventCount] = useState(0);
@@ -156,11 +157,12 @@ export function ComposerEditor({
   // an abandoned render from leaking a trailing token into the next one.
   const [confirmedTokens, setConfirmedTokens] = useState(() => ({
     value: props.value,
-    tokens: collectComposerInlineTokens(props.value),
+    tokens: collectComposerInlineTokens(props.value, { findMath: markdownMathRanges }),
   }));
   let tokens = confirmedTokens.tokens;
   if (confirmedTokens.value !== props.value) {
     tokens = collectComposerInlineTokens(props.value, {
+      findMath: markdownMathRanges,
       preserveTrailingFrom: confirmedTokens.tokens,
     });
     setConfirmedTokens({ value: props.value, tokens });
@@ -201,7 +203,8 @@ export function ComposerEditor({
         );
         return {
           // Android taps only known token types; a model chip opens like a skill chip.
-          type: token.type === "model" ? "skill" : token.type,
+          type:
+            token.type === "model" ? "skill" : token.type === "citation" ? "context" : token.type,
           source: token.source,
           start: token.start,
           end: token.end,
@@ -216,9 +219,11 @@ export function ComposerEditor({
               : model
                 ? model.label
                 : token.type === "context"
-                  ? `${token.label}${props.context?.records.some((record) => record.contextId === token.contextId) ? "" : " · unavailable"}`
-                  : basename(token.value),
-          detail: token.type === "context" ? composerChipSizeSuffix(record) : "",
+                  ? contextChipLabel(token.label, record !== undefined, messages)
+                  : token.type === "citation"
+                    ? token.value
+                    : fileDisplayName(token.value),
+          detail: token.type === "context" ? composerChipSizeSuffix(record, messages, locale) : "",
           iconUri: model ? modelChipIconUri(model) : contextChipIconUri(icon),
           tintsIcon: model ? modelChipIcon(model).tintsIcon : icon.kind === "chip",
         };
@@ -233,6 +238,8 @@ export function ComposerEditor({
     modelTokens,
     theme,
     chipTextColor,
+    messages,
+    locale,
   ]);
   // Every render resolves against the snapshot history, so a render whose
   // (value, selection) lags the acknowledged native state is stamped behind
@@ -261,7 +268,7 @@ export function ComposerEditor({
     mostRecentEventCount: controlledEventCount,
     isNativeEcho,
   });
-  // oxlint-disable-next-line cinderdeck/no-unreasoned-state-sync -- prunes native editor event snapshots once a committed payload acknowledges them
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- prunes native editor event snapshots once a committed payload acknowledges them
   useEffect(() => {
     if (!acknowledgesLatestNativeEvent) return;
     nativeEventSnapshotsRef.current = pruneAcknowledgedComposerNativeEvents(
@@ -270,7 +277,7 @@ export function ComposerEditor({
     );
   }, [acknowledgesLatestNativeEvent, mostRecentEventCount, nativeEventSnapshotsRef]);
   const assumedValue = props.value;
-  // oxlint-disable-next-line cinderdeck/no-unreasoned-state-sync -- records the committed controlled payload as the native editor's assumed state
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- records the committed controlled payload as the native editor's assumed state
   useEffect(() => {
     // Newer native events make this payload stale; do not record it as applied.
     if (isNativeEcho || controlledEventCount !== mostRecentEventCountRef.current) return;
@@ -306,13 +313,13 @@ export function ComposerEditor({
     },
     [nativeEventSnapshotsRef],
   );
-  const { systemColorsActive } = useAppearancePreferences();
+  const { systemColorsActive, fontFamilies } = useAppearancePreferences();
   const themeJson = JSON.stringify({
     ...createNativeComposerTheme(theme),
     selection: Platform.OS === "android" || systemColorsActive ? theme["--color-focus"] : null,
   });
   const resolvedTextStyle = StyleSheet.flatten(textStyle) ?? {};
-  const regularFontFamily = FONT_FAMILIES.regular;
+  const regularFontFamily = fontFamilies.regular;
   return (
     <TextInputWrapper onPaste={handlePaste} style={[{ minHeight: 0 }, style]}>
       <NativeView

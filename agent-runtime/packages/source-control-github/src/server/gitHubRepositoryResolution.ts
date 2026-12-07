@@ -1,6 +1,6 @@
-import { normalizeGitRemoteUrl } from "@cinderdeck/shared/git";
-import { isSshRemoteUrl } from "@cinderdeck/shared/sourceControl";
-import { parseGitRemoteHost } from "@cinderdeck/source-control-core/shared/definition";
+import { normalizeGitRemoteUrl } from "@t3tools/shared/git";
+import { isSshRemoteUrl } from "@t3tools/shared/sourceControl";
+import { parseGitRemoteHost } from "@t3tools/source-control-core/shared/definition";
 import { definition } from "../shared/definition.ts";
 import { isGitHubHost } from "./GitHubCredentials.ts";
 
@@ -166,7 +166,9 @@ function apiHostForSshAlias(host: string): string | null | undefined {
 export function gitHubApiHostForRemote(remoteUrl: string): string | null {
   const remote = parseGitRemoteHost(remoteUrl);
   if (remote === null) return null;
-  const host = new URL(`https://${remote.host}`).host.toLowerCase();
+  const parsed = URL.parse(`https://${remote.host}`);
+  if (parsed === null) return null;
+  const host = parsed.host.toLowerCase();
   if (isSshRemoteUrl(remoteUrl)) {
     const aliased = apiHostForSshAlias(host);
     if (aliased !== undefined) return aliased;

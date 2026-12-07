@@ -1,14 +1,14 @@
 import {
   applyCommandOutputFrame,
   EMPTY_COMMAND_OUTPUT,
-} from "@cinderdeck/client-runtime/state/command-output";
+} from "@t3tools/client-runtime/state/command-output";
 import {
   GUEST_COMMAND_OUTPUT_ROUTE,
   GUEST_ITEM_ROUTE,
   GUEST_SHARE_PARAM,
   OrchestrationV2CommandOutputFrame,
   OrchestrationV2GetTurnItemResult,
-} from "@cinderdeck/contracts";
+} from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -16,6 +16,9 @@ import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { Atom } from "effect/reactivity";
+import { msg } from "gt-react";
+
+import { m } from "~/i18n/messages";
 
 import type { TurnItemSource } from "../chat/timelineRowContext";
 
@@ -49,7 +52,7 @@ const guestItemDetailAtom = Atom.family((key: string) => {
   return Atom.make(
     Effect.tryPromise({
       try: () => fetchGuestItemDetail(shareId, itemId),
-      catch: () => new GuestItemReadError({ message: "Could not load this item." }),
+      catch: () => new GuestItemReadError({ message: m(msg("Could not load this item.")) }),
     }),
   );
 });
@@ -75,7 +78,9 @@ const guestCommandOutputAtom = Atom.family((key: string) => {
           if (source.readyState === EventSource.CLOSED) {
             Queue.failCauseUnsafe(
               queue,
-              Cause.fail(new GuestItemReadError({ message: "Output is no longer available." })),
+              Cause.fail(
+                new GuestItemReadError({ message: m(msg("Output is no longer available.")) }),
+              ),
             );
           }
         });

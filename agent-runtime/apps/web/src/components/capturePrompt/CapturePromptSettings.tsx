@@ -1,4 +1,4 @@
-import type { CapturePromptSettings as Settings } from "@cinderdeck/contracts";
+import type { CapturePromptSettings as Settings } from "@t3tools/contracts";
 import { useEffect, useState } from "react";
 import { Button } from "../ui/button";
 import { SettingsPageContainer, SettingsSection } from "../settings/settingsLayout";

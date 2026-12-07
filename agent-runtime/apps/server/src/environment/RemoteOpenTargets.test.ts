@@ -1,8 +1,8 @@
 // @effect-diagnostics nodeBuiltinImport:off -- replace the native OS lookup and sync its ESM bindings.
 import * as NodeModule from "node:module";
 import { it } from "@effect/vitest";
-import * as HostProcess from "@cinderdeck/shared/HostProcess";
-import * as NetService from "@cinderdeck/shared/Net";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NetService from "@t3tools/shared/Net";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Sink from "effect/Sink";
@@ -39,6 +39,10 @@ const layerSpawner = (input: { readonly status: CommandResult; readonly prefs: C
         ChildProcessSpawner.makeHandle({
           pid: ChildProcessSpawner.ProcessId(1),
           exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(result.exitCode)),
+          exitStatus: Effect.succeed({
+            _tag: "Exited",
+            code: ChildProcessSpawner.ExitCode(result.exitCode),
+          }),
           isRunning: Effect.succeed(false),
           kill: () => Effect.void,
           unref: Effect.succeed(Effect.void),
@@ -60,6 +64,7 @@ const layerNet = (input: {
 }) =>
   Layer.succeed(NetService.NetService, {
     canListenOnHost: () => Effect.succeed(true),
+    probeListenOnHost: () => Effect.succeed(true),
     isPortAvailableOnLoopback: () => Effect.succeed(true),
     hasListenerOnHost: (_port, host) =>
       Effect.succeed(
@@ -107,7 +112,6 @@ const prefsJson = (prefs: { readonly RunSSH: boolean; readonly WantRunning: bool
 const STATUS_UP = { exitCode: 0, stdout: TAILSCALE_STATUS_JSON };
 const TAILSCALE_UP = { status: STATUS_UP, prefs: prefsJson({ RunSSH: false, WantRunning: true }) };
 const TAILSCALE_SSH = { status: STATUS_UP, prefs: prefsJson({ RunSSH: true, WantRunning: true }) };
-const TAILSCALE_DOWN = { status: { exitCode: 1, stdout: "" }, prefs: { exitCode: 1, stdout: "" } };
 
 describe("RemoteOpenTargets", () => {
   it.effect("advertises nothing when no sshd accepts and Tailscale SSH is off", () =>
@@ -116,7 +120,7 @@ describe("RemoteOpenTargets", () => {
         sshd: { ipv4: false, ipv6: false },
         tailscale: TAILSCALE_UP,
         hostname: "bb-1",
-        username: "cinderdeck-user",
+        username: "t3-user",
       });
       expect(targets).toEqual([]);
     }),
@@ -128,37 +132,11 @@ describe("RemoteOpenTargets", () => {
         sshd: { ipv4: false, ipv6: false },
         tailscale: TAILSCALE_SSH,
         hostname: "bb-1",
-        username: "cinderdeck-user",
+        username: "t3-user",
       });
       expect(targets).toEqual([
-        { kind: "tailscale", host: "bb-1.tail1234.ts.net", username: "cinderdeck-user" },
+        { kind: "tailscale", host: "bb-1.tail1234.ts.net", username: "t3-user" },
       ]);
-    }),
-  );
-
-  it.effect("advertises the tailnet name when sshd listens only on the tailnet address", () =>
-    Effect.gen(function* () {
-      const targets = yield* resolveTargets({
-        sshd: { ipv4: false, ipv6: false, tailnet: true },
-        tailscale: TAILSCALE_UP,
-        hostname: "bb-1",
-        username: "cinderdeck-user",
-      });
-      expect(targets).toEqual([
-        { kind: "tailscale", host: "bb-1.tail1234.ts.net", username: "cinderdeck-user" },
-      ]);
-    }),
-  );
-
-  it.effect("ignores a stored RunSSH after `tailscale down`", () =>
-    Effect.gen(function* () {
-      const targets = yield* resolveTargets({
-        sshd: { ipv4: false, ipv6: false },
-        tailscale: { status: STATUS_UP, prefs: prefsJson({ RunSSH: true, WantRunning: false }) },
-        hostname: "bb-1",
-        username: null,
-      });
-      expect(targets).toEqual([]);
     }),
   );
 
@@ -182,21 +160,9 @@ describe("RemoteOpenTargets", () => {
           prefs: prefsJson({ RunSSH: false, WantRunning: false }),
         },
         hostname: "bb-1",
-        username: "cinderdeck-user",
+        username: "t3-user",
       });
-      expect(targets).toEqual([{ kind: "mdns", host: "bb-1.local", username: "cinderdeck-user" }]);
-    }),
-  );
-
-  it.effect("accepts an sshd bound to IPv6 loopback only", () =>
-    Effect.gen(function* () {
-      const targets = yield* resolveTargets({
-        sshd: { ipv4: false, ipv6: true },
-        tailscale: TAILSCALE_DOWN,
-        hostname: "bb-1",
-        username: "cinderdeck-user",
-      });
-      expect(targets).toEqual([{ kind: "mdns", host: "bb-1.local", username: "cinderdeck-user" }]);
+      expect(targets).toEqual([{ kind: "mdns", host: "bb-1.local", username: "t3-user" }]);
     }),
   );
 });

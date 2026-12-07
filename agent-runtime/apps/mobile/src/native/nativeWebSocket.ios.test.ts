@@ -24,7 +24,7 @@ function setup() {
     listeners.get(event)?.(payload as never);
   const sockets = new NativeWebSocket.Sockets(native);
   const events: Array<Record<string, unknown>> = [];
-  const socket = new NativeWebSocket.Connection(sockets, "ws://host/ws", ["cinderdeck"]);
+  const socket = new NativeWebSocket.Connection(sockets, "ws://host/ws", ["t3"]);
   for (const type of ["open", "message", "error", "close"] as const) {
     socket.addEventListener(type, (event) => events.push({ ...event }));
   }
@@ -34,7 +34,7 @@ function setup() {
 describe("NativeWebSocket", () => {
   it("opens, then delivers text and binary frames as string and ArrayBuffer", () => {
     const { native, emit, socket, events, id } = setup();
-    expect(native.connect).toHaveBeenCalledWith("ws://host/ws", ["cinderdeck"]);
+    expect(native.connect).toHaveBeenCalledWith("ws://host/ws", ["t3"]);
     expect(socket.readyState).toBe(NativeWebSocket.Connection.CONNECTING);
     expect(() => socket.send("early")).toThrow(/connecting/);
 
@@ -67,38 +67,6 @@ describe("NativeWebSocket", () => {
     expect(events.slice(1)).toEqual([
       { type: "close", code: 1001, reason: "going away", wasClean: true },
     ]);
-  });
-
-  it("fires error before close when the handshake fails", () => {
-    const { emit, events, id } = setup();
-    emit("error", { id, message: "connection refused" });
-    emit("close", { id, code: 1006, reason: "", wasClean: false });
-    expect(events).toEqual([
-      { type: "error", message: "connection refused" },
-      { type: "close", code: 1006, reason: "", wasClean: false },
-    ]);
-  });
-
-  it("closes through the native module once and honours once listeners", () => {
-    const { native, emit, socket, id } = setup();
-    const once = vi.fn();
-    const always = vi.fn();
-    socket.addEventListener("close", once, { once: true });
-    socket.addEventListener("close", always);
-    socket.addEventListener("close", always);
-    emit("open", { id });
-    socket.close(1000, "done");
-    socket.close(1000, "again");
-    expect(socket.readyState).toBe(NativeWebSocket.Connection.CLOSING);
-    expect(native.close).toHaveBeenCalledTimes(1);
-    expect(native.close).toHaveBeenCalledWith(id, 1000, "done");
-    expect(() => socket.send("after close")).not.toThrow();
-    expect(native.sendText).not.toHaveBeenCalled();
-
-    socket.removeEventListener("close", always);
-    emit("close", { id, code: 1000, reason: "", wasClean: true });
-    expect(once).toHaveBeenCalledTimes(1);
-    expect(always).not.toHaveBeenCalled();
   });
 
   it("closes open sockets and stops listening when disposed", () => {

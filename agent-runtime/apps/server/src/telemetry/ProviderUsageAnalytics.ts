@@ -14,7 +14,7 @@ import type {
   RunId,
   RuntimeMode,
   TurnTokenUsage,
-} from "@cinderdeck/contracts";
+} from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -23,10 +23,10 @@ import * as Layer from "effect/Layer";
 import {
   getModelSelectionBooleanOptionValue,
   getModelSelectionStringOptionValue,
-} from "@cinderdeck/shared/model";
+} from "@t3tools/shared/model";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as AnalyticsService from "./AnalyticsService.ts";
-import { catalogModelLabel } from "./ProviderDimensions.ts";
+import { modelLabel } from "./ProviderDimensions.ts";
 
 // Bump when a field changes meaning, so reports can split old and new rows.
 const REPORT_VERSION = 2;
@@ -74,8 +74,8 @@ export interface RunSettledReport {
 }
 
 type Properties = Readonly<Record<string, unknown>>;
-/** Maps a native model id to a vendor catalog label, or undefined to keep it out. */
-export type ModelLabeler = (model: string) => string | undefined;
+/** Maps a driver's native model id to the name analytics reports. */
+export type ModelLabeler = (driver: string, model: string) => string;
 
 const TERMINAL_STATUSES: ReadonlySet<OrchestrationV2ProviderTurn["status"]> = new Set([
   "completed",
@@ -131,7 +131,7 @@ function selectedServiceTier(selection: ModelSelection): string | undefined {
  */
 function modelObservation(
   models: ReadonlyArray<ReadonlyArray<string> | undefined>,
-  label: ModelLabeler,
+  label: (model: string) => string,
 ): Properties {
   const distinct = new Set(models.flatMap((entry) => entry ?? []));
   if (distinct.size > 1) return { mixedModels: true };
@@ -143,7 +143,7 @@ function modelObservation(
 
 function selectionProperties(
   context: ProviderTurnAnalyticsContext | undefined,
-  label: ModelLabeler,
+  label: (model: string) => string,
 ) {
   const selection = context?.modelSelection;
   return defined({
@@ -158,7 +158,7 @@ function selectionProperties(
 
 function childKind(context: ProviderTurnAnalyticsContext | undefined) {
   if (context?.segment === "native_child") return "native";
-  return context?.origin?.subagent === true ? "cinderdeck" : undefined;
+  return context?.origin?.subagent === true ? "t3" : undefined;
 }
 
 function counters(usage: TurnTokenUsage | undefined): Properties {
@@ -173,10 +173,11 @@ function counters(usage: TurnTokenUsage | undefined): Properties {
 
 export function providerTurnProperties(
   report: ProviderTurnReport,
-  label: ModelLabeler,
+  labeler: ModelLabeler,
 ): Properties {
   const { providerTurn, context } = report;
   const usage = providerTurn.turnTokenUsage;
+  const label = (model: string) => labeler(report.driver, model);
   return defined({
     reportVersion: REPORT_VERSION,
     provider: report.driver,
@@ -262,7 +263,7 @@ const MAX_TRACKED_RUNS = 2048;
  * replaces its earlier copy, a settled run ignores late turns, and a run whose
  * initial attempt started before this process reports `lifecycleObserved: false`.
  */
-export class RequestUsageLedger {
+class RequestUsageLedger {
   private readonly open = new Map<RunId, RequestEntry>();
   private readonly settled = new Set<RunId>();
 
@@ -296,13 +297,15 @@ export class RequestUsageLedger {
     });
   }
 
-  settle(report: RunSettledReport, label: ModelLabeler): Properties | undefined {
+  settle(report: RunSettledReport, labeler: ModelLabeler): Properties | undefined {
     if (this.settled.has(report.runId)) return undefined;
     this.settled.add(report.runId);
     evictOldest(this.settled);
     const entry = this.open.get(report.runId);
     this.open.delete(report.runId);
     if (entry === undefined) return undefined;
+    const provider = entry.driver ?? "unknown";
+    const label = (model: string) => labeler(provider, model);
 
     const turns = [...entry.turns.values()];
     const root = turns.filter((turn) => !turn.child);
@@ -332,7 +335,7 @@ export class RequestUsageLedger {
 
     return defined({
       reportVersion: REPORT_VERSION,
-      provider: entry.driver ?? "unknown",
+      provider,
       requestKind: requestKind(entry.context?.origin),
       restartContinuation: entry.context?.restartContinuation === true ? true : undefined,
       terminalStatus: report.status,
@@ -385,7 +388,7 @@ export class ProviderTurnAnalytics extends Context.Reference<{
   }) => Effect.Effect<void>;
   readonly turnCompleted: (report: ProviderTurnReport) => Effect.Effect<void>;
   readonly runSettled: (report: RunSettledReport) => Effect.Effect<void>;
-}>("cinderdeck/telemetry/ProviderTurnAnalytics", {
+}>("t3/telemetry/ProviderTurnAnalytics", {
   defaultValue: () => ({
     runStarted: () => Effect.void,
     turnCompleted: () => Effect.void,
@@ -402,8 +405,8 @@ export const layer = Layer.effect(
     const labeler = Effect.map(
       registry.getProviders,
       (providers): ModelLabeler =>
-        (model) =>
-          catalogModelLabel(providers, model),
+        (driver, model) =>
+          modelLabel(providers, driver, model),
     );
     return {
       runStarted: Effect.fn("ProviderTurnAnalytics.runStarted")((input) =>

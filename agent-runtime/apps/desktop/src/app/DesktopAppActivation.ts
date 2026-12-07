@@ -11,9 +11,9 @@ import {
   DESKTOP_APP_ACTIVATION_PROTOCOL_VERSION,
   DesktopAppActivationRequest,
   type DesktopAppActivationResponse,
-} from "@cinderdeck/contracts";
-import { resolveDesktopAppControlAddress } from "@cinderdeck/shared/desktopAppControl";
-import * as HostProcess from "@cinderdeck/shared/HostProcess";
+} from "@t3tools/contracts";
+import { resolveDesktopAppControlAddress } from "@t3tools/shared/desktopAppControl";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -290,7 +290,7 @@ export class DesktopAppActivation extends Context.Service<
     readonly setRendererReady: (ready: boolean) => Effect.Effect<void>;
     readonly complete: (response: DesktopAppActivationResponse) => Effect.Effect<void>;
   }
->()("@cinderdeck/desktop/app/DesktopAppActivation") {}
+>()("@t3tools/desktop/app/DesktopAppActivation") {}
 
 const { logWarning } = makeComponentLogger("desktop-app-activation");
 
@@ -374,9 +374,11 @@ export const make = Effect.gen(function* () {
           if (event.isMainFrame && !event.isSameDocument) clearRegisteredRenderer();
         };
         webContents.on("did-start-navigation", onNavigation);
+        webContents.on("render-process-gone", onUnavailable);
         webContents.once("destroyed", onUnavailable);
         detachRendererListeners = () => {
           webContents.removeListener("did-start-navigation", onNavigation);
+          webContents.removeListener("render-process-gone", onUnavailable);
           webContents.removeListener("destroyed", onUnavailable);
         };
       }

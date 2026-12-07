@@ -20,7 +20,7 @@ import {
   RuntimeRequestId,
   ThreadId,
   TurnItemId,
-} from "@cinderdeck/contracts";
+} from "@t3tools/contracts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- derive ids are synchronous, so the hash must be too.
 import * as NodeCrypto from "node:crypto";
 
@@ -194,7 +194,7 @@ export class IdAllocatorV2 extends Context.Service<
     readonly allocate: IdAllocatorV2Allocate;
     readonly derive: IdAllocatorV2Derive;
   }
->()("@cinderdeck/provider-core/server/IdAllocator/IdAllocatorV2") {}
+>()("@t3tools/provider-core/server/IdAllocator/IdAllocatorV2") {}
 
 const encodePart = (part: string | number): string => encodeURIComponent(String(part));
 
@@ -249,6 +249,13 @@ export function deriveProviderThread(input: {
       input.nativeThreadId,
     ),
   );
+}
+
+export function deriveReimportedProviderThread(
+  providerThreadId: ProviderThreadId,
+  threadId: ThreadId,
+): ProviderThreadId {
+  return ProviderThreadId.make(joinId("provider-thread", "reimport", threadId, providerThreadId));
 }
 
 const randomId =

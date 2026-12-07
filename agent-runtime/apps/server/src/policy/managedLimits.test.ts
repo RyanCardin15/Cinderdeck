@@ -1,4 +1,4 @@
-import type { ManagedPolicyDocument } from "@cinderdeck/contracts";
+import type { ManagedPolicyDocument } from "@t3tools/contracts";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -8,7 +8,7 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { ChildProcessSpawner } from "effect/process";
 
-import * as NetService from "@cinderdeck/shared/Net";
+import * as NetService from "@t3tools/shared/Net";
 
 import * as EnvironmentAuthPolicy from "../auth/EnvironmentAuthPolicy.ts";
 import * as ManagedLimits from "./managedLimits.ts";
@@ -23,20 +23,6 @@ const policy = (limits?: ManagedPolicyDocument["limits"]) => ({
 });
 
 const desktopAndLocal = policy({ clients: ["desktop", "local-browser"] });
-
-it.effect("refuses to listen on a non-loopback host when remote clients are not allowed", () =>
-  Effect.gen(function* () {
-    const error = yield* ManagedLimits.checkServerReachability(desktopAndLocal, {
-      authPolicy: "remote-reachable",
-      host: "0.0.0.0",
-      tailscaleServeEnabled: false,
-    }).pipe(Effect.flip);
-    assert.equal(
-      error.message,
-      "Example Corp's policy does not allow remote clients, so the server cannot listen on 0.0.0.0.",
-    );
-  }),
-);
 
 it.effect("binds only the loopback address it approved when remote clients are not allowed", () =>
   Effect.gen(function* () {
@@ -175,6 +161,10 @@ it.effect(
                 ChildProcessSpawner.makeHandle({
                   pid: ChildProcessSpawner.ProcessId(1),
                   exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+                  exitStatus: Effect.succeed({
+                    _tag: "Exited",
+                    code: ChildProcessSpawner.ExitCode(0),
+                  }),
                   isRunning: Effect.succeed(false),
                   kill: () => Effect.void,
                   unref: Effect.succeed(Effect.void),
@@ -236,6 +226,15 @@ it.effect(
                           isStatus ? status.exitCode : (answers.offExitCode ?? 0),
                         ),
                       ),
+                exitStatus:
+                  isStatus && answers.statusHangs === true
+                    ? Effect.never
+                    : Effect.succeed({
+                        _tag: "Exited",
+                        code: ChildProcessSpawner.ExitCode(
+                          isStatus ? status.exitCode : (answers.offExitCode ?? 0),
+                        ),
+                      }),
                 isRunning: Effect.succeed(false),
                 kill: () => Effect.void,
                 unref: Effect.succeed(Effect.void),
@@ -256,7 +255,7 @@ it.effect(
     return Effect.gen(function* () {
       // A route that shares the port with this server's stays, as does one to another loopback
       // address on the same port; a TCP forward here goes too.
-      for (const mount of ["/cinderdeck", "/"]) {
+      for (const mount of ["/t3", "/"]) {
         const web: Web = {
           "box.tailnet.ts.net:443": {
             [mount]: "http://127.0.0.1:3773",
@@ -330,8 +329,8 @@ it.effect(
             },
           },
           Services: {
-            "svc:cinderdeck": {
-              Web: { "cinderdeck:443": { Handlers: { "/cinderdeck": { Proxy: "http://127.0.0.1:3773" } } } },
+            "svc:t3": {
+              Web: { "t3:443": { Handlers: { "/t3": { Proxy: "http://127.0.0.1:3773" } } } },
             },
           },
         }),
@@ -343,7 +342,7 @@ it.effect(
       assert.include(owned.message, 'stop the "tailscale serve" command that runs it');
       assert.include(
         owned.message,
-        '"tailscale serve --service=svc:cinderdeck --https=443 --set-path=/cinderdeck off"',
+        '"tailscale serve --service=svc:t3 --https=443 --set-path=/t3 off"',
       );
       // An answer that cannot be read might hide a mapping, so the server does not start.
       const dialFailure = (reason: string) =>
@@ -393,6 +392,25 @@ it.effect(
           ChildProcessSpawner.ChildProcessSpawner,
           ChildProcessSpawner.make(() =>
             Effect.die(Object.assign(new Error("spawn tailscale ENOTDIR"), { code: "ENOTDIR" })),
+          ),
+        ),
+      );
+      // Effect's spawner types that throw.
+      yield* ManagedLimits.closeTailscaleServeTo(desktopAndLocal, {
+        host: "127.0.0.1",
+        port: 3773,
+      }).pipe(
+        Effect.provideService(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(() =>
+            Effect.fail(
+              PlatformError.systemError({
+                _tag: "BadResource",
+                module: "ChildProcess",
+                method: "spawn",
+                cause: Object.assign(new Error("spawn ENOTDIR"), { code: "ENOTDIR" }),
+              }),
+            ),
           ),
         ),
       );

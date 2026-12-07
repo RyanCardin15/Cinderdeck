@@ -1,8 +1,8 @@
-import { trimOptionalString } from "@cinderdeck/source-control-core/server/pullRequestUtils";
+import { trimOptionalString } from "@t3tools/source-control-core/server/pullRequestUtils";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { PositiveInt, TrimmedNonEmptyString } from "@cinderdeck/contracts";
+import { GitRefName, PositiveInt, TrimmedNonEmptyString } from "@t3tools/contracts";
 
 export interface NormalizedBitbucketPullRequestRecord {
   readonly number: number;
@@ -33,7 +33,7 @@ export const BitbucketRepositoryRefSchema = Schema.Struct({
 export const BitbucketPullRequestBranchSchema = Schema.Struct({
   repository: Schema.optional(Schema.NullOr(BitbucketRepositoryRefSchema)),
   branch: Schema.Struct({
-    name: TrimmedNonEmptyString,
+    name: GitRefName,
   }),
   commit: Schema.optional(
     Schema.NullOr(Schema.Struct({ hash: Schema.optional(Schema.NullOr(Schema.String)) })),

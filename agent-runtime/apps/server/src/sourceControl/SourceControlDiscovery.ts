@@ -2,7 +2,7 @@ import {
   type SourceControlDiscoveryResult,
   type VcsDiscoveryItem,
   type VcsDriverKind,
-} from "@cinderdeck/contracts";
+} from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -17,7 +17,8 @@ import {
   detailFromCause,
   failedProbeHint,
   firstNonEmptyLine,
-} from "@cinderdeck/source-control-core/server/discovery";
+  isExecutableOnPath,
+} from "@t3tools/source-control-core/server/discovery";
 import * as SourceControlProviderRegistry from "./SourceControlProviderRegistry.ts";
 
 interface DiscoveryProbe {
@@ -69,7 +70,7 @@ export class SourceControlDiscovery extends Context.Service<
   {
     readonly discover: Effect.Effect<SourceControlDiscoveryResult>;
   }
->()("@cinderdeck/server/sourceControl/SourceControlDiscovery") {}
+>()("t3/sourceControl/SourceControlDiscovery") {}
 
 /** @public */
 export const make = Effect.gen(function* () {
@@ -138,13 +139,31 @@ export const make = Effect.gen(function* () {
   return SourceControlDiscovery.of({
     discover: Effect.andThen(
       refreshPath,
-      Effect.all({
-        versionControlSystems: Effect.all(
-          VCS_PROBES.map((entry) => probe(entry)) as ReadonlyArray<Effect.Effect<VcsDiscoveryItem>>,
-          { concurrency: "unbounded" },
-        ),
-        sourceControlProviders: sourceControlProviders.discover,
-      }),
+      Effect.all(
+        {
+          versionControlSystems: Effect.all(
+            VCS_PROBES.map((entry) =>
+              Effect.flatMap(isExecutableOnPath(entry.executable), (found) =>
+                found
+                  ? probe(entry)
+                  : Effect.succeed({
+                      kind: entry.kind,
+                      label: entry.label,
+                      executable: entry.executable,
+                      implemented: entry.implemented,
+                      status: "missing" as const,
+                      version: Option.none<string>(),
+                      installHint: entry.installHint,
+                      detail: Option.none<string>(),
+                    }),
+              ),
+            ) as ReadonlyArray<Effect.Effect<VcsDiscoveryItem>>,
+            { concurrency: "unbounded" },
+          ),
+          sourceControlProviders: sourceControlProviders.discover,
+        },
+        { concurrency: "unbounded" },
+      ),
     ),
   });
 });

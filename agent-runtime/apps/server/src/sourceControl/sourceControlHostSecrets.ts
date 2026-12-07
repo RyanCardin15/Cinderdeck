@@ -4,8 +4,8 @@ import {
   secretSettingsFields,
   type SecretReference,
   type ServerSettings,
-} from "@cinderdeck/contracts";
-import type * as SecretResolver from "@cinderdeck/secret-provider-core/server/SecretResolver";
+} from "@t3tools/contracts";
+import type * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as Effect from "effect/Effect";
 
 import { resolveSettingsSecrets } from "../secrets/settingsSecretValue.ts";
@@ -74,7 +74,7 @@ const hostSettingsSchemas = new Map(
 );
 
 /** Every secret provider reference held in any host kind's credential fields. */
-export function collectSourceControlHostSecretReferences(
+function collectSourceControlHostSecretReferences(
   hosts: SourceControlHostsSettings,
 ): ReadonlyArray<SecretReference> {
   return [...hostSettingsSchemas].flatMap(([kind, schema]) =>

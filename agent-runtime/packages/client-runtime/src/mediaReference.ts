@@ -1,6 +1,6 @@
-import { isWindowsAbsolutePath } from "@cinderdeck/shared/path";
+import { isWindowsAbsolutePath } from "@t3tools/shared/path";
 
-import { safeDecodeURIComponent } from "@cinderdeck/shared/markdownLinks";
+import { safeDecodeURIComponent } from "@t3tools/shared/markdownLinks";
 
 export type MediaReference =
   | {

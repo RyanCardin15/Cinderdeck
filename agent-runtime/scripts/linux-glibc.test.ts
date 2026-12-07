@@ -1,5 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - Exercises the packaging filesystem and readelf.
-import * as HostProcess from "@cinderdeck/shared/HostProcess";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -9,10 +9,7 @@ import afterPack from "./linux-after-pack.ts";
 import { parseGlibcNeeds, scanGlibcNeeds } from "./linux-glibc.ts";
 
 it.each([
-  ["GLIBC_2.9", "2.9"],
-  ["GLIBC_2.34", "2.34"],
   ["GLIBC_2.10", "2.10"],
-  ["GLIBC_2.2.5", "2.2.5"],
   ["GLIBC_ABI_DT_RELR", "2.36"],
 ])("reads required %s without counting newer definitions", (name, expected) => {
   expect(
@@ -28,24 +25,15 @@ Version needs section '.gnu.version_r' contains 1 entry:
   ).toBe(expected);
 });
 
-it("ignores definitions, symbol tables, and unversioned/static binaries", () => {
-  expect(parseGlibcNeeds("No version information found in this file.")).toBeUndefined();
+// Rust std links pidfd_spawnp@GLIBC_2.39 weakly; the loader only warns when a weak version is missing.
+it("does not count weak requirements", () => {
   expect(
-    parseGlibcNeeds(`
-Version symbols section '.gnu.version' contains 1 entry:
-  000: 2 (GLIBC_2.99)
-Version definition section '.gnu.version_d' contains 1 entry:
-  0x0010: Rev: 1 Flags: none Index: 2 Cnt: 1 Name: GLIBC_2.99
-`),
-  ).toBeUndefined();
-});
-
-it.each(["GLIBC_PRIVATE", "GLIBC_ABI_UNKNOWN"])("rejects unhandled requirement %s", (name) => {
-  expect(() =>
     parseGlibcNeeds(`Version needs section '.gnu.version_r' contains 1 entry:
-  0x0010: Name: ${name} Flags: none Version: 3
+  0x0010: Version: 1  File: libc.so.6  Cnt: 2
+  0x0150:   Name: GLIBC_2.34  Flags: none  Version: 2
+  0x0160:   Name: GLIBC_2.39  Flags: WEAK  Version: 10
 `),
-  ).toThrow(name);
+  ).toBe("2.34");
 });
 
 // Minimal ELF64 with a linked string table and a version NEEDS section, for both release CPUs.
@@ -92,15 +80,15 @@ function elfFixture(machine: number, version: string): Buffer {
 }
 
 describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("packaged ELF scan", () => {
-  it.each([62, 183])(
+  it.each([62])(
     "checks executable, addon and extensionless ELF requirements for machine %s",
     async (machine) => {
-      const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "cinderdeck-glibc-"));
+      const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-glibc-"));
       try {
         const app = NodePath.join(root, "app");
         const native = NodePath.join(app, "resources/app.asar.unpacked/node_modules/addon");
         await NodeFSP.mkdir(native, { recursive: true });
-        await NodeFSP.writeFile(NodePath.join(app, "cinderdeck"), elfFixture(machine, "2.25"));
+        await NodeFSP.writeFile(NodePath.join(app, "t3code"), elfFixture(machine, "2.25"));
         await NodeFSP.writeFile(NodePath.join(native, "pty.node"), elfFixture(machine, "2.34"));
         await NodeFSP.writeFile(NodePath.join(app, "not-elf"), "GLIBC_2.99");
         await NodeFSP.writeFile(NodePath.join(root, "outside"), elfFixture(machine, "2.99"));

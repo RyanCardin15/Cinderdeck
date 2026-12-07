@@ -1,4 +1,4 @@
-import { isMacPlatform, US_SHIFTED_TO_UNSHIFTED_KEYS } from "@cinderdeck/shared/keybindings";
+import { isMacPlatform, US_SHIFTED_TO_UNSHIFTED_KEYS } from "@t3tools/shared/keybindings";
 
 // This order mirrors GhosttyKey in ghostty/vt/key/event.h. The values are
 // intentionally derived from the official W3C-aligned enum instead of
@@ -210,11 +210,12 @@ const NUMPAD_NAVIGATION_KEYS = new Map<string, number>(
 );
 
 export function ghosttyKeyForEvent(event: Pick<KeyboardEvent, "code" | "key">): number {
+  // Named keys follow OS remaps, e.g. Caps Lock as Escape reports code CapsLock, key Escape.
+  // Android browsers can also omit the physical code for keys such as Backspace.
   return (
-    (event.code.startsWith("Numpad") && NUMPAD_NAVIGATION_KEYS.get(event.key)) ||
-    ghosttyKeyForCode(event.code) ||
-    // Android browsers can omit the physical code for keys such as Backspace.
-    ghosttyKeyForCode(event.key)
+    (event.code.startsWith("Numpad")
+      ? NUMPAD_NAVIGATION_KEYS.get(event.key)
+      : ghosttyKeyForCode(event.key)) || ghosttyKeyForCode(event.code)
   );
 }
 

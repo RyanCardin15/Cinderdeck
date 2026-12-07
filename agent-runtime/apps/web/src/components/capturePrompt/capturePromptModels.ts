@@ -1,5 +1,5 @@
-import type { ModelSelection, UnifiedSettings } from "@cinderdeck/contracts";
-import { resolveSelectableModel } from "@cinderdeck/shared/model";
+import type { ModelSelection, UnifiedSettings } from "@t3tools/contracts";
+import { resolveSelectableModel } from "@t3tools/shared/model";
 import { getAppModelOptionsForInstance, type AppModelOption } from "../../modelSelection";
 import {
   getDefaultProviderInstanceModel,

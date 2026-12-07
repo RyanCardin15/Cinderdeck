@@ -1,6 +1,6 @@
-import type { DesktopUpdateChannel, DesktopUpdateReleaseNote } from "@cinderdeck/contracts";
+import type { DesktopUpdateChannel, DesktopUpdateReleaseNote } from "@t3tools/contracts";
 
-import { desktopUpdateChannelOf } from "@cinderdeck/shared/cliRelease";
+import { desktopUpdateChannelOf } from "@t3tools/shared/cliRelease";
 
 interface ElectronReleaseNoteInfo {
   readonly version: string;
@@ -70,7 +70,10 @@ function stripMarkup(input: string, keepBold = false): string {
 
 function truncateReleaseNoteItem(item: string): string {
   if (item.length <= MAX_RELEASE_NOTE_ITEM_LENGTH) return item;
-  return `${item.slice(0, MAX_RELEASE_NOTE_ITEM_LENGTH - 3).trimEnd()}...`;
+  return `${item
+    .slice(0, MAX_RELEASE_NOTE_ITEM_LENGTH - 3)
+    .replace(/\p{Surrogate}$/u, "")
+    .trimEnd()}...`;
 }
 
 function normalizeReleaseNoteLine(line: string): string {

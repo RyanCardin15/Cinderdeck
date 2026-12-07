@@ -2,8 +2,8 @@ import {
   embeddedScripts,
   withEmbeddedScripts,
   type SyntaxToken,
-} from "@cinderdeck/client-runtime/work-log/embedded-scripts";
-import type { T3Highlights } from "@cinderdeck/mobile-highlights-native";
+} from "@t3tools/client-runtime/work-log/embedded-scripts";
+import type { T3Highlights } from "@t3tools/mobile-highlights-native";
 import { NitroModules } from "react-native-nitro-modules";
 
 import { highlightLanguageId } from "./highlightLanguage";
@@ -124,6 +124,21 @@ function withOffsets(code: string, lines: HighlightedLines): SyntaxToken[][] {
     });
     offset += endings[index]?.length ?? 0;
     return tokens;
+  });
+}
+
+/** Pairs each token with its start in the lines joined by "\n", a stable React key. */
+export function withTokenStarts(
+  lines: HighlightedLines,
+): ReadonlyArray<ReadonlyArray<{ readonly token: HighlightedToken; readonly start: number }>> {
+  let offset = 0;
+  return lines.map((line, index) => {
+    if (index > 0) offset += 1;
+    return line.map((token) => {
+      const start = offset;
+      offset += token.content.length;
+      return { token, start };
+    });
   });
 }
 

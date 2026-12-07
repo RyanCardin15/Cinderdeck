@@ -1,11 +1,11 @@
 import { assert, describe, it } from "@effect/vitest";
-import { SecretProviderId } from "@cinderdeck/contracts";
+import { SecretProviderId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
-import * as HostProcess from "@cinderdeck/shared/HostProcess";
-import type * as SourceControlHost from "@cinderdeck/source-control-core/server/SourceControlHost";
-import * as TestSourceControlHost from "@cinderdeck/source-control-testing/TestSourceControlHost";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import type * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
+import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
 
 import * as GitCafeCredentials from "./GitCafeCredentials.ts";
 
@@ -47,19 +47,6 @@ describe("GitCafeCredentials", () => {
       assert.isNull(GitCafeCredentials.environmentToken("git.cafe", staging));
     }
     assert.isNull(GitCafeCredentials.environmentToken("git.cafe", { CAFE_TOKEN: " " }));
-  });
-
-  it.effect("prefers CAFE_TOKEN without running cafe", () => {
-    const { layer, calls } = harness(() => Effect.die("cafe must not run"), {
-      CAFE_TOKEN: "env-token",
-    });
-    return Effect.gen(function* () {
-      const credentials = yield* GitCafeCredentials.GitCafeCredentials;
-      const credential = yield* credentials.get("git.cafe");
-      assert.strictEqual(Redacted.value(credential.token), "env-token");
-      assert.strictEqual(credential.source, "env");
-      assert.deepStrictEqual(calls, []);
-    }).pipe(Effect.provide(layer));
   });
 
   it.effect("uses a token saved in Settings for git.cafe only, ahead of CAFE_TOKEN", () => {

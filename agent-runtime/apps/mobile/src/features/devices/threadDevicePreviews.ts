@@ -1,4 +1,4 @@
-import type { DeviceServiceState, ThreadId } from "@cinderdeck/contracts";
+import type { DeviceServiceState, ThreadId } from "@t3tools/contracts";
 
 /** Host identity is part of the selection because Android serials repeat across hosts. */
 export function threadDevicePreviews(state: DeviceServiceState | null, threadId: ThreadId) {

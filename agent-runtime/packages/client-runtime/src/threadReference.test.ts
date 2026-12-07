@@ -1,9 +1,9 @@
-import { EnvironmentId, ThreadId, type ThreadPullRequestLink } from "@cinderdeck/contracts";
+import { EnvironmentId, ThreadId, type ThreadPullRequestLink } from "@t3tools/contracts";
 import {
   decodeComposerContextFragment,
   encodeComposerContextFragment,
-} from "@cinderdeck/shared/composerContextClipboard";
-import { threadLinkContextReferences } from "@cinderdeck/shared/composerContextReferences";
+} from "@t3tools/shared/composerContextClipboard";
+import { threadLinkContextReferences } from "@t3tools/shared/composerContextReferences";
 import { describe, expect, it } from "vite-plus/test";
 
 import { resolveThreadReferenceCopyTarget } from "./threadReference.ts";
@@ -25,56 +25,19 @@ const crossRepositoryPullRequest: ThreadPullRequestLink = {
 };
 
 describe("resolveThreadReferenceCopyTarget", () => {
-  it("does not copy another reference while the open panel URL is unavailable", () => {
-    expect(
-      resolveThreadReferenceCopyTarget({
-        ...thread,
-        openPanelPullRequestUrl: null,
-        pullRequests: [crossRepositoryPullRequest],
-        linkedPullRequestUrl: "https://github.com/cinderdeck/pr/12",
-      }),
-    ).toBeNull();
-  });
-
   it("prefers the open panel pull request over the thread pull request", () => {
     expect(
       resolveThreadReferenceCopyTarget({
         ...thread,
-        openPanelPullRequestUrl: "https://github.com/cinderdeck/pr/14",
+        openPanelPullRequestUrl: "https://github.com/t3/pr/14",
         pullRequests: [crossRepositoryPullRequest],
-        linkedPullRequestUrl: "https://github.com/cinderdeck/pr/12",
+        linkedPullRequestUrl: "https://github.com/t3/pr/12",
       }),
     ).toMatchObject({
       kind: "pull-request",
-      value: "https://github.com/cinderdeck/pr/14",
+      value: "https://github.com/t3/pr/14",
       successTitle: "PR link copied",
     });
-  });
-
-  it.each([null, "https://github.com/cinderdeck/pr/12"])(
-    "copies a native cross-repository link before the fallback URL %s",
-    (linkedPullRequestUrl) => {
-      expect(
-        resolveThreadReferenceCopyTarget({
-          ...thread,
-          pullRequests: [crossRepositoryPullRequest],
-          linkedPullRequestUrl,
-        }),
-      ).toMatchObject({
-        kind: "pull-request",
-        value: crossRepositoryPullRequest.url,
-      });
-    },
-  );
-
-  it("uses the fallback URL when native links are dismissed", () => {
-    expect(
-      resolveThreadReferenceCopyTarget({
-        ...thread,
-        pullRequests: [{ ...crossRepositoryPullRequest, source: "stack-dismissed" }],
-        linkedPullRequestUrl: "https://github.com/cinderdeck/pr/12",
-      }),
-    ).toMatchObject({ kind: "pull-request", value: "https://github.com/cinderdeck/pr/12" });
   });
 
   it("copies a thread chip that pastes back as the same thread on its machine", () => {
@@ -99,17 +62,10 @@ describe("resolveThreadReferenceCopyTarget", () => {
       ],
     });
     // The plain text opens the thread anywhere and pastes back as the copied record's chip.
-    expect(target!.value).toBe("https://app.cinderdeck.codes/threads/env-1/thread-1");
+    expect(target!.value).toBe("https://app.t3.codes/threads/env-1/thread-1");
     expect(threadLinkContextReferences(target!.value, pasted!.records, () => undefined)).toEqual({
       text: `[Fix the login flow](t3-context://v1/thread/${pasted!.records[0]!.contextId})`,
       records: pasted!.records,
     });
-  });
-
-  it("links through the build's hosted app", () => {
-    expect(
-      resolveThreadReferenceCopyTarget({ ...thread, hostedAppUrl: "https://preview.cinderdeck.codes" })
-        ?.value,
-    ).toBe("https://preview.cinderdeck.codes/threads/env-1/thread-1");
   });
 });

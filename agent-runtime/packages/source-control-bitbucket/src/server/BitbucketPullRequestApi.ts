@@ -1,4 +1,4 @@
-import { isCommitSha } from "@cinderdeck/source-control-core/server/pullRequestUtils";
+import { isCommitSha } from "@t3tools/source-control-core/server/pullRequestUtils";
 import * as Cache from "effect/Cache";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -22,11 +22,11 @@ import type {
   PullRequestReviewThread,
   PullRequestReviewVerdict,
   PullRequestReviewerCandidateList,
-} from "@cinderdeck/contracts";
+} from "@t3tools/contracts";
 
 import * as BitbucketApi from "./BitbucketApi.ts";
-import { parseDiffFileRevisions } from "@cinderdeck/source-control-core/server/diffFileRevisions";
-import { sortChecks } from "@cinderdeck/source-control-core/server/pullRequestChecks";
+import { parseDiffFileRevisions } from "@t3tools/source-control-core/server/diffFileRevisions";
+import { sortChecks } from "@t3tools/source-control-core/server/pullRequestChecks";
 import {
   buildReviewThreads,
   decodeCommentsJson,
@@ -37,13 +37,14 @@ import {
   decodePullRequestPageJson,
   decodeRepositoryPermissionJson,
   decodeStatusesJson,
+  decodeViewerAccountJson,
   decodeViewerJson,
   decodeWorkspaceMembersJson,
   type BitbucketDiffStat,
   type BitbucketPullRequest,
   type BitbucketRawComment,
 } from "./bitbucketPullRequestJson.ts";
-import type { ProviderListCursor } from "@cinderdeck/source-control-core/server/PullRequestProvider";
+import type { ProviderListCursor } from "@t3tools/source-control-core/server/PullRequestProvider";
 
 export class BitbucketPullRequestReadError extends Schema.TaggedError<BitbucketPullRequestReadError>()(
   "BitbucketPullRequestReadError",
@@ -127,6 +128,12 @@ const DIFF_MAX_BYTES = 8 * 1024 * 1024;
 /** Must expire before the caller's version cache so refreshes reach Bitbucket. */
 const REVISION_PATCH_TTL = Duration.seconds(5);
 const REVISION_PATCH_CAPACITY = 16;
+/** The members endpoint has no search, so a reviewer query reuses one walk of every page. */
+const WORKSPACE_MEMBERS_TTL = Duration.minutes(1);
+const WORKSPACE_MEMBERS_CAPACITY = 4;
+const encodeMembersKey = Schema.encodeSync(
+  Schema.fromJsonString(Schema.Tuple([Schema.String, Schema.String])),
+);
 const encodeRevisionKey = Schema.encodeSync(
   Schema.fromJsonString(Schema.Tuple([Schema.String, Schema.Number])),
 );
@@ -214,6 +221,7 @@ export class BitbucketPullRequestApi extends Context.Service<
     readonly listReviewerCandidates: (input: {
       readonly repository: string;
       readonly number: number;
+      readonly query?: string | undefined;
     }) => Effect.Effect<PullRequestReviewerCandidateList, BitbucketPullRequestApiError>;
 
     readonly setReviewerRequest: (input: {
@@ -272,7 +280,7 @@ export class BitbucketPullRequestApi extends Context.Service<
       readonly resolved: boolean;
     }) => Effect.Effect<void, BitbucketPullRequestApiError>;
   }
->()("@cinderdeck/source-control-bitbucket/server/BitbucketPullRequestApi") {}
+>()("@t3tools/source-control-bitbucket/server/BitbucketPullRequestApi") {}
 
 function repositorySegments(
   repository: string,
@@ -536,21 +544,47 @@ export const make = Effect.gen(function* () {
     },
   );
 
+  const membersUrl = (workspace: string) =>
+    `/workspaces/${encodeURIComponent(workspace)}/members?pagelen=${MAX_PAGE_SIZE}`;
+
+  const readViewer = (decode: typeof decodeViewerJson) =>
+    Effect.suspend(() => bitbucket.request({ method: "GET", url: "/user" })).pipe(
+      Effect.flatMap((response): Effect.Effect<string, BitbucketPullRequestApiError> => {
+        const decoded = decode(response.body);
+        if (!Result.isSuccess(decoded)) {
+          return Effect.fail(
+            new BitbucketPullRequestReadError({ operation: "getViewer", cause: decoded.failure }),
+          );
+        }
+        return decoded.success === null
+          ? Effect.fail(new BitbucketViewerUnavailableError())
+          : Effect.succeed(decoded.success);
+      }),
+    );
+  const viewer = readViewer(decodeViewerJson);
+  const viewerAccount = readViewer(decodeViewerAccountJson);
+
+  const allMembers = (workspace: string) =>
+    itemPages({
+      operation: "listReviewerCandidates",
+      url: membersUrl(workspace),
+      decode: decodeWorkspaceMembersJson,
+      items: [],
+      prepend: false,
+    });
+
+  // Keyed by account too: credentials can change while the server runs.
+  const workspaceMembers = yield* Cache.makeWith(
+    (key: string) => allMembers((JSON.parse(key) as [string, string])[1]),
+    {
+      capacity: WORKSPACE_MEMBERS_CAPACITY,
+      timeToLive: (exit) => (Exit.isSuccess(exit) ? WORKSPACE_MEMBERS_TTL : Duration.zero),
+    },
+  );
+
   return BitbucketPullRequestApi.of({
     getViewer: Effect.fn("BitbucketPullRequestApi.getViewer")(function () {
-      return bitbucket.request({ method: "GET", url: "/user" }).pipe(
-        Effect.flatMap((response): Effect.Effect<string, BitbucketPullRequestApiError> => {
-          const decoded = decodeViewerJson(response.body);
-          if (!Result.isSuccess(decoded)) {
-            return Effect.fail(
-              new BitbucketPullRequestReadError({ operation: "getViewer", cause: decoded.failure }),
-            );
-          }
-          return decoded.success === null
-            ? Effect.fail(new BitbucketViewerUnavailableError())
-            : Effect.succeed(decoded.success);
-        }),
-      );
+      return viewer;
     }),
 
     listPullRequests: Effect.fn("BitbucketPullRequestApi.listPullRequests")(function (input) {
@@ -682,6 +716,7 @@ export const make = Effect.gen(function* () {
 
     listReviewerCandidates: Effect.fn("BitbucketPullRequestApi.listReviewerCandidates")(
       function (input) {
+        const query = input.query?.trim().toLowerCase() ?? "";
         return withRepository(input.repository, (path, workspace) =>
           Effect.all(
             [
@@ -690,11 +725,21 @@ export const make = Effect.gen(function* () {
                 url: `${path}/pullrequests/${input.number}`,
                 decode: decodePullRequestJson,
               }),
-              readPage({
-                operation: "listReviewerCandidates",
-                url: `/workspaces/${encodeURIComponent(workspace)}/members?pagelen=${MAX_PAGE_SIZE}`,
-                decode: decodeWorkspaceMembersJson,
-              }),
+              query.length === 0
+                ? readPage({
+                    operation: "listReviewerCandidates",
+                    url: membersUrl(workspace),
+                    decode: decodeWorkspaceMembersJson,
+                  })
+                : viewerAccount.pipe(
+                    Effect.matchEffect({
+                      // Without an account to key the cache by, walk uncached.
+                      onFailure: () => allMembers(workspace),
+                      onSuccess: (account) =>
+                        Cache.get(workspaceMembers, encodeMembersKey([account, workspace])),
+                    }),
+                    Effect.map((items) => ({ items, next: null })),
+                  ),
             ],
             { concurrency: 2 },
           ).pipe(
@@ -703,11 +748,19 @@ export const make = Effect.gen(function* () {
               const author = pullRequest.author?.login;
               return {
                 // Bitbucket forbids requesting a review from the PR author.
-                candidates: members.items.flatMap((candidate) =>
-                  candidate.login === author
+                candidates: members.items.flatMap(({ accountId, ...candidate }) => {
+                  if (candidate.login === author) return [];
+                  const isRequested = requested.has(candidate.id);
+                  // Shown as the login so callers that match logins accept it; writes keep the UUID.
+                  if (accountId !== null && accountId.toLowerCase() === query)
+                    return [{ ...candidate, login: accountId, isRequested }];
+                  return query.length > 0 &&
+                    !candidate.login.toLowerCase().includes(query) &&
+                    !candidate.name?.toLowerCase().includes(query) &&
+                    candidate.id.toLowerCase() !== query
                     ? []
-                    : [{ ...candidate, isRequested: requested.has(candidate.id) }],
-                ),
+                    : [{ ...candidate, isRequested }];
+                }),
                 truncated: members.next !== null,
               };
             }),

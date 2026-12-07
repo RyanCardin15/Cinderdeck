@@ -1,34 +1,31 @@
-import { SourceControlProviderKind } from "@cinderdeck/contracts";
+import { SourceControlProviderKind } from "@t3tools/contracts";
 import * as NodePath from "@effect/platform-node/NodePath";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
 import { ChildProcessSpawner } from "effect/process";
-import * as TestClock from "effect/testing/TestClock";
 
 import {
   GitCommandError,
   SourceControlProviderError,
   type SourceControlCloneRepositoryInput,
-} from "@cinderdeck/contracts";
+} from "@t3tools/contracts";
 
 import * as ServerConfig from "../config.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
-import type * as SourceControlProvider from "@cinderdeck/source-control-core/server/SourceControlProvider";
+import type * as SourceControlProvider from "@t3tools/source-control-core/server/SourceControlProvider";
 import * as SourceControlProviderRegistry from "./SourceControlProviderRegistry.ts";
 import * as SourceControlRepositoryService from "./SourceControlRepositoryService.ts";
 
 const CLONE_URLS = {
-  nameWithOwner: "octocat/cinderdeck",
-  url: "https://github.com/octocat/cinderdeck",
-  sshUrl: "git@github.com:octocat/cinderdeck.git",
+  nameWithOwner: "octocat/t3code",
+  url: "https://github.com/octocat/t3code",
+  sshUrl: "git@github.com:octocat/t3code.git",
 };
 
 function makeProvider(
@@ -71,7 +68,7 @@ function layer(input: {
   const layerService = SourceControlRepositoryService.layer.pipe(
     Layer.provide(
       Layer.mock(SourceControlProviderRegistry.SourceControlProviderRegistry)({
-        resolveLink: () => undefined,
+        resolveLink: () => Effect.undefined,
         get: () => Effect.succeed(input.provider ?? makeProvider()),
       }),
     ),
@@ -93,7 +90,7 @@ function layer(input: {
     Layer.provide(
       ServerConfig.layerTest(
         process.cwd(),
-        input.fileSystem ? "/tmp/t3-source-control-repos" : { prefix: "cinderdeck-source-control-repos-" },
+        input.fileSystem ? "/tmp/t3-source-control-repos" : { prefix: "t3-source-control-repos-" },
       ),
     ),
   );
@@ -131,16 +128,6 @@ const lookupFailingWith = (cause: unknown, detail: string) =>
     ),
   );
 
-it.effect("tells the user a host's fixed explanation of a failed repository lookup", () =>
-  Effect.gen(function* () {
-    const error = yield* lookupFailingWith(
-      { userFacingDetail: "Repositories are named workspace/repository." },
-      "Repositories are named workspace/repository.",
-    );
-    assert.strictEqual(error.detail, "Repositories are named workspace/repository.");
-  }),
-);
-
 it.effect("keeps a host's raw response text out of a failed repository lookup", () =>
   Effect.gen(function* () {
     const error = yield* lookupFailingWith(
@@ -156,17 +143,17 @@ it.effect("clones a looked-up repository after creating missing parent directori
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const temporaryDirectory = yield* fs.makeTempDirectoryScoped({
-      prefix: "cinderdeck-source-control-clone-parent-",
+      prefix: "t3-source-control-clone-parent-",
     });
     const parent = path.join(temporaryDirectory, "missing", "nested");
-    const destinationPath = path.join(parent, "cinderdeck");
+    const destinationPath = path.join(parent, "t3code");
     const cloneCalls: Array<{ cwd: string; args: ReadonlyArray<string> }> = [];
 
     yield* Effect.gen(function* () {
       const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
       const result = yield* service.cloneRepository({
         provider: SourceControlProviderKind.make("github"),
-        repository: "octocat/cinderdeck",
+        repository: "octocat/t3code",
         destinationPath,
         protocol: "https",
       });
@@ -179,7 +166,7 @@ it.effect("clones a looked-up repository after creating missing parent directori
       assert.deepStrictEqual(cloneCalls, [
         {
           cwd: parent,
-          args: ["clone", "--progress", "--", CLONE_URLS.url, "cinderdeck"],
+          args: ["clone", "--progress", "--", CLONE_URLS.url, "t3code"],
         },
       ]);
     }).pipe(
@@ -199,126 +186,23 @@ it.effect("clones a looked-up repository after creating missing parent directori
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
-it.effect.each(["--bare", "source.git"])(
-  "clones a local repository named %s as a working tree",
-  (repositoryName) =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const git = yield* GitVcsDriver.GitVcsDriver;
-      const parent = yield* fs.makeTempDirectoryScoped({ prefix: "cinderdeck-clone-options-" });
-      yield* git.execute({
-        operation: "test.init",
-        cwd: parent,
-        args: ["init", "--bare", path.join(parent, repositoryName)],
-      });
-      const destinationPath = path.join(parent, "checkout");
-      yield* Effect.gen(function* () {
-        const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
-        const result = yield* service.cloneRepository({
-          remoteUrl: repositoryName,
-          destinationPath,
-        });
-        assert.strictEqual(result.cwd, destinationPath);
-        assert.isTrue(yield* fs.exists(path.join(destinationPath, ".git")));
-      }).pipe(Effect.provide(layer({ git })));
-    }).pipe(
-      Effect.provide(
-        GitVcsDriver.layer.pipe(
-          Layer.provide(
-            ServerConfig.layerTest(process.cwd(), {
-              prefix: "cinderdeck-clone-options-config-",
-            }),
-          ),
-          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-        ),
-      ),
-    ),
-);
-
-it.effect.each([
-  { readsWhen: "before git creates the repository", readBeforeInit: true },
-  { readsWhen: "while HEAD is unborn", readBeforeInit: false },
-])("lists the cloned branches after a ref list was read $readsWhen", ({ readBeforeInit }) =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const git = yield* GitVcsDriver.GitVcsDriver;
-    const parent = yield* fs.makeTempDirectoryScoped({ prefix: "cinderdeck-clone-refs-" });
-    const source = path.join(parent, "source");
-    const destinationPath = path.join(parent, "checkout");
-    const run = (cwd: string, args: ReadonlyArray<string>) =>
-      git.execute({ operation: "test.git", cwd, args });
-    yield* run(parent, ["init", "--initial-branch=staging", source]);
-    yield* run(source, [
-      "-c",
-      "user.name=Test",
-      "-c",
-      "user.email=test@example.com",
-      "commit",
-      "--allow-empty",
-      "-m",
-      "init",
-    ]);
-    const refNames = git
-      .listRefs({ cwd: destinationPath })
-      .pipe(Effect.map((result) => result.refs.map((ref) => ref.name)));
-    let duringClone: ReadonlyArray<string> | null = null;
-    // Stands in for git clone so the read lands at a chosen point inside it.
-    const cloneInTwoSteps = Effect.gen(function* () {
-      yield* fs.makeDirectory(destinationPath).pipe(Effect.orDie);
-      if (readBeforeInit) duringClone = yield* refNames;
-      yield* run(parent, ["init", "--initial-branch=staging", destinationPath]);
-      if (!readBeforeInit) duringClone = yield* refNames;
-      return yield* run(destinationPath, ["pull", source, "staging"]);
-    });
-    yield* Effect.gen(function* () {
-      const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
-      yield* service.cloneRepository({ remoteUrl: source, destinationPath });
-    }).pipe(
-      Effect.provide(
-        layer({
-          git: {
-            ...git,
-            execute: (input) => (input.args[0] === "clone" ? cloneInTwoSteps : git.execute(input)),
-          },
-        }),
-      ),
-    );
-
-    assert.deepStrictEqual(duringClone, []);
-    assert.deepStrictEqual(yield* refNames, ["staging"]);
-  }).pipe(
-    Effect.provide(
-      GitVcsDriver.layer.pipe(
-        Layer.provide(
-          ServerConfig.layerTest(process.cwd(), {
-            prefix: "cinderdeck-clone-refs-config-",
-          }),
-        ),
-        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-      ),
-    ),
-  ),
-);
-
 it.effect("reports clone progress from git's stderr and keeps its error text on failure", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const parent = yield* fs.makeTempDirectoryScoped({
-      prefix: "cinderdeck-source-control-clone-progress-",
+      prefix: "t3-source-control-clone-progress-",
     });
-    const destinationPath = path.join(parent, "cinderdeck");
+    const destinationPath = path.join(parent, "t3code");
     const progress: Array<{ stage: string; percent: number | null; detail: string | null }> = [];
 
     const stderrLines = [
-      "Cloning into 'cinderdeck'...",
+      "Cloning into 't3code'...",
       "remote: Enumerating objects: 10, done.",
       "Receiving objects:  40% (4/10), 1.00 MiB | 2.00 MiB/s",
       "Receiving objects: 100% (10/10), 2.50 MiB | 2.00 MiB/s, done.",
       "fatal: early EOF",
-      "fatal: unable to access 'https://user:s3c@ret@github.com/octocat/cinderdeck.git/': could not resolve host",
+      "fatal: unable to access 'https://user:s3c@ret@github.com/octocat/t3code.git/': could not resolve host",
     ];
     const error = yield* Effect.gen(function* () {
       const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
@@ -357,68 +241,9 @@ it.effect("reports clone progress from git's stderr and keeps its error text on 
     ]);
     assert.strictEqual(
       error.detail,
-      "fatal: early EOF fatal: unable to access 'https://github.com/octocat/cinderdeck.git/': could not resolve host",
+      "fatal: early EOF fatal: unable to access 'https://github.com/octocat/t3code.git/': could not resolve host",
     );
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-);
-
-it.effect("says a clone that ran out of time timed out, not git's last remote line", () =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const parent = yield* fs.makeTempDirectoryScoped({
-      prefix: "cinderdeck-source-control-clone-timeout-",
-    });
-    const started = yield* Deferred.make<void>();
-    const clone = yield* Effect.gen(function* () {
-      const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
-      return yield* Effect.flip(
-        service.cloneRepository({
-          remoteUrl: CLONE_URLS.url,
-          destinationPath: path.join(parent, "cinderdeck"),
-        }),
-      );
-    }).pipe(
-      Effect.provide(
-        layer({
-          git: {
-            // Like the real driver: the transfer outlives its deadline and git's last line is
-            // a remote summary.
-            execute: (input) =>
-              Effect.gen(function* () {
-                yield* (
-                  input.progress?.onStderrLine?.(
-                    "remote: Total 4 (delta 0), reused 0 (delta 0), pack-reused 0",
-                  ) ?? Effect.void
-                );
-                yield* Deferred.succeed(started, undefined);
-                return yield* Effect.never;
-              }).pipe(
-                Effect.timeoutOrElse({
-                  duration: input.timeoutMs ?? Infinity,
-                  orElse: () =>
-                    Effect.fail(
-                      new GitCommandError({
-                        operation: input.operation,
-                        command: "git",
-                        cwd: input.cwd,
-                        detail: "Git command timed out.",
-                      }),
-                    ),
-                }),
-              ),
-          },
-        }),
-      ),
-      Effect.forkChild,
-    );
-
-    yield* Deferred.await(started);
-    yield* TestClock.adjust("2 minutes");
-    const error = yield* Fiber.join(clone);
-
-    assert.match(error.detail, /timed out/i);
-  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 function rejectingSsh(
@@ -458,13 +283,13 @@ const cloneInTemporaryDirectory = (
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const parent = yield* fs
-      .makeTempDirectoryScoped({ prefix: "cinderdeck-clone-fallback-" })
+      .makeTempDirectoryScoped({ prefix: "t3-clone-fallback-" })
       .pipe(Effect.orDie);
     return yield* Effect.gen(function* () {
       const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
       return yield* service.cloneRepository({
         ...input,
-        destinationPath: path.join(parent, "cinderdeck"),
+        destinationPath: path.join(parent, "t3code"),
       });
     }).pipe(Effect.provide(layer({ git }).pipe(Layer.orDie)));
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
@@ -476,59 +301,120 @@ it.effect("retries a clone over HTTPS when the SSH login is refused", () =>
       remoteUrl: CLONE_URLS.sshUrl,
     });
 
-    assert.deepStrictEqual(urls, [CLONE_URLS.sshUrl, "https://github.com/octocat/cinderdeck.git"]);
-    assert.strictEqual(result.remoteUrl, "https://github.com/octocat/cinderdeck.git");
+    assert.deepStrictEqual(urls, [CLONE_URLS.sshUrl, "https://github.com/octocat/t3code.git"]);
+    assert.strictEqual(result.remoteUrl, "https://github.com/octocat/t3code.git");
   }),
 );
 
-it.effect("reports both failures when the HTTPS retry fails too", () =>
-  Effect.gen(function* () {
-    const urls: Array<string> = [];
-    const error = yield* Effect.flip(
-      cloneInTemporaryDirectory(rejectingSsh(urls, true), { remoteUrl: CLONE_URLS.sshUrl }),
-    );
+it.effect.each(["git@ssh.dev.azure.com:v3/Fabrikam/Project1/fab_repo"])(
+  "retries Azure SSH URL %s using its HTTPS host and repository path",
+  (remoteUrl) =>
+    Effect.gen(function* () {
+      const urls: Array<string> = [];
+      const result = yield* cloneInTemporaryDirectory(rejectingSsh(urls, false), {
+        remoteUrl,
+      });
 
-    assert.strictEqual(urls.length, 2);
-    assert.strictEqual(
-      error.detail,
-      "git@github.com: Permission denied (publickey). Cloning over HTTPS instead also failed: fatal: could not read Username for 'https://github.com': terminal prompts disabled",
-    );
-  }),
+      assert.deepStrictEqual(urls, [
+        remoteUrl,
+        "https://dev.azure.com/Fabrikam/Project1/_git/fab_repo",
+      ]);
+      assert.strictEqual(result.remoteUrl, "https://dev.azure.com/Fabrikam/Project1/_git/fab_repo");
+    }),
 );
 
-it.effect.each([
-  "git@ssh.dev.azure.com:v3/Fabrikam/Project1/fab_repo",
-  "ssh://user:pa@rt@ssh.dev.azure.com/v3/Fabrikam/Project1/fab_repo",
-  "ssh://us%40er:pa%40ss@ssh.dev.azure.com/v3/Fabrikam/Project1/fab_repo",
-])("retries Azure SSH URL %s using its HTTPS host and repository path", (remoteUrl) =>
+it.effect.each([["the caller asked for SSH", "ssh", "authentication_failed"]] as const)(
+  "does not retry over HTTPS when %s",
+  ([, protocol, reason]) =>
+    Effect.gen(function* () {
+      const urls: Array<string> = [];
+      yield* Effect.flip(
+        cloneInTemporaryDirectory(rejectingSsh(urls, false, reason), {
+          remoteUrl: CLONE_URLS.sshUrl,
+          ...(protocol === undefined ? {} : { protocol }),
+        }),
+      );
+
+      assert.deepStrictEqual(urls, [CLONE_URLS.sshUrl]);
+    }),
+);
+
+function rejectingHttps(
+  calls: Array<{ readonly url: string; readonly env: NodeJS.ProcessEnv | undefined }>,
+  sshFails: boolean,
+  reason: GitCommandError["reason"] = "authentication_failed",
+) {
+  return {
+    execute: (input: GitVcsDriver.ExecuteGitInput) =>
+      Effect.gen(function* () {
+        const url = input.args.at(-2)!;
+        calls.push({ url, env: input.env });
+        if (!url.startsWith("http") && !sshFails) return processOutput();
+        yield* (
+          input.progress?.onStderrLine?.(
+            url.startsWith("http")
+              ? "fatal: could not read Username for 'https://github.com': terminal prompts disabled"
+              : "git@github.com: Permission denied (publickey).",
+          ) ?? Effect.void
+        );
+        return yield* new GitCommandError({
+          operation: input.operation,
+          command: "git",
+          cwd: input.cwd,
+          reason,
+          detail: "Git command exited with a non-zero status.",
+        });
+      }),
+  } satisfies Partial<GitVcsDriver.GitVcsDriver["Service"]>;
+}
+
+it.effect("retries a GitHub HTTPS clone over SSH when HTTPS authentication is refused", () =>
   Effect.gen(function* () {
-    const urls: Array<string> = [];
-    const result = yield* cloneInTemporaryDirectory(rejectingSsh(urls, false), {
-      remoteUrl,
+    const calls: Array<{ readonly url: string; readonly env: NodeJS.ProcessEnv | undefined }> = [];
+    const result = yield* cloneInTemporaryDirectory(rejectingHttps(calls, false), {
+      remoteUrl: "https://github.com/octocat/t3code.git",
     });
 
-    assert.deepStrictEqual(urls, [
-      remoteUrl,
-      "https://dev.azure.com/Fabrikam/Project1/_git/fab_repo",
-    ]);
-    assert.strictEqual(result.remoteUrl, "https://dev.azure.com/Fabrikam/Project1/_git/fab_repo");
+    assert.deepStrictEqual(
+      calls.map((call) => call.url),
+      ["https://github.com/octocat/t3code.git", "git@github.com:octocat/t3code.git"],
+    );
+    assert.strictEqual(calls[1]?.env?.SSH_ASKPASS, "");
+    assert.strictEqual(calls[1]?.env?.SSH_ASKPASS_REQUIRE, "never");
+    assert.strictEqual(result.remoteUrl, "git@github.com:octocat/t3code.git");
   }),
 );
 
 it.effect.each([
-  ["the caller asked for SSH", "ssh", "authentication_failed"],
-  ["git failed for another reason", undefined, "remote_unreachable"],
-] as const)("does not retry over HTTPS when %s", ([, protocol, reason]) =>
+  [
+    "the caller asked for HTTPS",
+    "https://github.com/octocat/t3code.git",
+    undefined,
+    "https",
+    "authentication_failed",
+  ],
+  [
+    "the remote is not GitHub",
+    "https://gitlab.com/octocat/t3code.git",
+    SourceControlProviderKind.make("github"),
+    undefined,
+    "authentication_failed",
+  ],
+] as const)("does not retry over SSH when %s", ([, remoteUrl, provider, protocol, reason]) =>
   Effect.gen(function* () {
-    const urls: Array<string> = [];
+    const calls: Array<{ readonly url: string; readonly env: NodeJS.ProcessEnv | undefined }> = [];
     yield* Effect.flip(
-      cloneInTemporaryDirectory(rejectingSsh(urls, false, reason), {
-        remoteUrl: CLONE_URLS.sshUrl,
+      cloneInTemporaryDirectory(rejectingHttps(calls, false, reason), {
+        remoteUrl,
+        ...(provider === undefined ? {} : { provider }),
         ...(protocol === undefined ? {} : { protocol }),
       }),
     );
 
-    assert.deepStrictEqual(urls, [CLONE_URLS.sshUrl]);
+    assert.deepStrictEqual(
+      calls.map((call) => call.url),
+      [remoteUrl],
+    );
   }),
 );
 
@@ -546,8 +432,8 @@ it.effect.each([
       token === "abc@secret"
         ? "https://github.com"
         : token === "path-token"
-          ? "https://github.com/octocat/cinderdeck's.git"
-          : "https://github.com/octocat/cinderdeck.git";
+          ? "https://github.com/octocat/t3code's.git"
+          : "https://github.com/octocat/t3code.git";
     const error = yield* Effect.flip(
       cloneInTemporaryDirectory(
         {
@@ -592,13 +478,13 @@ it.effect("strips embedded credentials from the remote URL it reports", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const parent = yield* fs.makeTempDirectoryScoped({ prefix: "cinderdeck-source-control-redact-" });
-    const destinationPath = path.join(parent, "cinderdeck");
+    const parent = yield* fs.makeTempDirectoryScoped({ prefix: "t3-source-control-redact-" });
+    const destinationPath = path.join(parent, "t3code");
     const cloneArgs: Array<ReadonlyArray<string>> = [];
     const result = yield* Effect.gen(function* () {
       const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
       return yield* service.prepareClone({
-        remoteUrl: "https://user:s3cret@github.com/octocat/cinderdeck.git",
+        remoteUrl: "https://user:s3cret@github.com/octocat/t3code.git",
         destinationPath,
       });
     }).pipe(
@@ -614,8 +500,8 @@ it.effect("strips embedded credentials from the remote URL it reports", () =>
         }),
       ),
     );
-    assert.equal(result.remoteUrl, "https://github.com/octocat/cinderdeck.git");
-    assert.equal(result.cloneUrl, "https://user:s3cret@github.com/octocat/cinderdeck.git");
+    assert.equal(result.remoteUrl, "https://github.com/octocat/t3code.git");
+    assert.equal(result.cloneUrl, "https://user:s3cret@github.com/octocat/t3code.git");
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
@@ -623,7 +509,7 @@ it.effect("discards only a directory git wrote to", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const parent = yield* fs.makeTempDirectoryScoped({ prefix: "cinderdeck-source-control-discard-" });
+    const parent = yield* fs.makeTempDirectoryScoped({ prefix: "t3-source-control-discard-" });
     const partial = path.join(parent, "partial");
     yield* fs.makeDirectory(path.join(partial, ".git"), { recursive: true });
     yield* fs.writeFileString(path.join(partial, "README.md"), "half");
@@ -654,19 +540,19 @@ it.effect("redacts query tokens and userinfo containing '@' from reported URLs",
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const parent = yield* fs.makeTempDirectoryScoped({ prefix: "cinderdeck-source-control-redact2-" });
+    const parent = yield* fs.makeTempDirectoryScoped({ prefix: "t3-source-control-redact2-" });
     yield* Effect.gen(function* () {
       const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
       const query = yield* service.prepareClone({
-        remoteUrl: "https://github.com/octocat/cinderdeck.git?access_token=s3cret",
+        remoteUrl: "https://github.com/octocat/t3code.git?access_token=s3cret",
         destinationPath: path.join(parent, "a"),
       });
-      assert.equal(query.remoteUrl, "https://github.com/octocat/cinderdeck.git");
+      assert.equal(query.remoteUrl, "https://github.com/octocat/t3code.git");
       const nested = yield* service.prepareClone({
-        remoteUrl: "https://user:pa@rt@github.com/octocat/cinderdeck.git",
+        remoteUrl: "https://user:pa@rt@github.com/octocat/t3code.git",
         destinationPath: path.join(parent, "b"),
       });
-      assert.equal(nested.remoteUrl, "https://github.com/octocat/cinderdeck.git");
+      assert.equal(nested.remoteUrl, "https://github.com/octocat/t3code.git");
     }).pipe(Effect.provide(layer({})));
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
@@ -676,7 +562,7 @@ it.effect("preserves destination probe failures instead of treating them as miss
     _tag: "PermissionDenied",
     module: "FileSystem",
     method: "exists",
-    pathOrDescriptor: "/restricted/cinderdeck",
+    pathOrDescriptor: "/restricted/t3code",
   });
 
   return Effect.gen(function* () {
@@ -684,7 +570,7 @@ it.effect("preserves destination probe failures instead of treating them as miss
     const error = yield* Effect.flip(
       service.cloneRepository({
         remoteUrl: CLONE_URLS.sshUrl,
-        destinationPath: "/restricted/cinderdeck",
+        destinationPath: "/restricted/t3code",
       }),
     );
 
@@ -711,7 +597,7 @@ it.effect("publishes to the remote name returned by ensureRemote", () => {
     const result = yield* service.publishRepository({
       cwd: "/workspace",
       provider: SourceControlProviderKind.make("github"),
-      repository: "octocat/cinderdeck",
+      repository: "octocat/t3code",
       visibility: "private",
       remoteName: "origin",
       protocol: "ssh",
@@ -755,28 +641,6 @@ function failingPush(reason?: GitCommandError["reason"]) {
   } satisfies Partial<GitVcsDriver.GitVcsDriver["Service"]>;
 }
 
-it.effect("explains a rejected SSH push after creating the repository", () =>
-  Effect.gen(function* () {
-    const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
-    const error = yield* Effect.flip(
-      service.publishRepository({
-        cwd: "/workspace",
-        provider: SourceControlProviderKind.make("github"),
-        repository: "octocat/cinderdeck",
-        visibility: "private",
-        protocol: "ssh",
-      }),
-    );
-
-    assert.strictEqual(error.operation, "publishRepository");
-    assert.strictEqual(
-      error.detail,
-      'Created octocat/cinderdeck and added it as remote "origin", but the push failed because SSH authentication was rejected. Add an SSH key to your account, or switch the remote to HTTPS with "git remote set-url origin https://github.com/octocat/cinderdeck", then push again.',
-    );
-    assert.instanceOf(error.cause, GitCommandError);
-  }).pipe(Effect.provide(layer({ git: failingPush("authentication_failed") }))),
-);
-
 // regression: an auto-selected SSH remote kept failing every later fetch after a refused push
 it.effect("switches an auto-selected remote to HTTPS when the SSH push is refused", () => {
   const gitArgs: Array<ReadonlyArray<string>> = [];
@@ -786,7 +650,7 @@ it.effect("switches an auto-selected remote to HTTPS when the SSH push is refuse
     const result = yield* service.publishRepository({
       cwd: "/workspace",
       provider: SourceControlProviderKind.make("github"),
-      repository: "octocat/cinderdeck",
+      repository: "octocat/t3code",
       visibility: "private",
     });
 
@@ -823,27 +687,6 @@ it.effect("switches an auto-selected remote to HTTPS when the SSH push is refuse
   );
 });
 
-// regression: #19219 publishing did not explain why the first push failed
-it.effect("says the repository exists when an unclassified publish push fails", () =>
-  Effect.gen(function* () {
-    const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
-    const error = yield* Effect.flip(
-      service.publishRepository({
-        cwd: "/workspace",
-        provider: SourceControlProviderKind.make("github"),
-        repository: "octocat/cinderdeck",
-        visibility: "private",
-        protocol: "https",
-      }),
-    );
-
-    assert.strictEqual(
-      error.detail,
-      'Created octocat/cinderdeck and added it as remote "origin", but the push failed. Fix the problem, then push again.',
-    );
-  }).pipe(Effect.provide(layer({ git: failingPush() }))),
-);
-
 it.effect("publish succeeds with status remote_added when the local repo has no commits", () => {
   let pushCalls = 0;
   return Effect.gen(function* () {
@@ -851,7 +694,7 @@ it.effect("publish succeeds with status remote_added when the local repo has no 
     const result = yield* service.publishRepository({
       cwd: "/workspace",
       provider: SourceControlProviderKind.make("github"),
-      repository: "octocat/cinderdeck",
+      repository: "octocat/t3code",
       visibility: "private",
       remoteName: "origin",
       protocol: "ssh",

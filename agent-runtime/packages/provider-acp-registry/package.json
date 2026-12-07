@@ -1,5 +1,5 @@
 {
-  "name": "@cinderdeck/provider-acp-registry",
+  "name": "@t3tools/provider-acp-registry",
   "private": true,
   "type": "module",
   "exports": {
@@ -34,16 +34,16 @@
   },
   "dependencies": {
     "@noble/hashes": "catalog:",
-    "@cinderdeck/contracts": "workspace:*",
-    "@cinderdeck/provider-acp": "workspace:*",
-    "@cinderdeck/provider-core": "workspace:*",
-    "@cinderdeck/shared": "workspace:*",
+    "@t3tools/contracts": "workspace:*",
+    "@t3tools/provider-acp": "workspace:*",
+    "@t3tools/provider-core": "workspace:*",
+    "@t3tools/shared": "workspace:*",
     "effect": "catalog:"
   },
   "devDependencies": {
     "@effect/platform-node": "catalog:",
     "@effect/vitest": "catalog:",
-    "@cinderdeck/provider-testing": "workspace:*",
+    "@t3tools/provider-testing": "workspace:*",
     "@types/node": "catalog:",
     "effect-acp": "workspace:*",
     "vite-plus": "catalog:"

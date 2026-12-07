@@ -4,7 +4,7 @@ import type {
   ProviderInstanceId,
   ServerProvider,
   ThreadId,
-} from "@cinderdeck/contracts";
+} from "@t3tools/contracts";
 import type { Dispatch, SetStateAction } from "react";
 import {
   dismissProviderStatusBannerForSession,

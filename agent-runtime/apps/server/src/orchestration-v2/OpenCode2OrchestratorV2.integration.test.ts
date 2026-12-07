@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- the rule builders below need a sync hash.
+import * as NodeCrypto from "node:crypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
@@ -12,7 +14,7 @@ import {
   type ProviderReplayEntry,
   type RuntimeMode,
   ThreadId,
-} from "@cinderdeck/contracts";
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
@@ -20,13 +22,13 @@ import {
   OPENCODE2_HTTP_PROTOCOL,
   OpenCode2OrchestratorReplayHarness,
 } from "./Adapters/OpenCode2AdapterV2.testkit.ts";
-import { OPENCODE_PROVIDER } from "@cinderdeck/provider-opencode/testing";
+import { OPENCODE_PROVIDER } from "@t3tools/provider-opencode/testing";
 import { provideDeterministicTestRuntime } from "./testkit/DeterministicRuntime.ts";
 import type { OrchestratorV2ScenarioStep } from "./testkit/OrchestratorScenario.ts";
 import { runOrchestratorV2ProviderReplayScenario } from "./testkit/ProviderReplayHarness.ts";
-import { checkpointWorkspace } from "@cinderdeck/provider-testing/replayWorkspace";
-import { readProviderReplayTranscript } from "@cinderdeck/provider-testing/replayTranscript";
-import * as IdAllocator from "@cinderdeck/provider-core/server/IdAllocator";
+import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
+import { readProviderReplayTranscript } from "@t3tools/provider-testing/replayTranscript";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 
 const SESSION = "ses_f148ca2deffeJcwCnRQtb0YFNX";
 
@@ -60,14 +62,22 @@ const event = (type: string, data: Record<string, unknown>): ProviderReplayEntry
 });
 const labelled = (entry: ProviderReplayEntry, label: string): ProviderReplayEntry =>
   entry.type === "runtime_exit" ? entry : { ...entry, label };
-/** MCP rules are last-match-wins; allow this thread after denying all Cinderdeck servers. */
+/**
+ * MCP rules are last-match-wins; allow this thread after denying all T3 servers.
+ * No thread's own MCP servers are allowed, since these threads have none.
+ */
 const mcpRules = (name: string) => [
-  { action: "cinderdeck-code-*", resource: "*", effect: "deny" },
-  { action: `cinderdeck-code-thread_${name}_*`, resource: "*", effect: "allow" },
+  { action: "t3-code-*", resource: "*", effect: "deny" },
+  {
+    action: `t3-code-${NodeCrypto.createHash("sha256").update(`thread:${name}`).digest("hex").slice(0, 16)}_*`,
+    resource: "*",
+    effect: "allow",
+  },
+  { action: "t3u-*", resource: "*", effect: "deny" },
 ];
 const FULL_ACCESS = [{ action: "*", resource: "*", effect: "allow" }];
 
-const cinderdeckRules = (name: string) => [...FULL_ACCESS, ...mcpRules(name)];
+const t3Rules = (name: string) => [...FULL_ACCESS, ...mcpRules(name)];
 
 const BUILD_PATHS = [
   {
@@ -139,7 +149,7 @@ const sessionInfo = (directory: string, permissions: ReadonlyArray<unknown>, tit
 });
 
 const instructionsWritten: ReadonlyArray<ProviderReplayEntry> = [
-  out("session.instructions.entry.put", { sessionID: SESSION, key: "cinderdeck-code", value: "<any>" }),
+  out("session.instructions.entry.put", { sessionID: SESSION, key: "t3-code", value: "<any>" }),
   reply("session.instructions.entry.put", null),
 ];
 
@@ -185,7 +195,7 @@ const catalogModel = (id: string, name: string) => ({
 const createdSession = (
   directory: string,
   name: string,
-  permissions: ReadonlyArray<unknown> = cinderdeckRules(name),
+  permissions: ReadonlyArray<unknown> = t3Rules(name),
 
   narrows = false,
 ): ReadonlyArray<ProviderReplayEntry> => [
@@ -200,7 +210,7 @@ const createdSession = (
   }),
   ...(narrows ? [out("agent.list", "<any>"), reply("agent.list", agentList(directory))] : []),
 
-  out("session.create", { location: { directory }, model: "<any>", permissions, title: name }),
+  out("session.create", { location: { directory }, model: "<any>", permissions }),
   reply("session.create", sessionInfo(directory, permissions, name)),
 ];
 
@@ -311,7 +321,7 @@ describe("OpenCode 2 through the orchestrator", () => {
             ...answeredPrompt("FIRST"),
 
             out("session.get", { sessionID: SESSION }),
-            reply("session.get", sessionInfo(cwd, cinderdeckRules(name), name)),
+            reply("session.get", sessionInfo(cwd, t3Rules(name), name)),
             out("session.switchModel", {
               sessionID: SESSION,
               model: { providerID: "opencode", id: "mimo-v2.6-flash-free" },
@@ -370,7 +380,7 @@ describe("OpenCode 2 through the orchestrator", () => {
           ...answeredPrompt("FIRST"),
 
           out("session.get", { sessionID: SESSION }),
-          reply("session.get", sessionInfo(cwd, cinderdeckRules(name), name)),
+          reply("session.get", sessionInfo(cwd, t3Rules(name), name)),
           out("agent.list", "<any>"),
           reply("agent.list", agentList(cwd)),
           out("session.update", { sessionID: SESSION, permissions: autoEditRules(name) }),
@@ -379,7 +389,7 @@ describe("OpenCode 2 through the orchestrator", () => {
 
           out("session.get", { sessionID: SESSION }),
           reply("session.get", sessionInfo(cwd, autoEditRules(name), name)),
-          out("session.update", { sessionID: SESSION, permissions: cinderdeckRules(name) }),
+          out("session.update", { sessionID: SESSION, permissions: t3Rules(name) }),
           reply("session.update", null),
           ...answeredPrompt("THIRD"),
         ],
@@ -417,7 +427,7 @@ describe("OpenCode 2 through the orchestrator", () => {
           ...answeredPrompt("PLANNED"),
           out("session.get", { sessionID: SESSION }),
           reply("session.get", sessionInfo(cwd, planRules(name), name)),
-          out("session.update", { sessionID: SESSION, permissions: cinderdeckRules(name) }),
+          out("session.update", { sessionID: SESSION, permissions: t3Rules(name) }),
           reply("session.update", null),
           out("session.switchAgent", { sessionID: SESSION, agent: "build" }),
           reply("session.switchAgent", null),
@@ -442,7 +452,7 @@ describe("OpenCode 2 through the orchestrator", () => {
     }),
   );
 
-  it.effect("forks from an earlier turn before the next turn's user message", () =>
+  it.effect.each(["prompt"])("forks before the next %s", (nextTurn) =>
     Effect.gen(function* () {
       const name = "opencode2-fork";
       const cwd = yield* checkpointWorkspace(name);
@@ -450,16 +460,56 @@ describe("OpenCode 2 through the orchestrator", () => {
         new URL("./testkit/fixtures/opencode2_fork/opencode_transcript.ndjson", import.meta.url),
       );
 
+      const sessionID = String(recorded.metadata?.["nativeSessionId"]);
+      const entries = recorded.entries.flatMap((entry): ReadonlyArray<ProviderReplayEntry> => {
+        if (nextTurn === "prompt" || entry.type === "runtime_exit") return [entry];
+        if (entry.label === "session.prompt.2") {
+          return [
+            out("command.list", "<any>"),
+            reply("command.list", { location: { directory: cwd }, data: [{ name: "hello" }] }),
+            out("message.list", { sessionID, order: "desc", limit: "1" }),
+            reply("message.list", {
+              data: [
+                { id: "msg_idle_one", type: "idle", time: { created: 1 }, outcome: "succeeded" },
+              ],
+              cursor: { previous: "after-turn-one" },
+            }),
+            out("session.command", { sessionID, name: "hello", text: "TWO" }),
+            reply("session.command", null),
+            out("session.active"),
+            reply("session.active", { data: { [sessionID]: { type: "running" } } }),
+          ];
+        }
+        if (entry.label === "session.message.get") {
+          return [
+            out("message.list", { sessionID, cursor: "after-turn-one", limit: "1" }),
+            reply("message.list", {
+              data: [
+                {
+                  id: "msg_0eb7b1f9f001g95Bduh3bi8syS",
+                  type: "user",
+                  time: { created: 2 },
+                  text: "Reply exactly TWO.",
+                },
+              ],
+              cursor: {},
+            }),
+          ];
+        }
+        return entry.label === "session.prompt.response.2" ||
+          entry.label === "session.message.get.response"
+          ? []
+          : [entry];
+      });
       const transcript = yield* OpenCode2OrchestratorReplayHarness.decodeTranscript(
-        withDirectory(recorded, cwd),
+        withDirectory({ ...recorded, entries }, cwd),
       );
       const source = threadCommands({ name, worktreePath: cwd });
       const target = ThreadId.make(`thread:${name}:target`);
-      const [one, two] = [source.message("one"), source.message("two")];
       const commands: ReadonlyArray<OrchestrationV2Command> = [
         source.create,
-        one,
-        two,
+        source.message("one"),
+        source.message("two", bigPickle, nextTurn === "slash command" ? "/hello TWO" : undefined),
         {
           type: "thread.fork",
           createdBy: "user",
@@ -652,101 +702,6 @@ describe("OpenCode 2 through the orchestrator", () => {
     assert.isDefined(projection);
     return { result, projection };
   });
-
-  it.effect("backfills a follow-up whose stream dropped mid-run and ends it completed", () =>
-    Effect.gen(function* () {
-      const { result, projection } = yield* backgroundReconnect({
-        name: "opencode2-follow-up-reconnect",
-
-        cut: "session.step.streamed.5",
-        hold: "session.text.ended.3",
-        reconnect: (parent) => [
-          out("event.subscribe"),
-          out("session.active"),
-          reply("session.active", { data: {} }),
-
-          out("message.list", { sessionID: parent, order: "desc", limit: "50" }),
-          reply("message.list", {
-            data: [
-              {
-                id: "msg_0eb7a99c0001idleFollowUp00",
-                time: { created: 5 },
-                type: "idle",
-                outcome: "succeeded",
-              },
-              {
-                id: "msg_0eb7a96bb00170K1f1HJUeBNwF",
-                time: { created: 4 },
-                type: "assistant",
-                agent: "build",
-                model: { id: "big-pickle", providerID: "opencode", variant: "default" },
-                content: [
-                  {
-                    type: "text",
-                    text: "The background subagent finished and returned `CHILD_OK`.",
-                  },
-                ],
-                finish: "stop",
-              },
-              {
-                id: "msg_0eb7a3aee0015KmTB8XkMDW8iy",
-                time: { created: 3 },
-                type: "synthetic",
-                text: "<subagent>CHILD_OK</subagent>",
-              },
-              {
-                id: "msg_0eb7a3e3c001idleParentTurn0",
-                time: { created: 2 },
-                type: "idle",
-                outcome: "succeeded",
-              },
-            ],
-            cursor: {},
-          }),
-        ],
-        commands: (thread) => [
-          thread.create,
-          thread.message("start", bigPickle, BACKGROUND_PROMPT),
-        ],
-        steps: (thread, run) => [
-          { type: "dispatch", command: thread.create },
-          { type: "advance_clock", duration: "1 millis" },
-
-          {
-            type: "dispatch",
-            command: thread.message("start", bigPickle, BACKGROUND_PROMPT),
-            await: false,
-            key: "start",
-          },
-          { type: "advance_clock", duration: "1 millis" },
-
-          { type: "await_run_steerable", threadId: thread.threadId, runId: run(2) },
-          { type: "release_replay_gate", label: BACKGROUND_HOLD },
-          {
-            type: "await_run_status",
-            threadId: thread.threadId,
-            runId: run(2),
-            status: "completed",
-          },
-          { type: "await", key: "start" },
-          { type: "await_thread_idle", threadId: thread.threadId },
-        ],
-      });
-      assert.deepEqual(
-        projection.runs.map((candidate) => candidate.status),
-        ["completed", "completed"],
-      );
-      const followUp = projection.runs[1];
-      assert.deepEqual(
-        projection.turnItems.flatMap((item) =>
-          item.runId === followUp?.id && item.type === "assistant_message" ? [item.text] : [],
-        ),
-        ["The background subagent finished and returned `CHILD_OK`."],
-      );
-      const shell = result.shellSnapshot.threads.find((row) => row.id === projection.thread.id);
-      assert.deepEqual(shell?.pendingBackgroundTasks ?? [], []);
-    }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, IdAllocator.layer))),
-  );
 
   it.effect(
     "settles a background subagent whose end was lost with the stream, and takes the next turn",

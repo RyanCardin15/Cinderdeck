@@ -1,5 +1,5 @@
-import type { VoiceInputState } from "@cinderdeck/client-runtime/voice-input";
-import type { ResolvedKeybindingsConfig } from "@cinderdeck/contracts";
+import type { VoiceInputState } from "@t3tools/client-runtime/voice-input";
+import type { ResolvedKeybindingsConfig } from "@t3tools/contracts";
 import { useEffect, useRef, type RefObject } from "react";
 
 import { isCommandPaletteOpen } from "../commandPaletteBus";
@@ -66,7 +66,8 @@ const targetScope = (field: HTMLElement | null | undefined) =>
 // Keys an outside editor (the preview guest) relays arrive on window, so remember their editor.
 const relayedFrom = new WeakMap<Event, symbol>();
 
-// Escape inside another shown dictation editor, or the dialog hosting it, belongs to that editor.
+// Escape inside another shown dictation editor, or the dialog hosting it, belongs to that editor;
+// Escape inside any other dialog belongs to that dialog, so it closes before dictation cancels.
 // The editor itself is checked before dialogs, since one dialog can host several editors.
 function inOtherShortcutTarget(id: symbol, event: Event) {
   const source = relayedFrom.get(event);
@@ -82,7 +83,10 @@ function inOtherShortcutTarget(id: symbol, event: Event) {
     if (scope(own)?.contains(target)) return false;
     if (others.some((field) => scope(field)?.contains(target))) return true;
   }
-  return false;
+  const dialog = (target instanceof Element ? target : target.parentElement)?.closest(
+    '[role="dialog"]',
+  );
+  return !!dialog && !dialog.contains(own ?? null);
 }
 
 export function useDictationShortcut(input: ShortcutInput) {
@@ -90,7 +94,7 @@ export function useDictationShortcut(input: ShortcutInput) {
   const subscribeKeys = input.subscribeKeys;
   const mode = useClientSettings((settings) => settings.voiceShortcutMode);
   const current = useRef(input);
-  // oxlint-disable-next-line cinderdeck/no-unreasoned-state-sync -- publishes committed actions to the window keyboard listener and shortcut registry
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes committed actions to the window keyboard listener and shortcut registry
   useEffect(() => {
     current.current = input;
   });
@@ -104,7 +108,7 @@ export function useDictationShortcut(input: ShortcutInput) {
     starting: Promise<void>;
   } | null>(null);
 
-  // oxlint-disable-next-line cinderdeck/no-unreasoned-state-sync -- owns the window keyboard listeners and dictation target registry entry
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- owns the window keyboard listeners and dictation target registry entry
   useEffect(() => {
     if (typeof window === "undefined") return;
     let disposed = false;
@@ -128,7 +132,12 @@ export function useDictationShortcut(input: ShortcutInput) {
       if (!ownsShortcut(id.current)) return;
       if (event.isComposing || event.keyCode === 229) return;
       const { speech } = current.current;
-      if (event.defaultPrevented || isCommandPaletteOpen()) return;
+      if (
+        event.defaultPrevented ||
+        isCommandPaletteOpen() ||
+        (event.target instanceof Element && event.target.closest("[data-keybinding-capture]"))
+      )
+        return;
       if (
         event.key === "Escape" &&
         (pressed.current !== null ||
@@ -145,14 +154,15 @@ export function useDictationShortcut(input: ShortcutInput) {
       const { keybindings, terminalOpen, modelPickerOpen, disabled } = current.current;
       const previewFocus = current.current.previewFocus ?? false;
       const command = resolveShortcutCommand(event, keybindings, {
-        context: {
+        matchCommand: (candidate) => candidate === "composer.dictation",
+        readContext: () => ({
           terminalFocus: getTerminalFocusOwner() !== null,
           terminalOpen,
           modelPickerOpen,
           previewFocus,
           previewOpen: previewFocus,
           ...(previewFocus ? { editableFocus: true } : {}),
-        },
+        }),
       });
       if (command !== "composer.dictation") return;
       const canStart = speech.state.phase === "idle" || speech.state.phase === "error";

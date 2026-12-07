@@ -4,11 +4,11 @@ import {
   type ModelSelection,
   type ServerProviderModel,
   TextGenerationError,
-} from "@cinderdeck/contracts";
+} from "@t3tools/contracts";
 import type { MuseSettings } from "../settings.ts";
-import { sanitizeBranchFragment, sanitizeFeatureBranchName } from "@cinderdeck/shared/git";
-import { getModelSelectionStringOptionValue } from "@cinderdeck/shared/model";
-import { extractJsonObject } from "@cinderdeck/shared/schemaJson";
+import { sanitizeBranchFragment, sanitizeFeatureBranchName } from "@t3tools/shared/git";
+import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
+import { extractJsonObject } from "@t3tools/shared/schemaJson";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -21,23 +21,24 @@ import {
   type MuseSdkHost,
 } from "./sdk.ts";
 import { museModelCapabilities, resolveMuseReasoningEffort } from "./modelCatalog.ts";
-import type { ProviderTextGeneration } from "@cinderdeck/provider-core/server/textGeneration";
+import { isMuseUsageLimitFailure } from "./usageLimits.ts";
+import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textGeneration";
 import {
   generatedThreadTitle,
   investigationUnsupported,
   TranscriptionPostProcessingOutput,
-} from "@cinderdeck/provider-core/server/textGenerationOperations";
+} from "@t3tools/provider-core/server/textGenerationOperations";
 import {
   buildBranchNamePrompt,
   buildCommitMessagePrompt,
   buildPrContentPrompt,
   buildThreadTitlePrompt,
-} from "@cinderdeck/provider-core/server/textGenerationPrompts";
+} from "@t3tools/provider-core/server/textGenerationPrompts";
 import {
   sanitizeCommitSubject,
   sanitizePrTitle,
   toJsonSchemaObject,
-} from "@cinderdeck/provider-core/server/textGenerationUtils";
+} from "@t3tools/provider-core/server/textGenerationUtils";
 
 const SessionStarted = Schema.Struct({ session: Schema.Struct({ sessionId: Schema.String }) });
 const ItemNotification = Schema.Struct({
@@ -52,11 +53,17 @@ const ItemNotification = Schema.Struct({
     truncated: Schema.optionalKey(Schema.Boolean),
   }),
 });
+const TurnError = Schema.Struct({
+  kind: Schema.optionalKey(Schema.String),
+  message: Schema.String,
+  quota: Schema.optionalKey(Schema.Unknown),
+});
 const TurnCompleted = Schema.Struct({
   sessionId: Schema.String,
   turnId: Schema.String,
   terminal: Schema.String,
-  error: Schema.optionalKey(Schema.Struct({ message: Schema.String })),
+  reason: Schema.optionalKey(Schema.String),
+  error: Schema.optionalKey(TurnError),
 });
 const ApprovalRequested = Schema.Struct({
   sessionId: Schema.String,
@@ -75,10 +82,32 @@ const decodeItem = Schema.decodeUnknownSync(ItemNotification);
 const decodeCompleted = Schema.decodeUnknownSync(TurnCompleted);
 const decodeApproval = Schema.decodeUnknownSync(ApprovalRequested);
 const decodeUserInput = Schema.decodeUnknownSync(UserInputRequested);
+const isMuseSdkError = Schema.is(MuseSdkError);
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const decodeJson = Schema.decodeEffect(Schema.fromJsonString(Schema.Unknown));
 
 type Operation = keyof ProviderTextGeneration;
+class MuseTurnFailure extends Schema.TaggedError<MuseTurnFailure>()("MuseTurnFailure", {
+  turnError: TurnError,
+}) {
+  override get message() {
+    return this.turnError.message;
+  }
+}
+const isMuseTurnFailure = Schema.is(MuseTurnFailure);
+
+function museFailureDetail(cause: unknown): string {
+  const error =
+    isMuseSdkError(cause) && isMuseTurnFailure(cause.cause) ? cause.cause.turnError : undefined;
+  // Muse sends `quota` only for quota exhaustion, which it still labels `modelError`.
+  if (error?.quota !== undefined || isMuseUsageLimitFailure(error?.message))
+    return "Muse Code usage limit reached. Try again after it resets.";
+  if (error?.kind === "authRequired")
+    return "Muse Code is not signed in. Run `muse login` on this T3 server host.";
+  if (error?.kind === "modelError")
+    return "Muse Code's model request failed. Try again or choose another Muse model.";
+  return "Muse Code text generation failed. Check Muse login and availability on this T3 server host.";
+}
 
 async function generateMuseText(
   host: MuseSdkHost,
@@ -120,7 +149,7 @@ async function generateMuseText(
       await host.connection.command("userInput/cancel", {
         sessionId,
         userInputId: request.userInputId,
-        reason: "Cinderdeck text generation cannot request user input.",
+        reason: "T3 Code text generation cannot request user input.",
       });
     }
   };
@@ -144,8 +173,13 @@ async function generateMuseText(
             resolveCompletion(answer?.text ?? "");
           }
         } else {
+          const error =
+            completed.error ??
+            (completed.reason !== undefined ? { message: completed.reason } : undefined);
           rejectCompletion(
-            new Error(completed.error?.message ?? `Muse turn ${completed.terminal}.`),
+            error
+              ? new MuseTurnFailure({ turnError: error })
+              : new Error(`Muse turn ${completed.terminal}.`),
           );
         }
       } else if (
@@ -164,7 +198,7 @@ async function generateMuseText(
   });
   host.connection.onProtocolError(rejectCompletion);
   host.connection.onServerRequest(async () => {
-    const error = new Error("Cinderdeck text generation cannot approve interactive requests.");
+    const error = new Error("T3 Code text generation cannot approve interactive requests.");
     rejectCompletion(error);
     throw error;
   });
@@ -242,7 +276,7 @@ export const makeMuseTextGeneration = Effect.fn("makeMuseTextGeneration")(functi
     );
     const response = yield* Effect.gen(function* () {
       // Metadata requests already include their context and do not need checkout configuration.
-      const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "cinderdeck-muse-text-" });
+      const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3code-muse-text-" });
       const host = yield* Effect.acquireRelease(
         createMuseSdkHostEffect(
           {
@@ -276,8 +310,7 @@ export const makeMuseTextGeneration = Effect.fn("makeMuseTextGeneration")(functi
         (cause) =>
           new TextGenerationError({
             operation,
-            detail:
-              "Muse Code text generation failed. Check Muse login and availability on this Cinderdeck server host.",
+            detail: museFailureDetail(cause),
             cause,
           }),
       ),

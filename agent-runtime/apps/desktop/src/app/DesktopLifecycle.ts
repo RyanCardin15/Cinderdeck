@@ -1,4 +1,4 @@
-import { cinderdeckHost } from "./CinderdeckHost.ts";
+import { cinderdeckHost } from "../cinderdeck/CinderdeckHost.ts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -11,7 +11,7 @@ import * as Scope from "effect/Scope";
 
 import type * as Electron from "electron";
 
-import * as HostProcess from "@cinderdeck/shared/HostProcess";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 import { stopChildProcessesBeforeExit, stopZygotesBeforeExit } from "./DesktopExitChildren.ts";
@@ -63,7 +63,7 @@ export class DesktopLifecycle extends Context.Service<
       Scope.Scope | DesktopLifecycleRegistrationServices
     >;
   }
->()("@cinderdeck/desktop/app/DesktopLifecycle") {}
+>()("@t3tools/desktop/app/DesktopLifecycle") {}
 
 const { logInfo: logLifecycleInfo, logError: logLifecycleError } =
   makeComponentLogger("desktop-lifecycle");

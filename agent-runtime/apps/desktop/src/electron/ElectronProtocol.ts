@@ -1,9 +1,4 @@
-import {
-  DESKTOP_RENDERER_ACCESS_HEADER,
-  hasDesktopRendererAccess,
-} from "@cinderdeck/shared/desktopRendererAccess";
 import * as Context from "effect/Context";
-import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -25,7 +20,7 @@ export function getDesktopScheme(isDevelopment: boolean): string {
   return isDevelopment ? DESKTOP_DEVELOPMENT_SCHEME : DESKTOP_PRODUCTION_SCHEME;
 }
 
-function getDesktopOrigin(isDevelopment: boolean): string {
+export function getDesktopOrigin(isDevelopment: boolean): string {
   return `${getDesktopScheme(isDevelopment)}://${DESKTOP_HOST}`;
 }
 
@@ -69,7 +64,7 @@ export class ElectronProtocol extends Context.Service<
       input: DesktopProtocolRegistrationInput,
     ) => Effect.Effect<void, ElectronProtocolRegistrationError, Scope.Scope>;
   }
->()("@cinderdeck/desktop/electron/ElectronProtocol") {}
+>()("@t3tools/desktop/electron/ElectronProtocol") {}
 
 function makeDesktopContentSecurityPolicy(input: DesktopProtocolRegistrationInput): string {
   const clerkOrigin = input.clerkFrontendApiHostname
@@ -176,18 +171,7 @@ const proxyRequest = Effect.fn("desktop.protocol.proxyRequest")(function* (
   const targetUrl = new URL(targetOrigin);
   targetUrl.pathname = requestUrl.pathname;
   targetUrl.search = requestUrl.search;
-  const token = Option.getOrUndefined(
-    yield* Config.String("DECKHAND_RENDERER_TOKEN").pipe(Config.option, Effect.orDie),
-  );
-  if (
-    !hasDesktopRendererAccess(token, token) ||
-    targetOrigin.protocol !== "http:" ||
-    !["localhost", "127.0.0.1", "[::1]"].includes(targetOrigin.hostname)
-  ) {
-    return new Response(null, { status: 403 });
-  }
   const headers = new Headers(request.headers);
-  headers.set(DESKTOP_RENDERER_ACCESS_HEADER, token!);
   const headersToRemove: string[] = [];
   for (const name of headers.keys()) {
     if (
@@ -208,7 +192,6 @@ const proxyRequest = Effect.fn("desktop.protocol.proxyRequest")(function* (
   }
   const init: RequestInit = {
     method: request.method,
-    redirect: "manual",
     headers,
   };
   if (request.method !== "GET" && request.method !== "HEAD") {
@@ -240,18 +223,22 @@ const serveDesktopAsset = Effect.fn("desktop.protocol.serveAsset")(function* (
   if (assetPath !== root && !assetPath.startsWith(root + path.sep)) {
     return new Response(null, { status: 404 });
   }
-  const stat = yield* fileSystem.stat(assetPath).pipe(Effect.orElseSucceed(() => null));
+  // Only app routes fall back to index.html; bundled chunks can skip stat and rely on readFile.
+  const mayFallbackToIndex =
+    path.extname(assetPath) === "" || request.headers.get("accept")?.includes("text/html") === true;
   let filePath = assetPath;
-  if (stat?.type !== "File") {
-    const wantsHtml = request.headers.get("accept")?.includes("text/html") ?? false;
-    if (path.extname(assetPath) !== "" && !wantsHtml) {
-      return new Response(null, { status: 404 });
-    }
-    filePath = path.join(root, "index.html");
+  if (mayFallbackToIndex) {
+    const stat = yield* fileSystem.stat(assetPath).pipe(Effect.orElseSucceed(() => null));
+    if (stat?.type !== "File") filePath = path.join(root, "index.html");
   }
   const contents = yield* fileSystem.readFile(filePath).pipe(Effect.orElseSucceed(() => null));
   if (contents === null) return new Response(null, { status: 404 });
-  return new Response(request.method === "HEAD" ? null : new Uint8Array(contents), {
+  // Slice the exact view instead of copying, without exposing the rest of a pooled Buffer slab.
+  const body =
+    contents.buffer instanceof ArrayBuffer
+      ? new Uint8Array(contents.buffer, contents.byteOffset, contents.byteLength)
+      : new Uint8Array(contents);
+  return new Response(request.method === "HEAD" ? null : body, {
     headers: {
       "content-type": Option.getOrElse(Mime.getType(filePath), () => "application/octet-stream"),
     },
@@ -275,10 +262,9 @@ export const make = Effect.gen(function* () {
           try: () => {
             Electron.protocol.handle(input.scheme, async (request) => {
               if ("assetDirectory" in input) {
-                return withContentSecurityPolicy(
-                  await runPromise(serveDesktopAsset(request, input.assetDirectory)),
-                  contentSecurityPolicy,
-                );
+                const response = await runPromise(serveDesktopAsset(request, input.assetDirectory));
+                response.headers.set("Content-Security-Policy", contentSecurityPolicy);
+                return response;
               }
               return runPromise(
                 proxyRequest(request, input.targetOrigin, contentSecurityPolicy).pipe(

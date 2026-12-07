@@ -1,7 +1,4 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- the SDK's spawn hook returns a Node child process.
-import * as NodeChildProcess from "node:child_process";
-
-import { resolveProviderProbeTimeoutMs } from "@cinderdeck/provider-core/server/snapshotProbe";
+import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 import {
   type ClaudeSettings,
   type ModelCapabilities,
@@ -9,7 +6,7 @@ import {
   type ServerProviderModel,
   type ServerProviderSlashCommand,
   type ServerProviderResetCredits,
-} from "@cinderdeck/contracts";
+} from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -20,11 +17,11 @@ import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
-import { createModelCapabilities } from "@cinderdeck/shared/model";
-import { envTrampoline, supportsEnvChdir } from "@cinderdeck/shared/envTrampoline";
-import * as HostProcess from "@cinderdeck/shared/HostProcess";
+import { createModelCapabilities } from "@t3tools/shared/model";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as LaunchedChild from "../process/launchedChild.ts";
 import * as SpawnWorker from "../process/SpawnWorker.ts";
-import { resolveSpawnCommand } from "@cinderdeck/shared/shell";
+import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import {
   query as claudeQuery,
   type ModelInfo as ClaudeModelInfo,
@@ -46,7 +43,7 @@ import {
   providerProbeEnvironment,
   spawnAndCollect,
   type ServerProviderDraft,
-} from "@cinderdeck/provider-core/server/snapshotProbe";
+} from "@t3tools/provider-core/server/snapshotProbe";
 import { resolveClaudeSdkExecutablePath } from "./Drivers/ClaudeExecutable.ts";
 import {
   claudeSignedOutMessage,
@@ -58,8 +55,8 @@ import {
   discoverClaudeSkills,
   readClaudeSettingsEnv,
 } from "./Drivers/ClaudeSkills.ts";
-import type { ProviderWorkspaceSnapshot } from "@cinderdeck/provider-core/server/driver";
-import { makeUnavailableUsageLimits } from "@cinderdeck/provider-core/server/usageLimits";
+import type { ProviderWorkspaceSnapshot } from "@t3tools/provider-core/server/driver";
+import { makeUnavailableUsageLimits } from "@t3tools/provider-core/server/usageLimits";
 import {
   type ClaudeScopedLimitNames,
   claudeUsageResponseToLimits,
@@ -239,25 +236,16 @@ const CLAUDE_CAPABILITIES_PROBE_SETTING_SOURCES = [
 ] as const satisfies ReadonlyArray<SettingSource>;
 
 /**
- * The SDK's own spawn stats the executable and hands libuv the workspace as cwd, so a mount
- * that stops answering freezes the server. `env` enters the cwd and finds the CLI in the child.
- * A shell would not do: dash drops the exported Bash functions a launcher may call.
+ * The SDK's own spawn forks the whole server on Linux and hands libuv the workspace as cwd, so a
+ * mount that stops answering freezes the server. The server's spawner launches the CLI from the
+ * process launcher and enters the cwd in the child.
  */
-export function spawnClaudeProbeThroughEnv({
-  command,
-  args,
-  cwd,
-  env,
-  signal,
-}: ClaudeSpawnOptions) {
-  const launch = envTrampoline(command, args, cwd) ?? { command, args, cwd };
-  return NodeChildProcess.spawn(launch.command, launch.args, {
-    ...("cwd" in launch ? { cwd: launch.cwd } : {}),
-    env,
-    signal,
+function spawnClaudeProbeThroughLauncher(launch: LaunchedChild.Spawn) {
+  return ({ command, args, cwd, env, signal }: ClaudeSpawnOptions) =>
     // The probe ignores stderr.
-    stdio: ["pipe", "pipe", "ignore"],
-  });
+    launch(command, args, { cwd, env, signal, stdio: ["pipe", "pipe", "ignore"] }) as ReturnType<
+      NonNullable<ClaudeQueryOptions["spawnClaudeCodeProcess"]>
+    >;
 }
 
 /** Windows runs CreateProcess on the calling thread, so the probe launches from a launcher thread. */
@@ -274,13 +262,15 @@ export function buildClaudeCapabilitiesProbeQueryOptions(input: {
   readonly environment: NodeJS.ProcessEnv;
   readonly cwd: string | undefined;
   readonly managedMcpConfig: boolean;
-  readonly spawnVia: "env" | "launcher-thread" | undefined;
+  readonly spawnVia: LaunchedChild.Spawn | "launcher-thread" | undefined;
 }): ClaudeQueryOptions {
+  const { spawnVia } = input;
   return {
-    ...(input.spawnVia === "env" ? { spawnClaudeCodeProcess: spawnClaudeProbeThroughEnv } : {}),
-    ...(input.spawnVia === "launcher-thread"
+    ...(spawnVia === "launcher-thread"
       ? { spawnClaudeCodeProcess: spawnClaudeProbeOffThread }
-      : {}),
+      : spawnVia !== undefined
+        ? { spawnClaudeCodeProcess: spawnClaudeProbeThroughLauncher(spawnVia) }
+        : {}),
     persistSession: false,
     pathToClaudeCodeExecutable: input.executablePath,
     abortController: input.abortController,
@@ -305,7 +295,10 @@ export function buildClaudeCapabilitiesProbeQueryOptions(input: {
   };
 }
 
-function nonEmptyProbeString(value: string): string | undefined {
+// Older Claude Code CLIs send a plugin's unquoted YAML `argument-hint: [a|b]` as an array,
+// despite the SDK typing these fields as strings.
+function nonEmptyProbeString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
   const candidate = value.trim();
   return candidate ? candidate : undefined;
 }
@@ -490,8 +483,10 @@ const probeClaudeCapabilities = (
   claudeSettings: ClaudeSettings,
   environment?: NodeJS.ProcessEnv,
   cwd?: string,
-  includeStatus = true,
+  includeStatus: boolean | "usageOnly" = true,
 ) => {
+  const includeUsage = includeStatus !== false;
+  const includeSettings = includeStatus === true;
   const abort = new AbortController();
   const abortProbe = Effect.sync(() => {
     if (!abort.signal.aborted) abort.abort();
@@ -503,8 +498,8 @@ const probeClaudeCapabilities = (
       claudeEnvironment,
     );
     const managedMcpConfig = yield* hasClaudeManagedMcpConfig();
-    // Workspace probes (no usage) discard models; the machine probe refreshes the shared cache.
-    const graceMs = includeStatus
+    // Workspace and usage-only probes discard models; the machine probe refreshes the shared cache.
+    const graceMs = includeSettings
       ? claudeGatewayDiscoveryGraceMs({
           ...claudeEnvironment,
           ...(yield* readClaudeSettingsEnv(claudeSettings, cwd, claudeEnvironment)),
@@ -514,8 +509,8 @@ const probeClaudeCapabilities = (
     const spawnVia =
       platform === "win32"
         ? "launcher-thread"
-        : platform === "linux" && (yield* Effect.promise(supportsEnvChdir))
-          ? "env"
+        : platform === "linux"
+          ? LaunchedChild.makeLaunch(yield* ChildProcessSpawner.ChildProcessSpawner)
           : undefined;
     return yield* Effect.tryPromise({
       try: async () => {
@@ -552,7 +547,7 @@ const probeClaudeCapabilities = (
         const { getSettings } = q as ClaudeSettingsQuery;
         const [usageResult, settingsResult] = yield* Effect.all(
           [
-            includeStatus
+            includeUsage
               ? Effect.tryPromise({
                   try: () =>
                     q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({
@@ -562,7 +557,7 @@ const probeClaudeCapabilities = (
                     new ClaudeCapabilitiesProbeSdkError({ operation: "usage", cause }),
                 }).pipe(Effect.timeout(DEFAULT_TIMEOUT_MS), Effect.result)
               : Effect.undefined,
-            includeStatus && getSettings
+            includeSettings && getSettings
               ? Effect.tryPromise({
                   try: () => getSettings.call(q),
                   catch: (cause) =>
@@ -642,7 +637,11 @@ export const probeClaudeWorkspaceSnapshot = Effect.fn("probeClaudeWorkspaceSnaps
   machineSnapshot: ServerProvider,
   cwd: string,
   environment?: NodeJS.ProcessEnv,
-): Effect.fn.Return<ProviderWorkspaceSnapshot, never, FileSystem.FileSystem | Path.Path> {
+): Effect.fn.Return<
+  ProviderWorkspaceSnapshot,
+  never,
+  ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path
+> {
   if (!claudeSettings.enabled) return machineSnapshot;
   const skills = yield* discoverClaudeSkills(claudeSettings, cwd, environment);
   const fileSystem = yield* FileSystem.FileSystem;
@@ -656,9 +655,11 @@ export const probeClaudeWorkspaceSnapshot = Effect.fn("probeClaudeWorkspaceSnaps
   return {
     ...machineSnapshot,
     skills,
+    // With no answer from the workspace (a failed probe or a deleted worktree), the machine
+    // probe's commands are the best known list.
     slashCommands: dedupeSlashCommands([
       COMPACT_SLASH_COMMAND,
-      ...(capabilities?.slashCommands ?? []),
+      ...(capabilities?.slashCommands ?? machineSnapshot.slashCommands),
     ]),
     slashCommandsPending: cwdExists && !capabilities,
   };
@@ -698,7 +699,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
         version: null,
         status: "warning",
         auth: { status: "unknown" },
-        message: "Claude is disabled in Cinderdeck settings.",
+        message: "Claude is disabled in T3 Code settings.",
       },
     });
   }
@@ -787,18 +788,21 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
     probeResult && Result.isSuccess(probeResult) ? probeResult.success : undefined;
   const probeFailure =
     probeResult && Result.isFailure(probeResult) ? probeResult.failure : undefined;
+  const { models: reportedModels, hasNonCatalogModels } = claudeReportedModels(
+    modelCatalog,
+    claudeSettings.customModels,
+    capabilities?.models,
+  );
   const models = capClaudeCatalogEffort(
     modelCatalog,
     claudeProviderModels(
-      [
-        ...resolveClaudeModelsForVersion(modelCatalog, parsedVersion),
-        ...claudeReportedModels(modelCatalog, claudeSettings.customModels, capabilities?.models),
-      ],
+      [...resolveClaudeModelsForVersion(modelCatalog, parsedVersion), ...reportedModels],
       claudeSettings.customModels,
     ),
     capabilities?.effortCapSources ?? [],
   );
-  const skills = yield* discoverClaudeSkills(claudeSettings, cwd, resolvedEnvironment);
+  // Skills are scanned per project when a composer asks (probeClaudeWorkspaceSnapshot), not at startup.
+  const skills: ServerProvider["skills"] = [];
   const slashCommands = [COMPACT_SLASH_COMMAND, ...(capabilities?.slashCommands ?? [])];
   const dedupedSlashCommands = dedupeSlashCommands(slashCommands);
 
@@ -850,7 +854,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
         auth: { status: "unauthenticated" },
         message:
           configDir === undefined
-            ? "Claude Code is not authenticated. Run `claude auth login` and try again."
+            ? "Claude Code is not signed in. Sign in to Claude Code in this provider's settings, or run `claude auth login`, then try again."
             : claudeSignedOutMessage({ configDir, cwd: path.resolve(cwd ?? ".") }),
       },
     });
@@ -886,7 +890,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
     parsedVersion
       ? yield* resolveResetCredits(parsedVersion)
       : undefined;
-  return buildServerProvider({
+  const provider = buildServerProvider({
     presentation: CLAUDE_PRESENTATION,
     enabled: claudeSettings.enabled,
     checkedAt,
@@ -908,6 +912,9 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
       usageLimits: resetCredits ? { ...usageLimits, resetCredits } : usageLimits,
     },
   });
+  // Claude Code lists gateway models only while its one gateway cache holds this base URL, and
+  // then all of them, including those already configured as custom models.
+  return hasNonCatalogModels ? provider : { ...provider, modelsIncomplete: true };
 });
 
 const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
@@ -934,7 +941,7 @@ export const makePendingClaudeProvider = Effect.fn("ClaudeProvider.makePendingCl
           version: null,
           status: "warning",
           auth: { status: "unknown" },
-          message: "Claude is disabled in Cinderdeck settings.",
+          message: "Claude is disabled in T3 Code settings.",
         },
       });
     }

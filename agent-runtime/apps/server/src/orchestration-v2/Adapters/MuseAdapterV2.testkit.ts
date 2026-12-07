@@ -6,27 +6,27 @@ import {
   ProviderReplayEntry,
   type ProviderReplayEntry as ProviderReplayEntryType,
   type ProviderReplayTranscript,
-} from "@cinderdeck/contracts";
-import { MuseSettings } from "@cinderdeck/provider-muse/settings";
+} from "@t3tools/contracts";
+import { MuseSettings } from "@t3tools/provider-muse/settings";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
-import * as TestProviderHost from "@cinderdeck/provider-testing/TestProviderHost";
+import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import {
   museInitializeParams,
   museServeArgs,
   museWorkspaceRoot,
   type MuseSdkHost,
   type MuseSdkHostOptions,
-} from "@cinderdeck/provider-muse/testing";
-import * as IdAllocator from "@cinderdeck/provider-core/server/IdAllocator";
+} from "@t3tools/provider-muse/testing";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapterRegistry from "../ProviderAdapterRegistry.ts";
-import * as ProviderContinuationRequests from "@cinderdeck/provider-core/server/ProviderContinuationRequests";
+import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import type { OrchestratorV2ProviderReplayHarness } from "../testkit/ProviderReplayHarness.ts";
-import { materializeReplayTranscriptWorkspace } from "@cinderdeck/provider-testing/replayTranscript";
-import { makeMuseAdapterV2 } from "@cinderdeck/provider-muse/server";
+import { materializeReplayTranscriptWorkspace } from "@t3tools/provider-testing/replayTranscript";
+import { makeMuseAdapterV2 } from "@t3tools/provider-muse/server";
 
 export const MUSE_PROVIDER_KIND = "muse";
 export const MUSE_MSP_REPLAY_PROTOCOL = "muse.msp-jsonl";
@@ -111,16 +111,6 @@ function clientRequestId(frame: unknown): number | undefined {
 }
 
 function withRequestId(expected: unknown, actual: unknown): unknown {
-  // Match the original recording without changing its pre-native-host display identity.
-  if (isRecord(expected) && expected.method === "initialize" && isRecord(expected.params)) {
-    const clientInfo = expected.params.clientInfo;
-    if (isRecord(clientInfo) && clientInfo.name === "t3_code" && clientInfo.title === "T3 Code") {
-      expected = {
-        ...expected,
-        params: { ...expected.params, clientInfo: { ...clientInfo, title: "Cinderdeck" } },
-      };
-    }
-  }
   const actualId = clientRequestId(actual);
   return isRecord(expected) && clientRequestId(expected) !== undefined && actualId !== undefined
     ? { ...expected, id: actualId }
@@ -347,7 +337,7 @@ class MuseReplayController {
       if (host === undefined) return emitted;
       this.cursor += 1;
       emitted = true;
-      // Output a host wrote after Cinderdeck released it was never observed.
+      // Output a host wrote after T3 released it was never observed.
       if (!host.open) continue;
       const frame = entry.frame;
       // Responses carry the client's request id; server requests carry their own.

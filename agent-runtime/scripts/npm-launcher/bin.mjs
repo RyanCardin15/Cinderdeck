@@ -1,2 +1,2 @@
 // Legacy background services still enter the npm package through this path.
-import "../bin/cinderdeck.mjs";
+import "../bin/t3.mjs";

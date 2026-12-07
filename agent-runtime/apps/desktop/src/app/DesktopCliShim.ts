@@ -10,7 +10,7 @@ import { makeComponentLogger } from "./DesktopObservability.ts";
 // AppImage mounts change each run; the launcher must mount the image itself.
 const { logInfo, logWarning } = makeComponentLogger("desktop-cli-shim");
 
-export const MARKER = "Written by Cinderdeck: runs the desktop app's bundled cinderdeck CLI.";
+export const MARKER = "Written by Cinderdeck: runs the desktop app's bundled t3 CLI.";
 
 const SERVER_ENTRY = "apps/server/dist/bin.mjs";
 
@@ -37,7 +37,7 @@ export const renderCliShim = (input: {
     const utf8 = [target.executable, target.entry, input.shimPath, input.t3Home].some((value) =>
       [...value].some((character) => character.codePointAt(0)! > 0x7f),
     );
-    const restore = utf8 ? ["chcp %cinderdeck_codepage% >nul"] : [];
+    const restore = utf8 ? ["chcp %t3_codepage% >nul"] : [];
     return [
       "@echo off",
       `rem ${MARKER}`,
@@ -46,7 +46,7 @@ export const renderCliShim = (input: {
       // Ctrl-C skips codepage restoration, so switch to UTF-8 only for non-ASCII install paths.
       ...(utf8
         ? [
-            `for /f "tokens=2 delims=:." %%c in ('chcp') do set "cinderdeck_codepage=%%c"`,
+            `for /f "tokens=2 delims=:." %%c in ('chcp') do set "t3_codepage=%%c"`,
             "chcp 65001 >nul",
           ]
         : []),
@@ -62,9 +62,9 @@ export const renderCliShim = (input: {
       "exit /b 127",
       ":run",
       `${cmdWord(target.executable)} ${cmdWord(target.entry)} %*`,
-      'set "cinderdeck_exit=%ERRORLEVEL%"',
+      'set "t3_exit=%ERRORLEVEL%"',
       ...restore,
-      "exit /b %cinderdeck_exit%",
+      "exit /b %t3_exit%",
       "",
     ].join("\r\n");
   }
@@ -91,13 +91,35 @@ export const renderCliShim = (input: {
     // Extract-and-run would make the runtime start the app instead of mounting it.
     "unset APPIMAGE_EXTRACT_AND_RUN",
     // Its own session keeps a group signal (Ctrl-C, SSH hangup) from unmounting it under the
-    // running server; the traps unmount it after. Without setsid the extract fallback runs.
+    // running server, and ignoring TERM survives a stop sent to every process (systemd's default).
+    // Without setsid the extract fallback runs.
     "work=$(mktemp -d) || exit 1",
+    "trap '' TERM",
     'setsid "$app" --appimage-mount >"$work/mount" 2>/dev/null &',
     "mounter=$!",
-    `trap 'kill "$mounter" 2>/dev/null; rm -rf "$work"' EXIT`,
-    "trap 'exit 130' INT TERM HUP",
     "mount=",
+    // It unmounts itself on TERM, which it now ignores, so the trap unmounts it. Lazily, like the
+    // runtime: the server's own children may still be exiting. Wrappers such as AppImageLauncher's
+    // binfmt-bypass run the runtime as a child in the session, and a caller that ignores HUP passes
+    // that on, so HUP goes to the whole group and KILL follows when it is not enough.
+    "cleanup() {",
+    "  trap '' INT TERM HUP",
+    '  if [ -n "$mounter" ]; then',
+    '    [ -z "$mount" ] || fusermount3 -uz "$mount" 2>/dev/null || fusermount -uz "$mount" 2>/dev/null',
+    '    kill -HUP -"$mounter" 2>/dev/null',
+    "    i=0",
+    '    while [ "$i" -lt 20 ] && kill -0 -"$mounter" 2>/dev/null; do',
+    '      [ "$i" -ne 6 ] || kill -KILL -"$mounter" 2>/dev/null',
+    "      sleep 0.05",
+    "      i=$((i + 1))",
+    "    done",
+    // A killed runtime cannot remove its mount point; rmdir leaves it if anything is still in it.
+    '    [ -z "$mount" ] || rmdir "$mount" 2>/dev/null',
+    "  fi",
+    '  rm -rf "$work"',
+    "}",
+    "trap cleanup EXIT",
+    "trap 'exit 130' INT TERM HUP",
     'while kill -0 "$mounter" 2>/dev/null; do',
     '  mount=$(head -n 1 "$work/mount")',
     '  [ -d "$mount" ] && break',
@@ -106,12 +128,34 @@ export const renderCliShim = (input: {
     "done",
     // Without FUSE the runtime cannot mount (it prints why and exits); extracting the image still works.
     'if [ -z "$mount" ]; then',
+    '  wait "$mounter" 2>/dev/null',
+    "  mounter=",
     '  (cd "$work" && "$app" --appimage-extract >/dev/null) || { echo "Could not open $app." >&2; exit 1; }',
     '  mount="$work/squashfs-root"',
     "fi",
     // The runtime sets this when it launches the app; the CLI skips its path-keyed compile cache on it.
     'export APPIMAGE="$app"',
-    run("$mount"),
+    // The shell must outlive the CLI to unmount, so it forwards TERM and HUP; the terminal sends
+    // Ctrl-C to the CLI directly. A background child would read /dev/null, so pass stdin on fd 9.
+    // With stdin closed, `exec 9<&0` would end the shell; `command` makes it a normal error.
+    // Forwarding starts before the CLI does: a signal in between must not unmount under it.
+    "{ command exec 9<&0; } 2>/dev/null || exec 9</dev/null",
+    "cli= pending=",
+    `trap 'if [ -n "$cli" ]; then kill -TERM "$cli" 2>/dev/null; else pending=TERM; fi' TERM`,
+    `trap 'if [ -n "$cli" ]; then kill -HUP "$cli" 2>/dev/null; else pending=HUP; fi' HUP`,
+    "trap '' INT",
+    `${run("$mount")} <&9 9<&- &`,
+    "cli=$!",
+    '[ -z "$pending" ] || kill -"$pending" "$cli" 2>/dev/null',
+    "exec 9<&-",
+    "status=0",
+    'wait "$cli" || status=$?',
+    // A trapped signal interrupts wait; wait again for the CLI's own exit status.
+    'while kill -0 "$cli" 2>/dev/null; do',
+    "  status=0",
+    '  wait "$cli" || status=$?',
+    "done",
+    'exit "$status"',
     "",
   ].join("\n");
 };
@@ -120,7 +164,7 @@ export const launcherPath = (environment: DesktopEnvironment.DesktopEnvironment[
   environment.path.join(
     environment.baseDir,
     "bin",
-    environment.platform === "win32" ? "cinderdeck.cmd" : "cinderdeck",
+    environment.platform === "win32" ? "t3.cmd" : "t3",
   );
 
 export const install = Effect.gen(function* () {
@@ -146,7 +190,7 @@ export const install = Effect.gen(function* () {
   return yield* Effect.gen(function* () {
     const existing = yield* fs.readFileString(shimPath).pipe(Effect.option);
     if (Option.isSome(existing) && !existing.value.includes(MARKER)) {
-      yield* logWarning("leaving a cinderdeck launcher the app did not write", { shimPath });
+      yield* logWarning("leaving a t3 launcher the app did not write", { shimPath });
       return Option.none<string>();
     }
     if (Option.getOrUndefined(existing) !== content) {
@@ -155,12 +199,12 @@ export const install = Effect.gen(function* () {
       const staging = `${shimPath}.${process.pid}.${yield* Random.nextIntBetween(0, 0xffffff)}.tmp`;
       yield* fs.writeFileString(staging, content, { mode: 0o755 });
       yield* fs.rename(staging, shimPath);
-      yield* logInfo("installed cinderdeck launcher", { shimPath });
+      yield* logInfo("installed t3 launcher", { shimPath });
     }
     return Option.some(shimPath);
   }).pipe(
     Effect.catchCause((cause) =>
-      logWarning("could not install cinderdeck launcher", { shimPath, cause: Cause.pretty(cause) }).pipe(
+      logWarning("could not install t3 launcher", { shimPath, cause: Cause.pretty(cause) }).pipe(
         Effect.as(Option.none<string>()),
       ),
     ),

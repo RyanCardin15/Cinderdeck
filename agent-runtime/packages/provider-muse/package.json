@@ -1,5 +1,5 @@
 {
-  "name": "@cinderdeck/provider-muse",
+  "name": "@t3tools/provider-muse",
   "private": true,
   "type": "module",
   "exports": {
@@ -30,15 +30,15 @@
   },
   "dependencies": {
     "@muse-code/sdk": "1.4.6",
-    "@cinderdeck/contracts": "workspace:*",
-    "@cinderdeck/provider-core": "workspace:*",
-    "@cinderdeck/shared": "workspace:*",
+    "@t3tools/contracts": "workspace:*",
+    "@t3tools/provider-core": "workspace:*",
+    "@t3tools/shared": "workspace:*",
     "effect": "catalog:"
   },
   "devDependencies": {
     "@effect/platform-node": "catalog:",
     "@effect/vitest": "catalog:",
-    "@cinderdeck/provider-testing": "workspace:*",
+    "@t3tools/provider-testing": "workspace:*",
     "@types/node": "catalog:",
     "vite-plus": "catalog:"
   }

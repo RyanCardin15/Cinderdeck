@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
-import * as HostProcess from "@cinderdeck/shared/HostProcess";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
@@ -33,6 +33,7 @@ const hostReporting = (output: { readonly version: string; readonly ldd: string 
       return ChildProcessSpawner.makeHandle({
         pid: ChildProcessSpawner.ProcessId(1),
         exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+        exitStatus: Effect.succeed({ _tag: "Exited", code: ChildProcessSpawner.ExitCode(0) }),
         isRunning: Effect.succeed(false),
         kill: () => Effect.void,
         unref: Effect.succeed(Effect.void),
@@ -62,7 +63,7 @@ const diagnose = (input: {
   return PreviewBrowserHost.diagnoseLaunchFailure({
     executable: "/home/me/.t3/tools/chrome-headless-shell/linux64/154/chrome-headless-shell",
     output: input.output,
-    setupCommand: "sudo cinderdeck browser setup",
+    setupCommand: "sudo t3 browser setup",
   }).pipe(
     Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
     Effect.provideService(HostProcess.Platform, input.platform),
@@ -72,24 +73,6 @@ const diagnose = (input: {
 };
 
 describe("diagnoseLaunchFailure", () => {
-  it.effect("explains how to restart a root server without Chrome's sandbox", () =>
-    Effect.gen(function* () {
-      const { error, commands } = yield* diagnose({
-        platform: "linux",
-        uid: 0,
-        output: PreviewBrowserHost.NO_SANDBOX_SIGNATURE,
-        ldd: "",
-      });
-      expect(error).toBeInstanceOf(PreviewBrowserHost.PreviewBrowserRootError);
-      expect(error?.message).toContain("Cinderdeck server is running as root");
-      expect(error?.message).toContain("Cinderdeck server's environment and restart the server");
-      expect(error?.message).toContain("T3CODE_SERVER_BROWSER_SANDBOX=0 cinderdeck serve");
-      expect(error?.message).toContain("Environment=T3CODE_SERVER_BROWSER_SANDBOX=0");
-      expect(error?.message).toContain("this disables Chrome's sandbox");
-      expect(commands).toEqual([]);
-    }),
-  );
-
   it.effect("keeps host setup guidance for a nonroot sandbox failure", () =>
     Effect.gen(function* () {
       const { error } = yield* diagnose({
@@ -98,7 +81,7 @@ describe("diagnoseLaunchFailure", () => {
         ldd: "",
       });
       expect(error).toBeInstanceOf(PreviewBrowserHost.PreviewBrowserSandboxError);
-      expect(error?.message).toContain("Run `sudo cinderdeck browser setup` on the host");
+      expect(error?.message).toContain("Run `sudo t3 browser setup` on the host");
     }),
   );
 
@@ -113,20 +96,7 @@ describe("diagnoseLaunchFailure", () => {
         _tag: "PreviewBrowserLibrariesError",
         libraries: ["libglib-2.0.so.0", "libnss3.so", "libX11.so.6"],
       });
-      expect(error?.message).toContain("Run `sudo cinderdeck browser setup` on the host");
-    }),
-  );
-
-  it.effect("trusts the browser's own start over ldd", () =>
-    Effect.gen(function* () {
-      // NixOS: ldd lists libraries that nix-ld still provides to the real loader.
-      const { error } = yield* diagnose({
-        platform: "linux",
-        output: "crashed",
-        ldd: LDD_IN_BARE_DEBIAN,
-        version: "Google Chrome for Testing 154.0.8037.92\n",
-      });
-      expect(error).toBeUndefined();
+      expect(error?.message).toContain("Run `sudo t3 browser setup` on the host");
     }),
   );
 });

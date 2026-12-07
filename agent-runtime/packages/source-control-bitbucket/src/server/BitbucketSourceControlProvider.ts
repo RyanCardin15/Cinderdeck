@@ -1,13 +1,13 @@
-import { SourceControlProviderKind } from "@cinderdeck/contracts";
+import { SourceControlProviderKind } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { SourceControlProviderError, type ChangeRequest } from "@cinderdeck/contracts";
+import { SourceControlProviderError, type ChangeRequest } from "@t3tools/contracts";
 
 import * as BitbucketApi from "./BitbucketApi.ts";
 import type { NormalizedBitbucketPullRequestRecord } from "./bitbucketPullRequests.ts";
-import * as SourceControlProvider from "@cinderdeck/source-control-core/server/SourceControlProvider";
-import type { SourceControlApiDiscoverySpec } from "@cinderdeck/source-control-core/server/discovery";
+import * as SourceControlProvider from "@t3tools/source-control-core/server/SourceControlProvider";
+import type { SourceControlApiDiscoverySpec } from "@t3tools/source-control-core/server/discovery";
 
 const isRepositoryLocatorError = Schema.is(BitbucketApi.BitbucketRepositoryLocatorError);
 
@@ -220,7 +220,7 @@ export const makeDiscovery = Effect.gen(function* () {
     type: "api",
     kind: SourceControlProviderKind.make("bitbucket"),
     label: "Bitbucket",
-    installHint: "Add a Bitbucket token in Settings → Source Control.",
+    installHint: "Add a Bitbucket token in Settings → Source control & issues.",
     probeAuth: bitbucket.probeAuth,
   } satisfies SourceControlApiDiscoverySpec;
 });

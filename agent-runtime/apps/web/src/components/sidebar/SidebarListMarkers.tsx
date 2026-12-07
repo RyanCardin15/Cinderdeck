@@ -22,7 +22,7 @@ function SortableSidebarMarker(props: {
     disabled: SIDEBAR_SORTABLE_DRAG_DISABLED,
     animateLayoutChanges: animateSidebarLayoutChanges,
   });
-  // oxlint-disable-next-line cinderdeck/no-unreasoned-state-sync -- keeps the projected drop box inside the scroll viewport as drag transforms move it
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps the projected drop box inside the scroll viewport as drag transforms move it
   useLayoutEffect(() => {
     if (props.revealOverflow && transform?.y !== undefined) {
       node.current?.firstElementChild?.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -85,7 +85,7 @@ export function SidebarDragBoundary(props: {
     <SortableSidebarMarker
       marker={props.marker}
       data-testid={`sidebar-${props.marker}`}
-      className="pointer-events-none relative mx-0.5 -mb-px h-0"
+      className={cn("pointer-events-none relative mx-0.5 -mb-px", props.visible ? "h-6" : "h-0")}
     >
       {props.visible ? (
         <div className="sidebar-drag-boundary-label absolute inset-x-2 top-1 flex h-4 items-center gap-2">

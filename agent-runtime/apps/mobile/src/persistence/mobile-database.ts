@@ -1,4 +1,4 @@
-import type { EnvironmentId } from "@cinderdeck/contracts";
+import type { EnvironmentId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -43,6 +43,7 @@ const ClientCacheSummaryRows = Schema.Array(
 
 const MobileDatabaseOperation = Schema.Literals([
   "open",
+  "close",
   "migrate",
   "load-cache",
   "list-cache",
@@ -116,7 +117,7 @@ export class MobileDatabase extends Context.Service<
       updatedAt: number,
     ) => Effect.Effect<void, MobileDatabaseError>;
   }
->()("@cinderdeck/mobile/persistence/mobile-database/MobileDatabase") {}
+>()("@t3tools/mobile/persistence/mobile-database/MobileDatabase") {}
 
 const makeAvailable = Effect.gen(function* () {
   const database = yield* Effect.acquireRelease(
@@ -127,7 +128,11 @@ const makeAvailable = Effect.gen(function* () {
       },
       catch: databaseError("open"),
     }),
-    (openDatabase) => Effect.promise(() => openDatabase.closeAsync()).pipe(Effect.ignore),
+    (openDatabase) =>
+      Effect.tryPromise({
+        try: () => openDatabase.closeAsync(),
+        catch: databaseError("close"),
+      }).pipe(Effect.ignore),
   );
 
   yield* Effect.tryPromise({
@@ -227,7 +232,8 @@ const makeAvailable = Effect.gen(function* () {
                      SELECT cache_key FROM (
                        SELECT cache_key, updated_at,
                          ROW_NUMBER() OVER (ORDER BY updated_at DESC, cache_key) AS position,
-                         SUM(LENGTH(CAST(payload AS BLOB))) OVER (
+                         -- octet_length counts UTF-8 bytes without copying each diff like CAST(payload AS BLOB).
+                         SUM(octet_length(payload)) OVER (
                            ORDER BY updated_at DESC, cache_key
                          ) AS total_bytes
                        FROM client_cache WHERE environment_id = ? AND kind = 'pull-request'

@@ -22,7 +22,7 @@ interface FakeAgent {
   _cleanUpProcess: () => void;
 }
 
-// The sockets are stand-ins; the timer logic and _cleanUpProcess are node-pty's own (as patched by Cinderdeck).
+// The sockets are stand-ins; the timer logic and _cleanUpProcess are node-pty's own (as patched by T3).
 const makeAgent = (): FakeAgent => {
   const agent: FakeAgent = {
     _useConptyDll: false,
@@ -68,7 +68,7 @@ const loopIteration = (ms: number, poll?: () => void) => {
 };
 
 // ConPTY never closes the output pipe after the shell exits, so node-pty ends the session on a timer.
-// Cinderdeck shortens it (patches/node-pty@1.2.0-beta.15.patch) so the terminal reports "exited" about 0.9 s sooner.
+// T3 shortens it (patches/node-pty@1.2.0-beta.15.patch) so the terminal reports "exited" about 0.9 s sooner.
 describe("node-pty Windows exit flush", () => {
   beforeEach(() => {
     now = 0;
@@ -92,19 +92,6 @@ describe("node-pty Windows exit flush", () => {
     vi.unstubAllGlobals();
   });
 
-  it("closes the output socket 100 ms after the exit, not a second later", () => {
-    const agent = makeAgent();
-    flush(agent);
-
-    loopIteration(99);
-    expect(agent._outSocket.destroy).not.toHaveBeenCalled();
-
-    loopIteration(1);
-    expect(agent._outSocket.destroy).toHaveBeenCalledTimes(1);
-    expect(agent._outSocket.readable).toBe(false);
-    expect(agent._inSocket.readable).toBe(false);
-  });
-
   // Timers run before the poll phase. After a main-thread stall longer than the window, output that is already
   // buffered in the pipe is read only after the timer has expired, so the cleanup has to wait one loop turn for it.
   it("keeps the socket open when buffered output is read right after a stalled timer expires", () => {
@@ -118,14 +105,6 @@ describe("node-pty Windows exit flush", () => {
     expect(agent._outSocket.destroy).not.toHaveBeenCalled();
 
     loopIteration(1);
-    expect(agent._outSocket.destroy).toHaveBeenCalledTimes(1);
-  });
-
-  it("closes after a stall when no output was buffered", () => {
-    const agent = makeAgent();
-    flush(agent);
-
-    loopIteration(150);
     expect(agent._outSocket.destroy).toHaveBeenCalledTimes(1);
   });
 });

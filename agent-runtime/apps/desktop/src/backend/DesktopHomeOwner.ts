@@ -7,11 +7,13 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import { msg } from "gt-i18n";
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
+import { m } from "../i18n/messages.ts";
 import { BACKEND_QUIT_STOP_TIMEOUT } from "./DesktopBackendManager.ts";
 
-// The fields of the server's `server-runtime.json` that identify the owner of a Cinderdeck home.
+// The fields of the server's `server-runtime.json` that identify the owner of a T3 home.
 const HomeOwnerRuntimeState = Schema.Struct({
   pid: Schema.Int,
   port: Schema.Int,
@@ -34,7 +36,7 @@ const isProcessAlive = (pid: number): boolean => {
 };
 
 /**
- * Whether a server holds the Cinderdeck home's ownership lock (an exclusive transaction on
+ * Whether a server holds the T3 home's ownership lock (an exclusive transaction on
  * `server-owner.sqlite`). A read-only read is refused with SQLITE_BUSY only while it is held.
  */
 const isHomeOwnershipLocked = Effect.fn("DesktopHomeOwner.isHomeOwnershipLocked")(function* () {
@@ -76,7 +78,7 @@ export const awaitHomeOwnershipRelease = Effect.fn("DesktopHomeOwner.awaitHomeOw
   }),
 );
 
-/** The live server recorded as owning the desktop's Cinderdeck home. Only call once the ownership lock is known held: a live PID alone may be reused. */
+/** The live server recorded as owning the desktop's T3 home. Only call once the ownership lock is known held: a live PID alone may be reused. */
 export const readLiveHomeOwner = Effect.fn("DesktopHomeOwner.readLiveHomeOwner")(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -92,15 +94,32 @@ export const readLiveHomeOwner = Effect.fn("DesktopHomeOwner.readLiveHomeOwner")
 export const homeOwnedMessage = (owner: Option.Option<HomeOwner>): string =>
   Option.match(owner, {
     onNone: () =>
-      "Another Cinderdeck server, such as the background service, is using this data directory, or an older background service is set up for it. Stop that server or try `cinderdeck update`. If the older launcher cannot update, run `cinderdeck service uninstall` and optionally reinstall with `cinderdeck service install` from a current CLI. Use `npx cinderdeck@latest` if `cinderdeck` is missing or outdated, and pass `--base-dir` with the service's Cinderdeck home to each command. Then reopen Cinderdeck. You can also set a separate T3CODE_HOME and pair with the running server.",
+      m(
+        msg(
+          "Another Cinderdeck server, such as the background service, is using this data directory, or an older background service is set up for it. Stop that server or try `t3 update`. If the older launcher cannot update, run `t3 service uninstall` and optionally reinstall with `t3 service install` from a current CLI. Use `npx t3@latest` if `t3` is missing or outdated, and pass `--base-dir` with the service's T3 home to each command. Then reopen Cinderdeck. You can also set a separate T3CODE_HOME and pair with the running server.",
+        ),
+      ),
     onSome: (owner) => {
-      const kind = owner.serviceManaged
-        ? "The Cinderdeck background service"
-        : "Another Cinderdeck server (for example `cinderdeck serve`, or one started over SSH)";
-      const version = owner.serverVersion ? `, version ${owner.serverVersion}` : "";
-      const stop = owner.serviceManaged
-        ? "Stop it with `cinderdeck service uninstall`, passing `--base-dir` with this Cinderdeck home"
-        : "If a Cinderdeck app on another machine started it over SSH, that app restarts it: remove or disconnect that SSH environment there, or quit that app. Then stop the server";
-      return `${kind} is using this Cinderdeck home (PID ${owner.pid}, port ${owner.port}${version}). ${stop}, and reopen Cinderdeck. You can also set a separate T3CODE_HOME and pair with the running server.`;
+      const variables = {
+        pid: String(owner.pid),
+        port: String(owner.port),
+        version: owner.serverVersion ?? "",
+      };
+      if (owner.serviceManaged) {
+        return owner.serverVersion
+          ? m(
+              msg`The Cinderdeck background service is using this T3 home (PID ${{ pid: variables.pid }}, port ${{ port: variables.port }}, version ${{ version: variables.version }}). Stop it with \`t3 service uninstall\`, passing \`--base-dir\` with this T3 home, and reopen Cinderdeck. You can also set a separate T3CODE_HOME and pair with the running server.`,
+            )
+          : m(
+              msg`The Cinderdeck background service is using this T3 home (PID ${{ pid: variables.pid }}, port ${{ port: variables.port }}). Stop it with \`t3 service uninstall\`, passing \`--base-dir\` with this T3 home, and reopen Cinderdeck. You can also set a separate T3CODE_HOME and pair with the running server.`,
+            );
+      }
+      return owner.serverVersion
+        ? m(
+            msg`Another Cinderdeck server (for example \`t3 serve\`, or one started over SSH) is using this T3 home (PID ${{ pid: variables.pid }}, port ${{ port: variables.port }}, version ${{ version: variables.version }}). If a Cinderdeck app on another machine started it over SSH, that app restarts it: remove or disconnect that SSH environment there, or quit that app. Then stop the server, and reopen Cinderdeck. You can also set a separate T3CODE_HOME and pair with the running server.`,
+          )
+        : m(
+            msg`Another Cinderdeck server (for example \`t3 serve\`, or one started over SSH) is using this T3 home (PID ${{ pid: variables.pid }}, port ${{ port: variables.port }}). If a Cinderdeck app on another machine started it over SSH, that app restarts it: remove or disconnect that SSH environment there, or quit that app. Then stop the server, and reopen Cinderdeck. You can also set a separate T3CODE_HOME and pair with the running server.`,
+          );
     },
   });

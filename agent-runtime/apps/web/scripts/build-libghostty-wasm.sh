@@ -9,8 +9,8 @@ CANONICAL_VENDOR_DIR="${REPO_DIR}/native/libghostty-vt"
 VENDOR_DIR="${WEB_DIR}/src/terminal/ghostty/vendor"
 
 GHOSTTY_REVISION="$(tr -d '[:space:]' < "${CANONICAL_VENDOR_DIR}/VERSION")"
-GHOSTTY_SOURCE_DIR="${GHOSTTY_SOURCE_DIR:-${HOME}/.cache/cinderdeck/ghostty-${GHOSTTY_REVISION:0:8}}"
-GHOSTTY_ZIG_VERSION="${GHOSTTY_ZIG_VERSION:-0.15.2}"
+GHOSTTY_SOURCE_DIR="${GHOSTTY_SOURCE_DIR:-${HOME}/.cache/t3code/ghostty-${GHOSTTY_REVISION:0:8}}"
+GHOSTTY_ZIG_VERSION="${GHOSTTY_ZIG_VERSION:-0.17.0}"
 GHOSTTY_ZIG="${GHOSTTY_ZIG:-}"
 
 log() {
@@ -50,7 +50,7 @@ ensure_zig() {
     *) die "unsupported host architecture: ${host_arch}" ;;
   esac
 
-  cache_dir="${HOME}/.cache/cinderdeck/zig-${GHOSTTY_ZIG_VERSION}"
+  cache_dir="${HOME}/.cache/t3code/zig-${GHOSTTY_ZIG_VERSION}"
   GHOSTTY_ZIG="${cache_dir}/zig"
   if [[ -x "${GHOSTTY_ZIG}" ]]; then
     return
@@ -101,12 +101,15 @@ log "building ${GHOSTTY_REVISION} for wasm32-freestanding"
   # The pinned revision rides along as semver build metadata so the artifact
   # identifies its own provenance through ghostty_build_info(); mobile's
   # VERSION file stays the single source of truth for the pin.
+  # The web terminal never calls the snapshot, search, or color C APIs;
+  # dropping them keeps the download inside the runtime ABI test budget.
   "${GHOSTTY_ZIG}" build \
     -Demit-lib-vt \
     -Dtarget=wasm32-freestanding \
     -Doptimize=ReleaseSmall \
     -Dstrip=true \
-    -Dlib-version-string="0.1.0-dev+${GHOSTTY_REVISION}" \
+    -Dvt-features=-snapshot,-search,-color \
+    -Dlib-version-string="1.0.2+${GHOSTTY_REVISION}" \
     -p "${build_root}"
 )
 

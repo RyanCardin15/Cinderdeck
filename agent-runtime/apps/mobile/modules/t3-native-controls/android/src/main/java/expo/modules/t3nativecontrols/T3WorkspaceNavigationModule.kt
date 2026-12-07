@@ -66,54 +66,57 @@ import expo.modules.kotlin.views.ExpoView
 
 class T3WorkspaceNavigationModule : Module() {
   override fun definition() = ModuleDefinition {
-    Name("CinderdeckWorkspaceNavigation")
-    View(CinderdeckWorkspaceNavigationView::class) {
-      Prop("tabs") { view: CinderdeckWorkspaceNavigationView, value: List<String> ->
-        view.tabs =
-          value
+    Name("T3WorkspaceNavigation")
+    View(T3WorkspaceNavigationView::class) {
+      Prop("tabs") { view: T3WorkspaceNavigationView, value: List<String> -> view.tabs = value }
+      Prop("tabTitles") { view: T3WorkspaceNavigationView, value: Map<String, String> ->
+        view.tabTitles = value
       }
-      Prop("selectedTab") { view: CinderdeckWorkspaceNavigationView, value: String ->
+      Prop("expandedTabTitles") { view: T3WorkspaceNavigationView, value: Map<String, String> ->
+        view.expandedTabTitles = value
+      }
+      Prop("newThreadTitle") { view: T3WorkspaceNavigationView, value: String ->
+        view.newThreadTitle = value
+      }
+      Prop("selectedTab") { view: T3WorkspaceNavigationView, value: String ->
         view.selectedTab = value
       }
-      Prop("floating") { view: CinderdeckWorkspaceNavigationView, value: Boolean ->
+      Prop("floating") { view: T3WorkspaceNavigationView, value: Boolean ->
         view.floating = value
         view.clipToPadding = !value
         view.clipChildren = !value
       }
-      Prop("rail") { view: CinderdeckWorkspaceNavigationView, value: Boolean -> view.rail = value }
-      Prop("dark") { view: CinderdeckWorkspaceNavigationView, value: Boolean -> view.dark = value }
-      Prop("textScale") { view: CinderdeckWorkspaceNavigationView, value: Float ->
-        view.textScale =
-          value
-      }
-      Prop("newEnabled") { view: CinderdeckWorkspaceNavigationView, value: Boolean ->
+      Prop("rail") { view: T3WorkspaceNavigationView, value: Boolean -> view.rail = value }
+      Prop("dark") { view: T3WorkspaceNavigationView, value: Boolean -> view.dark = value }
+      Prop("textScale") { view: T3WorkspaceNavigationView, value: Float -> view.textScale = value }
+      Prop("newEnabled") { view: T3WorkspaceNavigationView, value: Boolean ->
         view.newEnabled = value
       }
-      Prop("safeAreaTop") { view: CinderdeckWorkspaceNavigationView, value: Float ->
+      Prop("safeAreaTop") { view: T3WorkspaceNavigationView, value: Float ->
         view.safeAreaTop = value
       }
-      Prop("safeAreaBottom") { view: CinderdeckWorkspaceNavigationView, value: Float ->
+      Prop("safeAreaBottom") { view: T3WorkspaceNavigationView, value: Float ->
         view.safeAreaBottom = value
       }
-      Prop("headerHeight") { view: CinderdeckWorkspaceNavigationView, value: Float ->
+      Prop("headerHeight") { view: T3WorkspaceNavigationView, value: Float ->
         view.headerHeight = value
       }
-      Prop("containerColor") { view: CinderdeckWorkspaceNavigationView, value: Int ->
+      Prop("containerColor") { view: T3WorkspaceNavigationView, value: Int ->
         view.containerColor = value
       }
-      Prop("selectedColor") { view: CinderdeckWorkspaceNavigationView, value: Int ->
+      Prop("selectedColor") { view: T3WorkspaceNavigationView, value: Int ->
         view.selectedColor = value
       }
-      Prop("indicatorColor") { view: CinderdeckWorkspaceNavigationView, value: Int ->
+      Prop("indicatorColor") { view: T3WorkspaceNavigationView, value: Int ->
         view.indicatorColor = value
       }
-      Prop("unselectedColor") { view: CinderdeckWorkspaceNavigationView, value: Int ->
+      Prop("unselectedColor") { view: T3WorkspaceNavigationView, value: Int ->
         view.unselectedColor = value
       }
-      Prop("actionColor") { view: CinderdeckWorkspaceNavigationView, value: Int ->
+      Prop("actionColor") { view: T3WorkspaceNavigationView, value: Int ->
         view.actionColor = value
       }
-      Prop("actionContentColor") { view: CinderdeckWorkspaceNavigationView, value: Int ->
+      Prop("actionContentColor") { view: T3WorkspaceNavigationView, value: Int ->
         view.actionContentColor = value
       }
       Events("onTabSelected", "onNewThread", "onOverlayChange")
@@ -122,7 +125,7 @@ class T3WorkspaceNavigationModule : Module() {
 }
 
 /** One Material3 selection surface moves from below the list to its leading edge. */
-class CinderdeckWorkspaceNavigationView(
+class T3WorkspaceNavigationView(
   context: Context,
   appContext: AppContext
 ) : ExpoView(context, appContext) {
@@ -132,7 +135,10 @@ class CinderdeckWorkspaceNavigationView(
   private val onTabSelected by EventDispatcher()
   private val onNewThread by EventDispatcher()
   private val onOverlayChange by EventDispatcher()
-  var tabs by mutableStateOf(listOf("threads", "pullRequests", "usage", "settings"))
+  var tabs by mutableStateOf(listOf("threads", "pullRequests", "issues", "usage", "settings"))
+  var tabTitles by mutableStateOf(emptyMap<String, String>())
+  var expandedTabTitles by mutableStateOf(emptyMap<String, String>())
+  var newThreadTitle by mutableStateOf("New thread")
   var selectedTab by mutableStateOf("threads")
   var rail by mutableStateOf(false)
   var floating by mutableStateOf(false)
@@ -326,14 +332,9 @@ class CinderdeckWorkspaceNavigationView(
             )
           }
         }
-        // Other tabs keep the button's slot so the destinations below never move between tabs.
-        if (selectedTab == "threads") {
-          newThreadButton(fraction) {
-            expanded = false
-            onNewThread(emptyMap<String, Any>())
-          }
-        } else {
-          Spacer(Modifier.padding(top = 12.dp).height(FAB_SIZE))
+        newThreadButton(fraction) {
+          expanded = false
+          onNewThread(emptyMap<String, Any>())
         }
         Spacer(Modifier.weight(1f))
         tabs.forEach { tab ->
@@ -362,7 +363,7 @@ class CinderdeckWorkspaceNavigationView(
         .height(FAB_SIZE)
         .width(lerp(FAB_SIZE, EXPANDED_RAIL_WIDTH - RAIL_INSET * 2, fraction))
         .alpha(if (newEnabled) 1f else DISABLED_ALPHA)
-        .semantics { contentDescription = "New thread" },
+        .semantics { contentDescription = newThreadTitle },
     ) {
       Row(
         Modifier.padding(start = (FAB_SIZE - ICON_SIZE) / 2).clipToBounds(),
@@ -370,7 +371,7 @@ class CinderdeckWorkspaceNavigationView(
       ) {
         Icon(painterResource(R.drawable.t3_new_thread), contentDescription = null)
         Text(
-          "New thread",
+          newThreadTitle,
           Modifier.padding(start = 12.dp).alpha(labelAlpha(fraction)).clearAndSetSemantics {},
           style = MaterialTheme.typography.labelLarge,
           fontSize = (14 * textScale).sp,
@@ -418,21 +419,25 @@ class CinderdeckWorkspaceNavigationView(
     }
   }
 
-  private fun tabTitle(tab: String) = when (tab) {
+  private fun tabTitle(tab: String) = tabTitles[tab] ?: when (tab) {
     "threads" -> "Chats"
     "pullRequests" -> "Pulls"
+    "issues" -> "Issues"
+    "workflows" -> "Workflows"
     "usage" -> "Usage"
     else -> "Settings"
   }
 
   private fun expandedTabTitle(tab: String) =
-    if (tab == "pullRequests") "Pull Requests" else tabTitle(tab)
+    expandedTabTitles[tab] ?: if (tab == "pullRequests") "Pull requests" else tabTitle(tab)
 
   @Composable
   private fun tabIconPainter(tab: String) = painterResource(
     when (tab) {
       "threads" -> R.drawable.t3_chats
       "pullRequests" -> R.drawable.t3_pull_requests
+      "issues" -> R.drawable.t3_issues
+      "workflows" -> R.drawable.t3_workflows
       "usage" -> R.drawable.t3_usage
       else -> R.drawable.t3_settings
     }

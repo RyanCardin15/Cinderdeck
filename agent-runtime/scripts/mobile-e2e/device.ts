@@ -8,7 +8,7 @@ import * as Schema from "effect/Schema";
 import type { Snapshot } from "./checks.ts";
 import type { Pose } from "./poses.ts";
 
-export const BUNDLE_ID = "com.ryancardin.cinderdeck.dev";
+export const BUNDLE_ID = "com.t3tools.t3code.dev";
 
 export interface RunResult {
   readonly code: number;
@@ -153,12 +153,12 @@ export class Device {
     return parsed.data ?? {};
   }
 
-  /** The shared-cache dev client for this checkout; the worker downloads it itself. */
-  async install() {
+  /** The shared-cache dev client for a checkout (this one by default); the worker downloads it itself. */
+  async install(checkout = this.pool.repoRoot) {
     await run(
       NodeProcess.execPath,
       [
-        NodePath.join(this.pool.repoRoot, "scripts/mobile-native-client.ts"),
+        NodePath.join(checkout, "scripts/mobile-native-client.ts"),
         "ensure",
         this.pose.platform,
         "--session",

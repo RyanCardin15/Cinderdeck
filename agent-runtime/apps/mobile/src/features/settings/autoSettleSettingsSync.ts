@@ -1,4 +1,4 @@
-import type { EnvironmentId, ProjectId, ServerSettings } from "@cinderdeck/contracts";
+import type { EnvironmentId, ProjectId, ServerSettings } from "@t3tools/contracts";
 
 export type AutoSettleSettings = Pick<
   ServerSettings,

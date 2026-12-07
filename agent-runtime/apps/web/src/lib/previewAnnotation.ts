@@ -1,4 +1,4 @@
-import type { PreviewAnnotationPayload } from "@cinderdeck/contracts";
+import type { PreviewAnnotationPayload } from "@t3tools/contracts";
 
 import { dataUrlToFile } from "./imageCompression";
 

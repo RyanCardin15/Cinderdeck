@@ -1,4 +1,4 @@
-import type { OrchestrationV2WorkflowAgent } from "@cinderdeck/contracts";
+import type { OrchestrationV2WorkflowAgent } from "@t3tools/contracts";
 
 import { field, text } from "./unknownField.ts";
 

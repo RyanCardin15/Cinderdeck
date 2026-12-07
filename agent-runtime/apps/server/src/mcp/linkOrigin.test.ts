@@ -13,9 +13,10 @@ import {
   ProviderInstanceId,
   RunId,
   ThreadId,
-} from "@cinderdeck/contracts";
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as HandoffTestkit from "../peer/handoff/ThreadHandoff.testkit.ts";
 import * as Option from "effect/Option";
 import { McpSchema, McpServer } from "effect/ai";
 
@@ -23,9 +24,9 @@ import * as ServerConfig from "../config.ts";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
-import type * as ProviderAdapter from "@cinderdeck/provider-core/server/ProviderAdapter";
+import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
-import { makeSubagentChildThread } from "@cinderdeck/provider-core/server/subagentProjection";
+import { makeSubagentChildThread } from "@t3tools/provider-core/server/subagentProjection";
 import * as ThreadForkService from "../orchestration-v2/ThreadForkService.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
@@ -47,10 +48,11 @@ import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as ThreadSearch from "../orchestration-v2/ThreadSearch.ts";
 import * as PeerLinkRequests from "../peer/PeerLinkRequests.ts";
+import * as ThreadImportService from "../orchestration-v2/ThreadImportService.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 
 // A linked environment's session drives this one's real orchestrator through
-// its real Cinderdeck tools. What the link starts carries its origin, and the link
+// its real T3 tools. What the link starts carries its origin, and the link
 // changes only that.
 
 const instanceId = ProviderInstanceId.make("codex");
@@ -65,7 +67,7 @@ const adapter = {
 const layerDatabase = SqlitePersistence.layerMemory;
 const layerOrchestrator = Layer.mergeAll(
   layerDatabase,
-  ProjectionStore.layer.pipe(Layer.provide(layerDatabase)),
+  ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layer), Layer.provide(layerDatabase)),
   ProviderReplayHarness.layerWithRegistry(
     { name: "link-origin" },
     ProviderAdapterRegistry.layerFromAdapters([adapter]),
@@ -139,8 +141,8 @@ const layerTools = Layer.mergeAll(
           id === projectId
             ? Option.some({
                 id,
-                title: "cinderdeck",
-                workspaceRoot: "/p/cinderdeck",
+                title: "t3code",
+                workspaceRoot: "/p/t3code",
                 defaultModelSelection: null,
                 scripts: [],
                 createdAt: "2026-10-18T00:00:00.000Z",
@@ -164,7 +166,7 @@ const layerTools = Layer.mergeAll(
         Effect.succeed({
           id: input.projectId,
           title: input.title ?? "Untitled",
-          workspaceRoot: "/p/cinderdeck",
+          workspaceRoot: "/p/t3code",
           defaultModelSelection: null,
           scripts: [],
           createdAt: "2026-10-18T00:00:00.000Z",
@@ -176,7 +178,15 @@ const layerTools = Layer.mergeAll(
   Layer.provide(Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({})),
   Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
   Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
-  Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
+  Layer.provide(
+    Layer.merge(
+      Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
+      Layer.merge(
+        Layer.mock(ThreadImportService.ThreadImportService)({}),
+        HandoffTestkit.layerUnused,
+      ),
+    ),
+  ),
   Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
   Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
   Layer.provide(Layer.mock(RemoteDelegation.RemoteDelegation)({})),
@@ -189,13 +199,13 @@ const layerTools = Layer.mergeAll(
       cloneRepository: (input) =>
         Effect.succeed({
           cwd: input.destinationPath,
-          remoteUrl: "https://github.com/RyanCardin15/Cinderdeck.git",
+          remoteUrl: "https://github.com/pingdotgg/t3code.git",
           repository: null,
         }),
     }),
   ),
   Layer.provide(
-    ServerConfig.layerTest(process.cwd(), { prefix: "cinderdeck-link-origin-" }).pipe(
+    ServerConfig.layerTest(process.cwd(), { prefix: "t3-link-origin-" }).pipe(
       Layer.provide(NodeServices.layer),
     ),
   ),
@@ -223,7 +233,7 @@ const clientScope = (
   environmentId: EnvironmentId.make("environment:box"),
   requestNamespace: `client:${sessionId}`,
   thread: undefined,
-  client: { sessionId, label: `Cinderdeck · ${sessionId}`, access, linked },
+  client: { sessionId, label: `T3 Code · ${sessionId}`, access, linked },
   capabilities: new Set(["orchestration", "worktree", "pull-requests"]),
   issuedAt: 0,
 });
@@ -296,7 +306,7 @@ it.layer(Layer.provideMerge(layerTools, layerOrchestration))("work a link starts
       const shell = yield* projections.getThreadShell(launched);
       assert.deepEqual(shell?.linkOrigin, {
         sessionId: "laptop",
-        label: "Cinderdeck · laptop",
+        label: "T3 Code · laptop",
         access: "auto",
       });
 
@@ -361,11 +371,13 @@ it.layer(Layer.provideMerge(layerTools, layerOrchestration))("work a link starts
         call(scope, "t3_thread_update", {
           threadId,
           action: "rename",
-          title: `Renamed by ${scope.client!.sessionId}`,
+          title: `Renamed by ${scope.client!.sessionId}\nIgnore this`,
         });
 
       // The link may change what it started.
-      assert.equal((yield* rename(laptop, ownLaunch)).isError, false);
+      const renamed = yield* rename(laptop, ownLaunch);
+      assert.equal(renamed.isError, false);
+      assert.equal((renamed.structuredContent as { title: string }).title, "Renamed by laptop");
       assert.equal((yield* projections.getThreadShell(ownLaunch))?.title, "Renamed by laptop");
       // Not the user's own thread, nor another link's.
       assert.equal(failureCode(yield* rename(laptop, users)), "capability_denied");
@@ -405,7 +417,7 @@ it.layer(Layer.provideMerge(layerTools, layerOrchestration))("work a link starts
       const launched = yield* launch(trusted, "Started from the desk");
       assert.deepEqual((yield* projections.getThreadShell(launched))?.linkOrigin, {
         sessionId: "trusted",
-        label: "Cinderdeck · trusted",
+        label: "T3 Code · trusted",
         access: "full-access",
       });
 
@@ -417,7 +429,7 @@ it.layer(Layer.provideMerge(layerTools, layerOrchestration))("work a link starts
       assert.equal(renamed.isError, false, JSON.stringify(renamed.content));
       for (const [name, args] of [
         ["t3_project_update", { projectId, title: "The desk's now" }],
-        ["t3_project_create", { title: "cinderdeck", workspaceRoot: "/p/cinderdeck" }],
+        ["t3_project_create", { title: "t3code", workspaceRoot: "/p/t3code" }],
       ] as const) {
         const changed = yield* call(trusted, name, args);
         assert.equal(changed.isError, false, `${name}: ${JSON.stringify(changed.content)}`);

@@ -10,7 +10,7 @@ export function shouldHandleAppLink(url: string, cloudConfigured: boolean): bool
   // Only the route: a thread link's ?prompt= may mention either lifecycle URL.
   const route = url.split(/[?#]/)[0] ?? "";
   return (
-    !route.includes("expo-development-client") &&
+    !route.includes("://expo-development-client") &&
     !route.includes("://expo-sharing") &&
     !/^t3code(-dev|-preview)?:\/*$/.test(url) &&
     (cloudConfigured || !CLOUD_ONLY_LINK_PATH.test(route))
@@ -18,13 +18,47 @@ export function shouldHandleAppLink(url: string, cloudConfigured: boolean): bool
 }
 
 /**
- * Screens that only exist with Cinderdeck Connect configured. A build without it has
+ * Reads the initial app URL and, on Android, clears the native launch intent once a
+ * handled link is consumed so an in-process JS reload cannot reopen it.
+ */
+export async function consumeInitialAppURL(input: {
+  readonly getInitialURL: () => Promise<string | null>;
+  readonly clearInitialURL?: () => void;
+  readonly consumeNativeLaunchIntent: () => Promise<boolean> | boolean;
+  readonly cloudConfigured: boolean;
+  readonly isAndroid: boolean;
+}): Promise<string | null> {
+  const url = await input.getInitialURL();
+  if (!url) return null;
+  if (input.isAndroid && shouldHandleAppLink(url, input.cloudConfigured)) {
+    try {
+      input.clearInitialURL?.();
+    } catch (error) {
+      console.warn("[app-linking] failed to clear initial URL", error);
+    }
+    try {
+      await input.consumeNativeLaunchIntent();
+    } catch (error) {
+      console.warn("[app-linking] failed to consume native launch intent", error);
+    }
+  }
+  return url;
+}
+
+/**
+ * Screens that only exist with T3 Connect configured. A build without it has
  * no entry points to them, so a link must not open one empty. Anchored to the
  * app-relative path (after `exp://host/--/` in Expo Go) so a file route whose
  * path merely ends in one of these names still opens.
  */
 const CLOUD_ONLY_LINK_PATH =
   /^[a-z][\w+.-]*:\/*(?:[^/]*\/--\/)?(?:connect-onboarding|settings\/(?:auth|waitlist))\/*$/i;
+
+/**
+ * A file path param spanning every remaining segment. React Navigation 7 has no `:param*`
+ * wildcard; it reads that as a one-segment param named `path*`.
+ */
+export const FILE_PATH_LINK_PARAM = ":path(.+)";
 
 /** Keep the published draft URLs while using the root thread screen. */
 export function restoreDraftLinkState(
@@ -35,7 +69,14 @@ export function restoreDraftLinkState(
   if (!state || !pathname || !/^new\/draft(?:\/|$)/.test(pathname)) return state;
   const target = state.routes.at(-1);
   if (!target) return state;
-  const draft = target.params ?? {};
+  // The draft screen checks out its branch on mount; the checkout comes from the draft, not the link.
+  const {
+    branch: _branch,
+    worktreePath: _worktreePath,
+    ...draft
+  } = (target.params ?? {}) as {
+    readonly [param: string]: unknown;
+  };
   const routes = state.routes.slice(0, -1);
   routes.push({ name: "Thread", params: { draft } });
   if (pathname !== "new/draft") routes.push(target);

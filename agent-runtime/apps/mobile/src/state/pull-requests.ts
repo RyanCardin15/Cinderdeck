@@ -4,12 +4,13 @@ import {
   createPullRequestStackAtomFamily,
   patchPullRequestListEntries,
   pullRequestPendingEditsAtom,
-} from "@cinderdeck/client-runtime/state/pull-requests";
-import type { EnvironmentId, PullRequestListInput, PullRequestRef } from "@cinderdeck/contracts";
+} from "@t3tools/client-runtime/state/pull-requests";
+import type { EnvironmentId, PullRequestListInput, PullRequestRef } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { connectionAtomRuntime } from "../connection/runtime";
+import { observePullRequestSummary } from "./pull-request-observations";
 import {
   EMPTY_PULL_REQUEST_STATS_CACHE,
   pullRequestListHead,
@@ -96,6 +97,7 @@ export const composerPullRequests = createPullRequestEnvironmentAtoms(connection
   // refreshed where the new head lands. The detail atom still holds the previous answer here.
   detail: (target, value, registry) =>
     Effect.sync(() => {
+      observePullRequestSummary(registry, target.environmentId, value);
       const previous = AsyncResult.value(registry.get(composerPullRequests.detail(target)));
       if (Option.isSome(previous) && previous.value.headSha !== value.headSha)
         registry.refresh(composerPullRequests.filesViewed(target));

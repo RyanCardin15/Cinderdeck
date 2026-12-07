@@ -22,8 +22,10 @@ export function resetsRetryBackoff(reason: ConnectionWakeup): boolean {
   return isApplicationActiveWakeup(reason) || reason === "network-changed";
 }
 
+// A mobile resume leaves freshness to the supervisor's probe: a socket that answers it has
+// delivered every earlier update, and a socket that fails it is replaced, which resubscribes.
 export function shouldResubscribeAfterWakeup(reason: ConnectionWakeup): boolean {
-  return isApplicationActiveWakeup(reason);
+  return reason === "application-active";
 }
 
 // A brief app switch (the mobile probe) does not justify listing the whole account again.
@@ -45,7 +47,7 @@ export class ConnectionWakeups extends Context.Service<
   {
     readonly changes: Stream.Stream<ConnectionWakeup>;
   }
->()("@cinderdeck/client-runtime/connection/wakeups/ConnectionWakeups") {}
+>()("@t3tools/client-runtime/connection/wakeups/ConnectionWakeups") {}
 
 const make = (service: ConnectionWakeups["Service"]) => ConnectionWakeups.of(service);
 

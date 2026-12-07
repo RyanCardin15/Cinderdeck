@@ -2,16 +2,16 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
-import { SourceControlProviderError, SourceControlProviderKind } from "@cinderdeck/contracts";
+import { SourceControlProviderError, SourceControlProviderKind } from "@t3tools/contracts";
 import { CURSOR_ORIGIN_WEB_BASE_URL } from "../shared/definition.ts";
-import * as SourceControlProvider from "@cinderdeck/source-control-core/server/SourceControlProvider";
-import * as SourceControlHost from "@cinderdeck/source-control-core/server/SourceControlHost";
+import * as SourceControlProvider from "@t3tools/source-control-core/server/SourceControlProvider";
+import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
 import {
   probeSourceControlProvider,
   providerAuth,
   type SourceControlCliDiscoverySpec,
   type SourceControlManagedCliDiscoverySpec,
-} from "@cinderdeck/source-control-core/server/discovery";
+} from "@t3tools/source-control-core/server/discovery";
 
 import * as OriginCli from "./OriginCli.ts";
 import {
@@ -193,10 +193,11 @@ export const make = Effect.gen(function* () {
         effect.pipe(mapError("getChangeRequest", input.cwd, { reference: input.reference })),
     ),
 
+    createsDraftChangeRequests: true,
     createChangeRequest: Effect.fn("OriginSourceControlProvider.createChangeRequest")(
       function* (input) {
         const repository = input.target?.repository ?? (yield* cli.resolveRepository(input));
-        // Origin creates drafts unless told otherwise; Cinderdeck asks for draft explicitly elsewhere.
+        // Origin creates drafts unless told otherwise, so `draft` is always sent.
         yield* cli.api(
           {
             cwd: input.cwd,
@@ -208,7 +209,7 @@ export const make = Effect.gen(function* () {
               body: yield* fs.readFileString(input.bodyFile),
               head: SourceControlProvider.sourceBranch(input),
               base: input.target?.refName ?? input.baseRefName,
-              draft: false,
+              draft: input.draft === true,
             },
           },
           Schema.Unknown,
@@ -220,12 +221,37 @@ export const make = Effect.gen(function* () {
 
     getRepositoryCloneUrls: Effect.fn("OriginSourceControlProvider.getRepositoryCloneUrls")(
       function* (input) {
+        const repositoryName = OriginCli.parseOriginRepository(input.repository);
+        if (repositoryName === null) {
+          const detail = "Specify an Origin repository as owner/name or a Cursor Origin URL.";
+          return yield* new OriginCli.OriginCliError({
+            operation: "getRepositoryCloneUrls",
+            cwd: input.cwd,
+            reason: "failed",
+            detail,
+            userFacingDetail: detail,
+          });
+        }
         const repository = yield* getRepository(
           input.cwd,
-          input.repository,
+          repositoryName,
           "getRepositoryCloneUrls",
+        ).pipe(
+          Effect.mapError((error) =>
+            error.reason === "not-found"
+              ? new OriginCli.OriginCliError({
+                  ...error,
+                  userFacingDetail: SourceControlProvider.repositoryNotFoundDetail(repositoryName),
+                })
+              : error.httpStatus === 403
+                ? new OriginCli.OriginCliError({
+                    ...error,
+                    userFacingDetail: `Your Cursor account does not have access to ${SourceControlProvider.transportSafeSourceControlErrorValue(repositoryName)} on Origin. Ask the repository owner for access and try again.`,
+                  })
+                : error,
+          ),
         );
-        return cloneUrls(repository, input.repository);
+        return cloneUrls(repository, repositoryName);
       },
       (effect, input) =>
         effect.pipe(

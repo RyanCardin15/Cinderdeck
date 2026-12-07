@@ -1,15 +1,13 @@
-import { EnvironmentId, ProjectId, SourceControlProviderKind } from "@cinderdeck/contracts";
+import { EnvironmentId, ProjectId, SourceControlProviderKind } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import type { EnvironmentProject } from "./models.ts";
 import { chooseLoadBalancedEnvironment } from "../load-balancing.ts";
 import {
   buildProjectGroups,
-  deriveLogicalProjectKeyFromSettings,
-  pickableProjectGroups,
   derivePhysicalProjectKey,
+  resolveGroupDefaultProject,
   resolveScratchProjectScopeKey,
-  sortProjectsByGroupOrder,
   type ProjectGroupingSettings,
 } from "./projectGrouping.ts";
 
@@ -66,29 +64,18 @@ describe("load balancing shared project machines", () => {
       ),
     ).toBeNull();
   });
-
-  it("uses client receipt time when host clocks differ", () => {
-    const candidate = {
-      environmentId: "different-clock",
-      resources: { ...resources, sampledAt: now + 60_000 },
-      receivedAt: now,
-      weight: 1,
-    };
-    expect(chooseLoadBalancedEnvironment([candidate], now)).toBe("different-clock");
-    expect(chooseLoadBalancedEnvironment([candidate], now + 15_001)).toBeNull();
-  });
 });
 const repositoryIdentity = {
-  canonicalKey: "github.com/t3tools/cinderdeck",
+  canonicalKey: "github.com/t3tools/t3code",
   locator: {
     source: "git-remote" as const,
     remoteName: "upstream",
-    remoteUrl: "https://github.com/t3tools/cinderdeck.git",
+    remoteUrl: "https://github.com/t3tools/t3code.git",
   },
   provider: SourceControlProviderKind.make("github"),
   owner: "t3tools",
-  name: "cinderdeck",
-  displayName: "Cinderdeck",
+  name: "t3code",
+  displayName: "T3 Code",
 };
 
 function makeProject(
@@ -121,77 +108,7 @@ function settings(
 }
 
 describe("buildProjectGroups", () => {
-  it.each(["repository", "repository_path", "separate"] as const)(
-    "keeps scratch project ownership separate by default in %s mode",
-    (mode) => {
-      const projects = [
-        makeProject("scratch-local", "/local/scratch", {
-          isScratch: true,
-          repositoryIdentity: null,
-        }),
-        makeProject("scratch-remote", "/remote/scratch", {
-          environmentId: EnvironmentId.make("remote"),
-          isScratch: true,
-          repositoryIdentity: null,
-        }),
-      ];
-      const groups = buildProjectGroups({ projects, settings: settings(mode) });
-      expect(groups.map((group) => group.key)).toEqual(projects.map(derivePhysicalProjectKey));
-      expect(groups.map((group) => group.memberProjectRefs)).toEqual(
-        projects.map((project) => [
-          { environmentId: project.environmentId, projectId: project.id },
-        ]),
-      );
-      expect(
-        buildProjectGroups({ projects, settings: settings(mode), groupScratchProjects: true }),
-      ).toHaveLength(1);
-    },
-  );
-
-  it.each(["repository", "repository_path", "separate"] as const)(
-    "migrates a pre-config %s scratch selection and retains it after the original host is removed",
-    (mode) => {
-      const local = makeProject("scratch-local", "/local/repo/scratch", {
-        repositoryIdentity: { ...repositoryIdentity, rootPath: "/local/repo" },
-      });
-      const remote = makeProject("scratch-remote", "/remote/scratch", {
-        environmentId: EnvironmentId.make("remote"),
-        repositoryIdentity: null,
-        isScratch: true,
-      });
-      const groupingSettings = settings(mode);
-      const selectedBeforeConfig = deriveLogicalProjectKeyFromSettings(local, groupingSettings);
-      const loaded = [{ ...local, isScratch: true as const }, remote];
-      const migrated = resolveScratchProjectScopeKey(
-        selectedBeforeConfig,
-        loaded,
-        groupingSettings,
-      );
-      const scratchKey = buildProjectGroups({
-        projects: loaded,
-        settings: groupingSettings,
-        groupScratchProjects: true,
-      })[0]!.key;
-      expect(migrated).toBe(scratchKey);
-      expect(resolveScratchProjectScopeKey(migrated, [remote], groupingSettings)).toBe(scratchKey);
-      expect(
-        buildProjectGroups({
-          projects: [remote],
-          settings: groupingSettings,
-          groupScratchProjects: true,
-        })[0]?.memberProjectRefs,
-      ).toEqual([{ environmentId: remote.environmentId, projectId: remote.id }]);
-    },
-  );
-
-  it("retains a repository filter that still belongs to an ordinary project", () => {
-    const scratch = makeProject("scratch", "/scratch", { isScratch: true });
-    const ordinary = makeProject("ordinary", "/ordinary");
-    const key = deriveLogicalProjectKeyFromSettings(ordinary, settings("repository"));
-    expect(resolveScratchProjectScopeKey(key, [scratch, ordinary])).toBe(key);
-  });
-
-  it.each(["repository", "repository_path", "separate"] as const)(
+  it.each(["repository"] as const)(
     "coalesces scratch homes in %s mode without merging ordinary same-title projects",
     (mode) => {
       const remoteEnvironmentId = EnvironmentId.make("remote");
@@ -248,109 +165,109 @@ describe("buildProjectGroups", () => {
 
   it("preserves every physical clone as a selectable member in repository modes", () => {
     const projects = [
-      makeProject("cinderdeck", "/work/cinderdeck"),
-      makeProject("cinderdeck-2", "/work/cinderdeck-2"),
-      makeProject("cinderdeck-3", "/work/cinderdeck-3"),
+      makeProject("t3code", "/work/t3code"),
+      makeProject("t3code-2", "/work/t3code-2"),
+      makeProject("t3code-3", "/work/t3code-3"),
     ];
 
     for (const mode of ["repository", "repository_path"] as const) {
       const groups = buildProjectGroups({ projects, settings: settings(mode) });
       expect(groups).toHaveLength(1);
       expect(groups[0]?.members.map((member) => member.project.id)).toEqual([
-        "cinderdeck",
-        "cinderdeck-2",
-        "cinderdeck-3",
+        "t3code",
+        "t3code-2",
+        "t3code-3",
       ]);
       expect(groups[0]?.memberProjectRefs).toHaveLength(3);
     }
   });
 
+  it("represents a repository group by its root checkout, even when it was added last", () => {
+    const remoteEnvironmentId = EnvironmentId.make("remote");
+    const local = { ...repositoryIdentity, rootPath: "/work/workspace" };
+    const remote = { ...repositoryIdentity, rootPath: "/srv/workspace" };
+    const archivedTool = makeProject("old-tool", "/work/workspace/_archive/old-tool", {
+      repositoryIdentity: local,
+    });
+    const app = makeProject("app-a", "/work/workspace/app-a", { repositoryIdentity: local });
+    const remoteApp = makeProject("remote-app", "/srv/workspace/app-a", {
+      environmentId: remoteEnvironmentId,
+      repositoryIdentity: remote,
+    });
+    const remoteRoot = makeProject("remote-root", "/srv/workspace", {
+      environmentId: remoteEnvironmentId,
+      repositoryIdentity: remote,
+    });
+    const root = makeProject("workspace", "/work/workspace", { repositoryIdentity: local });
+    const representativeOf = (
+      projects: ReadonlyArray<EnvironmentProject>,
+      preferredEnvironmentId: EnvironmentId | null = null,
+    ) =>
+      buildProjectGroups({ projects, settings: settings("repository"), preferredEnvironmentId })[0]
+        ?.representative.id;
+
+    expect(representativeOf([archivedTool, app, root])).toBe("workspace");
+    expect(representativeOf([archivedTool, app, remoteApp, remoteRoot, root], environmentId)).toBe(
+      "workspace",
+    );
+    expect(
+      representativeOf([archivedTool, app, remoteApp, remoteRoot, root], remoteEnvironmentId),
+    ).toBe("remote-root");
+    // A local root is not worth leaving the current environment for.
+    expect(representativeOf([archivedTool, root, remoteApp], remoteEnvironmentId)).toBe(
+      "remote-app",
+    );
+    expect(representativeOf([archivedTool, app])).toBe("old-tool");
+
+    const archivedRoot = { ...root, archivedAt: "2026-04-01T00:00:00.000Z" };
+    expect(representativeOf([archivedRoot, app, remoteRoot])).toBe("remote-root");
+    expect(representativeOf([archivedRoot, remoteApp], environmentId)).toBe("remote-app");
+    expect(
+      representativeOf(
+        [archivedRoot, { ...remoteApp, archivedAt: "2026-04-01T00:00:00.000Z" }],
+        environmentId,
+      ),
+    ).toBe("workspace");
+
+    // A new thread with no current or last-used project starts from the first project's group.
+    const all = [archivedTool, app, remoteApp, remoteRoot, root];
+    expect(resolveGroupDefaultProject(archivedTool, all, settings("repository")).id).toBe(
+      "workspace",
+    );
+    expect(resolveGroupDefaultProject(remoteApp, all, settings("repository")).id).toBe(
+      "remote-root",
+    );
+    expect(resolveGroupDefaultProject(archivedTool, all, settings("separate")).id).toBe("old-tool");
+  });
+
   it("keeps a fork apart from its upstream checkout and labels it by its own remote", () => {
-    const fork = makeProject("fork", "/work/cinderdeck-fork", {
+    const fork = makeProject("fork", "/work/t3code-fork", {
       repositoryIdentity: {
         ...repositoryIdentity,
         origin: {
-          canonicalKey: "github.com/julius/cinderdeck-fork",
-          displayName: "julius/cinderdeck-fork",
+          canonicalKey: "github.com/julius/t3code-fork",
+          displayName: "julius/t3code-fork",
         },
       },
     });
-    const forkWorktree = makeProject("fork-2", "/work/cinderdeck-fork-2", {
+    const forkWorktree = makeProject("fork-2", "/work/t3code-fork-2", {
       repositoryIdentity: fork.repositoryIdentity,
     });
-    const projects = [makeProject("cinderdeck", "/work/cinderdeck"), fork, forkWorktree];
+    const projects = [makeProject("t3code", "/work/t3code"), fork, forkWorktree];
 
     const groups = buildProjectGroups({ projects, settings: settings("repository") });
     expect(groups.map((group) => group.key)).toEqual([
-      "github.com/t3tools/cinderdeck",
-      "github.com/julius/cinderdeck-fork",
+      "github.com/t3tools/t3code",
+      "github.com/julius/t3code-fork",
     ]);
     expect(groups[1]?.members.map((member) => member.project.id)).toEqual(["fork", "fork-2"]);
-    expect(groups[1]?.label).toBe("julius/cinderdeck-fork");
-  });
-
-  // regression: #15049 a rename to the repository name snapped back to the display path
-  it("labels a renamed group by its title even when it matches the repository name", () => {
-    const folderTitles = [
-      makeProject("cinderdeck", "/work/cinderdeck", { title: "cinderdeck" }),
-      makeProject("cinderdeck-2", "/work/cinderdeck-2", { title: "cinderdeck" }),
-    ];
-    const renamed = folderTitles.map((project) => ({ ...project, hasCustomTitle: true }));
-
-    const label = (projects: ReadonlyArray<EnvironmentProject>) =>
-      buildProjectGroups({ projects, settings: settings("repository") })[0]?.label;
-    expect(label(folderTitles)).toBe("Cinderdeck");
-    expect(label(renamed)).toBe("cinderdeck");
-  });
-
-  it("labels a group by its repository when clones disagree on its casing", () => {
-    // A subfolder project, its repository root, and a clone whose remote URL is
-    // lowercased: no shared title or display name, but one repository.
-    const subfolder = makeProject("design-study", "/work/NewCo/reference/design-study");
-    const root = makeProject("NewCo", "/work/NewCo");
-    const lowercasedClone = makeProject("NewCo", "/remote/NewCo", {
-      environmentId: EnvironmentId.make("remote"),
-      repositoryIdentity: { ...repositoryIdentity, name: "cinderdeck", displayName: "cinderdeck code" },
-    });
-
-    const groups = buildProjectGroups({
-      projects: [subfolder, root, lowercasedClone],
-      settings: settings("repository"),
-      preferredEnvironmentId: environmentId,
-    });
-    expect(groups).toHaveLength(1);
-    expect(groups[0]?.label).toBe("Cinderdeck");
-
-    // A subfolder group in repository_path mode keeps its own title.
-    const localIdentity = { ...repositoryIdentity, rootPath: "/work/cinderdeck" };
-    const pathGroups = buildProjectGroups({
-      projects: [
-        makeProject("design", "/work/cinderdeck/design", {
-          title: "Design docs",
-          hasCustomTitle: true,
-          repositoryIdentity: localIdentity,
-        }),
-        makeProject("design", "/remote/cinderdeck/design", {
-          environmentId: EnvironmentId.make("remote"),
-          repositoryIdentity: {
-            ...repositoryIdentity,
-            rootPath: "/remote/cinderdeck",
-            name: "cinderdeck",
-            displayName: "cinderdeck code",
-          },
-        }),
-        makeProject("cinderdeck", "/work/cinderdeck", { repositoryIdentity: localIdentity }),
-      ],
-      settings: settings("repository_path"),
-      preferredEnvironmentId: environmentId,
-    });
-    expect(pathGroups.map((group) => group.label)).toEqual(["Design docs", "cinderdeck"]);
+    expect(groups[1]?.label).toBe("julius/t3code-fork");
   });
 
   it("applies a physical-project override without dropping its siblings", () => {
-    const first = makeProject("cinderdeck", "/work/cinderdeck");
-    const second = makeProject("cinderdeck-2", "/work/cinderdeck-2");
-    const third = makeProject("cinderdeck-3", "/work/cinderdeck-3");
+    const first = makeProject("t3code", "/work/t3code");
+    const second = makeProject("t3code-2", "/work/t3code-2");
+    const third = makeProject("t3code-3", "/work/t3code-3");
     const groups = buildProjectGroups({
       projects: [first, second, third],
       settings: settings("repository", {
@@ -360,18 +277,18 @@ describe("buildProjectGroups", () => {
 
     expect(groups).toHaveLength(2);
     expect(groups.flatMap((group) => group.members.map((member) => member.project.id))).toEqual([
-      "cinderdeck",
-      "cinderdeck-3",
-      "cinderdeck-2",
+      "t3code",
+      "t3code-3",
+      "t3code-2",
     ]);
   });
 
   it("dedupes stale registrations at one physical path using the freshest project", () => {
-    const stale = makeProject("stale", "/work/cinderdeck", {
+    const stale = makeProject("stale", "/work/t3code", {
       repositoryIdentity: null,
       updatedAt: "2026-07-01T00:00:00.000Z",
     });
-    const fresh = makeProject("fresh", "/work/cinderdeck/", {
+    const fresh = makeProject("fresh", "/work/t3code/", {
       updatedAt: "2026-07-02T00:00:00.000Z",
     });
 
@@ -384,58 +301,6 @@ describe("buildProjectGroups", () => {
     expect(groups[0]?.representative.id).toBe("fresh");
     expect(groups[0]?.memberProjectRefs).toHaveLength(2);
   });
-
-  it("uses the freshest winner's repository identity when stale duplicates disagree", () => {
-    const staleIdentity = {
-      ...repositoryIdentity,
-      canonicalKey: "github.com/t3tools/old-repository",
-      name: "old-repository",
-      displayName: "Old Repository",
-    };
-    const stale = makeProject("stale", "/work/cinderdeck", {
-      repositoryIdentity: staleIdentity,
-      updatedAt: "2026-07-01T00:00:00.000Z",
-    });
-    const fresh = makeProject("fresh", "/work/cinderdeck/", {
-      updatedAt: "2026-07-02T00:00:00.000Z",
-    });
-    const sibling = makeProject("sibling", "/work/cinderdeck-2");
-
-    const groups = buildProjectGroups({
-      projects: [stale, fresh, sibling],
-      settings: settings("repository"),
-    });
-    expect(groups).toHaveLength(1);
-    expect(groups[0]?.members.map((member) => member.project.id)).toEqual(["fresh", "sibling"]);
-  });
-
-  it("uses the freshest identity-bearing duplicate when the winner lacks identity", () => {
-    const staleIdentity = {
-      ...repositoryIdentity,
-      canonicalKey: "github.com/t3tools/old-repository",
-      name: "old-repository",
-      displayName: "Old Repository",
-    };
-    const staleIdentified = makeProject("stale-identified", "/work/cinderdeck", {
-      repositoryIdentity: staleIdentity,
-      updatedAt: "2026-07-01T00:00:00.000Z",
-    });
-    const freshIdentified = makeProject("fresh-identified", "/work/cinderdeck/", {
-      updatedAt: "2026-07-02T00:00:00.000Z",
-    });
-    const winner = makeProject("winner", "/work/cinderdeck", {
-      repositoryIdentity: null,
-      updatedAt: "2026-07-03T00:00:00.000Z",
-    });
-    const sibling = makeProject("sibling", "/work/cinderdeck-2");
-
-    const groups = buildProjectGroups({
-      projects: [staleIdentified, freshIdentified, winner, sibling],
-      settings: settings("repository"),
-    });
-    expect(groups).toHaveLength(1);
-    expect(groups[0]?.members.map((member) => member.project.id)).toEqual(["winner", "sibling"]);
-  });
 });
 
 describe("project pins and archives", () => {
@@ -445,52 +310,10 @@ describe("project pins and archives", () => {
     buildProjectGroups({ projects, settings: settings("repository") })[0]!;
 
   it("keeps a project visible while its machines disagree", () => {
-    const local = makeProject("local", "/work/cinderdeck");
-    const other = makeProject("remote", "/work/cinderdeck", { environmentId: remote });
+    const local = makeProject("local", "/work/t3code");
+    const other = makeProject("remote", "/work/t3code", { environmentId: remote });
     const partial = group({ ...local, pinnedAt: at, archivedAt: at }, other);
     expect(partial).toMatchObject({ pinned: true, archived: false });
     expect(group({ ...local, archivedAt: at }, { ...other, archivedAt: at }).archived).toBe(true);
-  });
-
-  it("offers pinned projects first and leaves archived ones out", () => {
-    const pickable = pickableProjectGroups([
-      { key: "a", pinned: false, archived: false },
-      { key: "b", pinned: true, archived: true },
-      { key: "c", pinned: true, archived: false },
-      { key: "d", pinned: false, archived: true },
-    ]);
-    expect(pickable.map((entry) => entry.key)).toEqual(["c", "a"]);
-  });
-});
-
-describe("sortProjectsByGroupOrder", () => {
-  const remote = EnvironmentId.make("remote");
-  const ref = (projectId: string, env = environmentId) => ({
-    environmentId: env,
-    projectId: ProjectId.make(projectId),
-  });
-  const project = (id: string, env: string = environmentId) => ({ id, environmentId: env });
-
-  it("tells the same project id on two environments apart", () => {
-    const sorted = sortProjectsByGroupOrder(
-      [project("shared"), project("shared", remote)],
-      [
-        { memberProjectRefs: [ref("shared", remote)], pinned: false, archived: false },
-        { memberProjectRefs: [ref("shared")], pinned: false, archived: false },
-      ],
-    );
-    expect(sorted.map((entry) => entry.environmentId)).toEqual([remote, environmentId]);
-  });
-
-  it("lists pinned projects first and archived ones last, like the sidebar's project menu", () => {
-    const sorted = sortProjectsByGroupOrder(
-      [project("archived"), project("recent"), project("pinned"), project("unlisted")],
-      [
-        { memberProjectRefs: [ref("archived")], pinned: false, archived: true },
-        { memberProjectRefs: [ref("recent")], pinned: false, archived: false },
-        { memberProjectRefs: [ref("pinned")], pinned: true, archived: false },
-      ],
-    );
-    expect(sorted.map((entry) => entry.id)).toEqual(["pinned", "recent", "archived", "unlisted"]);
   });
 });

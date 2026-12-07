@@ -1,4 +1,0 @@
-interface:
-  display_name: "Cinderdeck App Testing"
-  short_description: "Test web and desktop in Cinderdeck's Browser panel"
-  default_prompt: "Use $test-cinderdeck-app to verify the affected web or desktop flow through Cinderdeck's Browser panel."

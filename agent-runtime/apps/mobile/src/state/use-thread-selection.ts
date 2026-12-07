@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { useRoute, type RouteProp } from "@react-navigation/native";
 import { useState } from "react";
+import { useMessages } from "gt-react-native";
 import {
   EnvironmentId,
   ThreadId,
@@ -8,15 +9,15 @@ import {
   type OrchestrationV2ThreadShell,
   type ScopedProjectRef,
   type ScopedThreadRef,
-} from "@cinderdeck/contracts";
+} from "@t3tools/contracts";
 import {
   presentThreadShell,
   type EnvironmentThreadShell,
-} from "@cinderdeck/client-runtime/state/shell";
+} from "@t3tools/client-runtime/state/shell";
 import {
   deriveLatestThreadRun,
   deriveThreadRuntime,
-} from "@cinderdeck/client-runtime/state/thread-execution";
+} from "@t3tools/client-runtime/state/thread-execution";
 import * as Option from "effect/Option";
 
 import { scopedThreadKey } from "../lib/scopedEntities";
@@ -113,6 +114,7 @@ function threadDetailToShell(
 }
 
 function useResolvedThreadSelection(params: ThreadSelectionRouteParams | undefined) {
+  const resolve = useMessages();
   const routeParams = params ?? {};
   const routeEnvironmentId = firstRouteParam(routeParams.environmentId);
   const routeThreadId = firstRouteParam(routeParams.threadId);
@@ -165,7 +167,7 @@ function useResolvedThreadSelection(params: ThreadSelectionRouteParams | undefin
     (selectedThreadRef !== null && selectedThreadDetail !== null
       ? threadDetailToShell(selectedThreadRef.environmentId, selectedThreadDetail)
       : pendingCreation !== null
-        ? pendingThreadCreationShell(pendingCreation.message)
+        ? pendingThreadCreationShell(pendingCreation.message, resolve)
         : null);
   const resolvedCreation = resolvePendingThreadCreation({
     threadKey: selectedThreadKey,
@@ -199,6 +201,8 @@ function useResolvedThreadSelection(params: ThreadSelectionRouteParams | undefin
   return {
     selectedThreadRef,
     selectedThread,
+    /** Whether the shell rows hold the thread; `selectedThread` can also come from its detail. */
+    selectedThreadListed: selectedThreadShell !== null,
     selectedThreadCreation,
     selectedThreadDetailRef,
     selectedThreadProject,

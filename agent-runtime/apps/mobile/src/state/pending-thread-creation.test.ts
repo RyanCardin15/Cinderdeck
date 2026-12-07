@@ -6,8 +6,8 @@ import {
   ProviderInstanceId,
   RunId,
   ThreadId,
-} from "@cinderdeck/contracts";
-import { isThreadWorking } from "@cinderdeck/client-runtime/state/thread-inbox";
+} from "@t3tools/contracts";
+import { isThreadWorking } from "@t3tools/client-runtime/state/thread-inbox";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -97,17 +97,6 @@ describe("resolvePendingThreadCreation", () => {
     ).toBeNull();
   });
 
-  it("keeps the prompt until both the turn and its message have arrived", () => {
-    expect(
-      resolvePendingThreadCreation({
-        threadKey,
-        pending,
-        previous: null,
-        detail: { messages: [], runs: [{ status: "running" }] },
-      }),
-    ).toBe(pending);
-  });
-
   it("preserves rejected task recovery", () => {
     const failed: PendingThreadCreation = {
       message: creation,
@@ -121,25 +110,6 @@ describe("resolvePendingThreadCreation", () => {
         detail: { messages: [], runs: [] },
       }),
     ).toBe(failed);
-  });
-
-  it("does not carry setup into another thread or invent it for existing threads", () => {
-    expect(
-      resolvePendingThreadCreation({
-        threadKey: "another-thread",
-        pending: null,
-        previous: pending,
-        detail: null,
-      }),
-    ).toBeNull();
-    expect(
-      resolvePendingThreadCreation({
-        threadKey,
-        pending: null,
-        previous: null,
-        detail: null,
-      }),
-    ).toBeNull();
   });
 });
 

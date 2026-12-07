@@ -4,19 +4,19 @@ import type {
   ReviewCommentContextRecord,
   ThreadContextRecord,
   UserInputQuestion,
-} from "@cinderdeck/contracts";
+} from "@t3tools/contracts";
 import {
   projectComposerContextForProvider,
   replaceComposerContextReferences,
-} from "@cinderdeck/shared/composerContextReferences";
-import { formatThreadLink } from "@cinderdeck/shared/threadLinks";
+} from "@t3tools/shared/composerContextReferences";
+import { formatThreadLink } from "@t3tools/shared/threadLinks";
 import {
   buildPendingUserInputAnswers,
   normalizeSelectedOptionValues,
   resolvePendingUserInputAnswer,
   type PendingUserInputAnswer,
   type PendingUserInputDraftAnswer,
-} from "@cinderdeck/client-runtime/state/pending-user-input";
+} from "@t3tools/client-runtime/state/pending-user-input";
 
 import { collectInlineContextIds } from "./lib/composerContextReferences";
 import {
@@ -169,6 +169,8 @@ export function derivePendingUserInputProgress<Q extends UserInputQuestion>(
     answeredQuestionCount,
     isLastQuestion,
     isComplete: buildPendingUserInputAnswers(questions, draftAnswers) !== null,
-    canAdvance: resolvedAnswer !== null,
+    canAdvance:
+      activeQuestion !== null &&
+      buildPendingUserInputAnswers([activeQuestion], draftAnswers) !== null,
   };
 }

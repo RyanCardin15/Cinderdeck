@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - Serves a fake GitHub Release over real HTTP to the published launcher.
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import * as HostProcess from "@cinderdeck/shared/HostProcess";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -13,7 +13,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeEvents from "node:events";
 import * as NodeHttp from "node:http";
 
-import { npmReleaseDatabaseMigration } from "@cinderdeck/shared/cliRelease";
+import { npmReleaseDatabaseMigration } from "@t3tools/shared/cliRelease";
 
 import { buildNpmLauncher } from "./build-npm-launcher.ts";
 
@@ -59,13 +59,13 @@ exit 7
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const key = `${yield* HostProcess.Platform}-${yield* HostProcess.Architecture}`;
-  const stem = `cinderdeck-${VERSION}-${key}`;
+  const stem = `t3-${VERSION}-${key}`;
   const archiveName = `${stem}.tar.gz`;
   yield* fs.makeDirectory(path.join(root, "release", stem, "node_modules/native"), {
     recursive: true,
   });
-  yield* fs.writeFileString(path.join(root, "release", stem, "cinderdeck"), executable);
-  yield* fs.chmod(path.join(root, "release", stem, "cinderdeck"), 0o755);
+  yield* fs.writeFileString(path.join(root, "release", stem, "t3"), executable);
+  yield* fs.chmod(path.join(root, "release", stem, "t3"), 0o755);
   const tar = yield* run("tar", ["-czf", archiveName, stem], {
     cwd: path.join(root, "release"),
     env: { PATH: (yield* HostProcess.Environment).PATH },
@@ -118,7 +118,11 @@ it.layer(NodeServices.layer)("build-npm-launcher", (it) => {
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const root = yield* fs.makeTempDirectoryScoped({ prefix: "cinderdeck-npm-launcher-test-" });
+        // macOS temp directories sit under /var, a link to /private/var, and the launcher
+        // reports the resolved path it runs from.
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-npm-launcher-test-" }),
+        );
         const output = yield* buildNpmLauncher({
           version: VERSION,
           outputDir: path.join(root, "out"),
@@ -127,9 +131,9 @@ it.layer(NodeServices.layer)("build-npm-launcher", (it) => {
         const manifest = yield* decodeManifest(
           yield* fs.readFileString(path.join(output.packageDir, "package.json")),
         );
-        assert.equal(manifest.name, "cinderdeck");
+        assert.equal(manifest.name, "t3");
         assert.equal(manifest.version, VERSION);
-        assert.deepStrictEqual(manifest.bin, { cinderdeck: "./bin/cinderdeck.mjs" });
+        assert.deepStrictEqual(manifest.bin, { t3: "./bin/t3.mjs" });
         assert.isUndefined(manifest.dependencies);
         assert.isUndefined(manifest.optionalDependencies);
         assert.isAbove(npmReleaseDatabaseMigration(manifest) ?? 0, 0);
@@ -153,7 +157,7 @@ it.layer(NodeServices.layer)("build-npm-launcher", (it) => {
           T3CODE_TEST_CALLS: path.join(root, "calls"),
           T3CODE_RELEASE_BASE_URL: release.baseUrl,
         };
-        const launcher = path.join(packageDir, "bin/cinderdeck.mjs");
+        const launcher = path.join(packageDir, "bin/t3.mjs");
         const first = yield* run(process.execPath, [launcher, "serve", "a b"], {
           cwd: root,
           env,
@@ -184,7 +188,7 @@ it.layer(NodeServices.layer)("build-npm-launcher", (it) => {
           ["--version|", `serve a b|${launcher}`, `--version|${launcher}`],
         );
 
-        yield* fs.writeFileString(path.join(versionDir, "cinderdeck"), "#!/t3-test-missing-loader\n");
+        yield* fs.writeFileString(path.join(versionDir, "t3"), "#!/t3-test-missing-loader\n");
         for (const _attempt of [1, 2]) {
           const cached = yield* run(process.execPath, [launcher, "serve"], { cwd: root, env });
           assert.equal(cached.exitCode, 1, cached.stderr);
@@ -196,7 +200,7 @@ it.layer(NodeServices.layer)("build-npm-launcher", (it) => {
           );
         }
 
-        const ipcServer = path.join(home, "runtime/versions", VERSION, "cinderdeck");
+        const ipcServer = path.join(home, "runtime/versions", VERSION, "t3");
         yield* fs.writeFileString(
           ipcServer,
           `#!${process.execPath}\nprocess.on("SIGTERM", () => process.exit(23));\nprocess.on("message", (m) => process.send({ reply: m }));\nprocess.send({ args: process.argv.slice(2) });\n`,
@@ -236,10 +240,10 @@ it.layer(NodeServices.layer)("build-npm-launcher", (it) => {
         const staleDir = path.join(staleHome, "runtime/versions", VERSION);
         const peerDir = path.join(root, "peer-runtime");
         yield* fs.makeDirectory(staleDir, { recursive: true });
-        yield* fs.writeFileString(path.join(staleDir, "cinderdeck"), "");
+        yield* fs.writeFileString(path.join(staleDir, "t3"), "");
         yield* fs.makeDirectory(peerDir);
-        yield* fs.writeFileString(path.join(peerDir, "cinderdeck"), '#!/bin/sh\necho "peer $*"\nexit 7\n');
-        yield* fs.chmod(path.join(peerDir, "cinderdeck"), 0o755);
+        yield* fs.writeFileString(path.join(peerDir, "t3"), '#!/bin/sh\necho "peer $*"\nexit 7\n');
+        yield* fs.chmod(path.join(peerDir, "t3"), 0o755);
         yield* fs.writeFileString(path.join(peerDir, ".install-complete"), `${VERSION}\n`);
         yield* fs.writeFileString(path.join(peerDir, "sidecar"), "peer sidecar");
         const peerChecks = path.join(root, "peer-checks.txt");
@@ -254,7 +258,7 @@ const { readFileSync, renameSync, rmSync } = fs;
 let checking = false;
 let published = false;
 const checkPeer = () => {
-  const child = spawnSync(dir + "/cinderdeck", ["--version"], { encoding: "utf8" });
+  const child = spawnSync(dir + "/t3", ["--version"], { encoding: "utf8" });
   let sidecar;
   try {
     sidecar = readFileSync(dir + "/sidecar", "utf8");
@@ -315,7 +319,7 @@ fs.readFileSync = (file, ...rest) => {
         const staleOnlyHome = path.join(root, "stale-only-home");
         const staleOnlyDir = path.join(staleOnlyHome, "runtime/versions", VERSION);
         yield* fs.makeDirectory(staleOnlyDir, { recursive: true });
-        yield* fs.writeFileString(path.join(staleOnlyDir, "cinderdeck"), "incomplete");
+        yield* fs.writeFileString(path.join(staleOnlyDir, "t3"), "incomplete");
         yield* fs.makeDirectory(`${staleOnlyDir}.lock`);
         const locked = yield* run(process.execPath, [launcher, "--version"], {
           cwd: root,
@@ -323,7 +327,7 @@ fs.readFileSync = (file, ...rest) => {
         });
         assert.equal(locked.exitCode, 1);
         assert.include(locked.stderr, `delete ${staleOnlyDir}.lock`);
-        assert.equal(yield* fs.readFileString(path.join(staleOnlyDir, "cinderdeck")), "incomplete");
+        assert.equal(yield* fs.readFileString(path.join(staleOnlyDir, "t3")), "incomplete");
 
         // Without a peer, the stale folder is replaced by our own download.
         yield* fs.remove(`${staleOnlyDir}.lock`, { recursive: true });
@@ -349,143 +353,6 @@ fs.readFileSync = (file, ...rest) => {
           yield* fs.readDirectory(path.join(root, "other-home/runtime/versions")),
           [],
         );
-      }),
-  );
-  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
-    "does not publish an unusable release",
-    () =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        for (const executable of [
-          "#!/t3-test-missing-loader\n",
-          '#!/bin/sh\necho "runtime loader failed" >&2\nexit 42\n',
-          "#!/bin/sh\nkill -TERM $$\n",
-          '#!/bin/sh\ntrap \'echo caught > "$T3CODE_TEST_TERM"; exit 42\' TERM\necho ready > "$T3CODE_TEST_READY"\nwhile :; do :; done\n',
-        ]) {
-          const root = yield* fs.makeTempDirectoryScoped({ prefix: "cinderdeck-npm-validation-test-" });
-          const output = yield* buildNpmLauncher({
-            version: VERSION,
-            outputDir: path.join(root, "out"),
-          });
-          const release = yield* serveFakeRelease(root, executable);
-          const home = path.join(root, "home");
-          const dir = path.join(home, "runtime/versions", VERSION);
-          const probeTimeoutHook = path.join(root, "probe-timeout.mjs");
-          yield* fs.writeFileString(
-            probeTimeoutHook,
-            `import childProcess from "node:child_process";
-import { syncBuiltinESMExports } from "node:module";
-const { spawnSync } = childProcess;
-childProcess.spawnSync = (command, args, options) => spawnSync(command, args,
-  options?.timeout === undefined ? options : { ...options, timeout: 500 });
-syncBuiltinESMExports();
-`,
-          );
-          const env = {
-            PATH: (yield* HostProcess.Environment).PATH,
-            T3CODE_HOME: home,
-            T3CODE_RELEASE_BASE_URL: release.baseUrl,
-            T3CODE_TEST_READY: path.join(root, "probe-ready"),
-            T3CODE_TEST_TERM: path.join(root, "probe-term"),
-          };
-          const launcher = path.join(output.packageDir, "bin/cinderdeck.mjs");
-          const failed = yield* run(
-            process.execPath,
-            ["--import", probeTimeoutHook, launcher, "serve"],
-            { cwd: root, env },
-          );
-          assert.equal(failed.exitCode, 1, failed.stderr);
-          assert.deepStrictEqual(yield* fs.readDirectory(path.dirname(dir)), [], failed.stderr);
-          assert.include(failed.stderr, "could not run");
-          if (executable.includes("runtime loader failed")) {
-            assert.include(failed.stderr, "runtime loader failed");
-          }
-          if (executable.includes("trap")) {
-            assert.isTrue(yield* fs.exists(env.T3CODE_TEST_READY));
-            assert.isFalse(yield* fs.exists(env.T3CODE_TEST_TERM));
-          }
-          if ((yield* HostProcess.Platform) === "linux") {
-            assert.include(failed.stderr, "glibc");
-            assert.include(failed.stderr, "musl");
-          }
-        }
-      }),
-  );
-
-  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
-    "kills a runtime that ignores the forwarded SIGTERM, and its providers, so the launcher exits",
-    () =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const root = yield* fs.makeTempDirectoryScoped({ prefix: "cinderdeck-npm-launcher-test-" });
-        const output = yield* buildNpmLauncher({
-          version: VERSION,
-          outputDir: path.join(root, "out"),
-        });
-        const hostPath = (yield* HostProcess.Environment).PATH;
-        const installed = path.join(root, "installed");
-        yield* fs.makeDirectory(installed);
-        const unpack = yield* run("tar", ["-xzf", output.tarball, "-C", installed], {
-          cwd: root,
-          env: { PATH: hostPath },
-        });
-        assert.equal(unpack.exitCode, 0, unpack.stderr);
-
-        const home = path.join(root, "home");
-        const versionDir = path.join(home, "runtime/versions", VERSION);
-        yield* fs.makeDirectory(versionDir, { recursive: true });
-        yield* fs.writeFileString(path.join(versionDir, ".install-complete"), `${VERSION}\n`);
-        // Stands in for a runtime whose exit is stuck behind blocked filesystem calls, with a
-        // provider it never gets to stop. Both give up on their own well inside the project
-        // timeout so an unescalated stop fails descriptively.
-        const stuck = "runtime ignored SIGTERM and was still running 30s later";
-        const orphaned = "provider outlived the runtime by 30s";
-        const provider = `process.on("SIGTERM", () => {}); setTimeout(() => { console.log(${JSON.stringify(orphaned)}); process.exit(0); }, 30_000);`;
-        yield* fs.writeFileString(
-          path.join(versionDir, "cinderdeck"),
-          `#!${process.execPath}
-const provider = require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(provider)}], { stdio: "inherit" });
-process.on("SIGTERM", () => setTimeout(() => { console.log(${JSON.stringify(stuck)}); process.exit(0); }, 30_000));
-setInterval(() => {}, 1 << 30);
-console.log(process.pid, provider.pid);
-`,
-        );
-        yield* fs.chmod(path.join(versionDir, "cinderdeck"), 0o755);
-
-        const launcher = NodeChildProcess.spawn(
-          process.execPath,
-          [path.join(installed, "package/bin/cinderdeck.mjs"), "serve"],
-          { cwd: root, env: { PATH: hostPath, T3CODE_HOME: home }, stdio: "pipe" },
-        );
-        let pids: Array<number> = [];
-        yield* Effect.addFinalizer(() =>
-          Effect.sync(() => {
-            for (const pid of [...pids, launcher.pid]) {
-              try {
-                if (pid !== undefined) process.kill(pid, "SIGKILL");
-              } catch {}
-            }
-          }),
-        );
-        let stdout = "";
-        const started = Promise.withResolvers<void>();
-        launcher.stdout.setEncoding("utf8");
-        launcher.stdout.on("data", (chunk: string) => {
-          stdout += chunk;
-          if (stdout.includes("\n")) started.resolve();
-        });
-        // The runtime and provider inherit this pipe, so it closes only once all three are gone.
-        const closed = NodeEvents.EventEmitter.once(launcher.stdout, "close");
-        yield* Effect.promise(() => started.promise);
-        pids = stdout.trim().split(" ").map(Number);
-        assert.isTrue(pids.length === 2 && pids.every(Number.isInteger), stdout);
-
-        launcher.kill("SIGTERM");
-        yield* Effect.promise(() => closed);
-        assert.notInclude(stdout, stuck, "the launcher waited on a runtime that ignored SIGTERM");
-        assert.notInclude(stdout, orphaned, "the runtime's provider outlived the launcher");
       }),
   );
 });

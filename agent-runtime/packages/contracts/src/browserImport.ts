@@ -1,9 +1,10 @@
 import * as Schema from "effect/Schema";
-import { TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { NonBlankString, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { BrowserProfileId } from "./browserProfile.ts";
 
 const BROWSER_IMPORT_SOURCE_IDS = [
   "chrome",
+  "chromium",
   "edge",
   "brave",
   "vivaldi",
@@ -36,13 +37,12 @@ export const BrowserImportFailureReason = Schema.Literals([
   "sessionUnavailable",
   "profileNotSaved",
   "profileLimitReached",
-  "sourceNotSaved",
   "readFailed",
 ]);
 export type BrowserImportFailureReason = typeof BrowserImportFailureReason.Type;
 
 export const BrowserImportSourceProfile = Schema.Struct({
-  directory: TrimmedNonEmptyString,
+  directory: NonBlankString,
   name: TrimmedNonEmptyString,
   cookieCount: Schema.optional(Schema.Int),
 });
@@ -56,19 +56,9 @@ export const BrowserImportSource = Schema.Struct({
 });
 export type BrowserImportSource = typeof BrowserImportSource.Type;
 
-export const BrowserCookieSource = Schema.Struct({
-  environmentId: TrimmedNonEmptyString,
-  targetProfileId: BrowserProfileId,
-  sourceId: BrowserImportSourceId,
-  sourceName: TrimmedNonEmptyString,
-  sourceProfileDirectory: TrimmedNonEmptyString,
-  sourceProfileName: TrimmedNonEmptyString,
-});
-export type BrowserCookieSource = typeof BrowserCookieSource.Type;
-
 export const BrowserImportInput = Schema.Struct({
   sourceId: BrowserImportSourceId,
-  sourceProfileDirectory: TrimmedNonEmptyString,
+  sourceProfileDirectory: NonBlankString,
   targetProfileId: BrowserProfileId,
 });
 export type BrowserImportInput = typeof BrowserImportInput.Type;
@@ -76,7 +66,7 @@ export type BrowserImportInput = typeof BrowserImportInput.Type;
 export const DesktopPreviewImportCookiesInputSchema = Schema.Struct({
   environmentId: TrimmedNonEmptyString,
   sourceId: BrowserImportSourceId,
-  sourceProfileDirectory: TrimmedNonEmptyString,
+  sourceProfileDirectory: NonBlankString,
   targetProfileId: BrowserProfileId,
 });
 
@@ -93,7 +83,7 @@ const BROWSER_IMPORT_UNAVAILABLE_COPY: Readonly<Record<BrowserImportUnavailableR
   keychainItemMissing:
     "No encryption key in your Keychain. Sign in to that browser once, then retry.",
   needsFullDiskAccess:
-    "Give Cinderdeck Full Disk Access in System Settings → Privacy & Security, then retry.",
+    "Give T3 Code Full Disk Access in System Settings → Privacy & Security, then retry.",
   browserRunning: "Quit the browser first so its cookie database can be read.",
   unsupportedPlatform: "Importing from this browser isn't possible on this platform.",
 };
@@ -108,7 +98,5 @@ export const BROWSER_IMPORT_FAILURE_COPY: Readonly<Record<BrowserImportFailureRe
   profileNotSaved: "The cookies were imported, but the new profile couldn't be saved. Try again.",
   profileLimitReached:
     "You've reached the profile limit. Delete a profile or import into an existing one.",
-  sourceNotSaved:
-    "The cookies were imported, but automatic refresh could not be saved. Import again to reconnect the source.",
   readFailed: "The browser's cookie database could not be read.",
 };

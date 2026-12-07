@@ -5,7 +5,7 @@ import type {
   OrchestrationV2Subagent,
   OrchestrationV2TurnItem,
   ThreadId,
-} from "@cinderdeck/contracts";
+} from "@t3tools/contracts";
 
 type NotificationOutcome = OrchestrationV2Notification["outcome"];
 
@@ -162,10 +162,12 @@ export function backgroundWorkNotification(
   const [first, ...rest] = reports;
   if (first === undefined) return null;
   const outcome = combinedOutcome(reports.map((report) => report.outcome));
+  const command = rest.length === 0 && first.kind === "command" ? first.label?.trim() : undefined;
   return {
     source: reportsSource([first, ...rest]),
     outcome,
     summary: reportsSummary([first, ...rest]),
+    ...(command && command !== reportLabel(command) ? { detail: command } : {}),
   };
 }
 

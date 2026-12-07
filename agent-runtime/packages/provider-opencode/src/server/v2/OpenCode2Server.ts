@@ -1,4 +1,4 @@
-import { resolveProviderProbeTimeoutMs } from "@cinderdeck/provider-core/server/snapshotProbe";
+import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 // One OpenCode 2 process serves all directories; share it across instance threads.
 import type { OpenCodeClient } from "@opencode/client/effect";
 import * as Context from "effect/Context";
@@ -6,7 +6,9 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as P from "effect/Predicate";
+import * as PubSub from "effect/PubSub";
 import * as Redacted from "effect/Redacted";
+import * as Stream from "effect/Stream";
 import * as HttpClientError from "effect/http/HttpClientError";
 
 import * as OpenCodeRuntime from "../OpenCodeRuntime.ts";
@@ -31,12 +33,14 @@ export class OpenCode2Server extends Context.Service<
     ) => Effect.Effect<A, E | OpenCodeRuntime.OpenCodeRuntimeError, R>;
     /** Drops a configured server's verified connection, so the next use reads its version again. */
     readonly forget: Effect.Effect<void>;
+    /** Each newly verified connection; borrowing a running server publishes nothing. */
+    readonly connections: Stream.Stream<OpenCode2Connection>;
   }
->()("@cinderdeck/provider-opencode/server/v2/OpenCode2Server") {}
+>()("@t3tools/provider-opencode/server/v2/OpenCode2Server") {}
 
 /**
  * OpenCode 2 always requires one and prints a generated one to stdout
- * otherwise, so Cinderdeck supplies its own and keeps it in memory.
+ * otherwise, so T3 supplies its own and keeps it in memory.
  */
 const generatePassword = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
@@ -45,7 +49,7 @@ const generatePassword = Effect.gen(function* () {
 });
 
 /** OPENCODE_PASSWORD overrides OPENCODE_SERVER_PASSWORD; drop the inherited 1.x variable. */
-export const serverEnvironment = (
+const serverEnvironment = (
   environment: NodeJS.ProcessEnv,
   password: Redacted.Redacted,
 ): NodeJS.ProcessEnv => {
@@ -80,7 +84,7 @@ const describeInfoFailure = (cause: unknown) => {
 };
 
 /** Only server info proves readiness; keep credential-bearing failure details out of client text. */
-export const verifyServer = (client: OpenCodeClient, environment?: NodeJS.ProcessEnv) =>
+const verifyServer = (client: OpenCodeClient, environment?: NodeJS.ProcessEnv) =>
   client.server.info().pipe(
     Effect.timeoutOrElse({
       duration: resolveProviderProbeTimeoutMs("opencode", INFO_TIMEOUT_MS, environment),
@@ -132,11 +136,16 @@ export const make = Effect.fn("OpenCode2Server.make")(function* (input: {
     return { ...api, url, version, external } satisfies OpenCode2Connection;
   });
   let latest: OpenCode2Connection | undefined;
+  const verified = yield* Effect.acquireRelease(
+    PubSub.unbounded<OpenCode2Connection>(),
+    PubSub.shutdown,
+  );
+  const connections = Stream.fromPubSub(verified);
   const remember = (connection: OpenCode2Connection) =>
-    Effect.sync(() => {
+    Effect.suspend(() => {
       latest = connection;
-      return connection.version;
-    });
+      return PubSub.publish(verified, connection);
+    }).pipe(Effect.as(connection.version));
 
   const serverUrl = input.serverUrl.trim();
   if (serverUrl.length > 0) {
@@ -152,6 +161,7 @@ export const make = Effect.fn("OpenCode2Server.make")(function* (input: {
       forget: Effect.sync(() => {
         latest = undefined;
       }),
+      connections,
     });
   }
 
@@ -171,5 +181,6 @@ export const make = Effect.fn("OpenCode2Server.make")(function* (input: {
       );
     }),
     forget: Effect.void,
+    connections,
   });
 });

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
-import type { EnvironmentProject } from "@cinderdeck/client-runtime/state/models";
-import type { EnvironmentConnectionPhase } from "@cinderdeck/client-runtime/connection";
-import { EnvironmentId } from "@cinderdeck/contracts";
+import type { EnvironmentProject } from "@t3tools/client-runtime/state/models";
+import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
+import { EnvironmentId } from "@t3tools/contracts";
 import { pullRequestFallbackEnvironment } from "./pullRequestEnvironmentFallback";
 
 const project = (environmentId: string, id: string, canonicalKey: string) =>
@@ -12,14 +12,14 @@ const project = (environmentId: string, id: string, canonicalKey: string) =>
   }) as unknown as EnvironmentProject;
 
 const projects = [
-  project("laptop", "cinderdeck", "github.com/pingdotgg/cinderdeck"),
+  project("laptop", "t3", "github.com/pingdotgg/t3code"),
   project("desktop", "other", "github.com/pingdotgg/other"),
-  project("server", "cinderdeck-copy", "github.com/pingdotgg/cinderdeck"),
+  project("server", "t3-copy", "github.com/pingdotgg/t3code"),
 ];
 const target = {
   environmentId: "laptop",
-  projectId: "cinderdeck",
-  repository: "pingdotgg/cinderdeck",
+  projectId: "t3",
+  repository: "pingdotgg/t3code",
   host: "github.com",
 };
 const environment = (
@@ -35,7 +35,7 @@ describe("pullRequestFallbackEnvironment", () => {
         environment("desktop"),
         environment("server"),
       ]),
-    ).toEqual({ environmentId: "server", projectId: "cinderdeck-copy" });
+    ).toEqual({ environmentId: "server", projectId: "t3-copy" });
   });
 
   it("stays put while the original is connected or nothing else holds the repository", () => {
@@ -46,13 +46,5 @@ describe("pullRequestFallbackEnvironment", () => {
       ]),
     ).toBe(null);
     expect(pullRequestFallbackEnvironment(target, projects, [environment("desktop")])).toBe(null);
-  });
-
-  it("derives the host from the original project when the route has none", () => {
-    const { host: _host, ...hostless } = target;
-    expect(pullRequestFallbackEnvironment(hostless, projects, [environment("server")])).toEqual({
-      environmentId: "server",
-      projectId: "cinderdeck-copy",
-    });
   });
 });

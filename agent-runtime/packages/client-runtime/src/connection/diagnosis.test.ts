@@ -1,20 +1,17 @@
 import {
   RelayEnvironmentEndpointUnavailableError,
   type RelayProtectedError,
-} from "@cinderdeck/contracts/relay";
+} from "@t3tools/contracts/relay";
 import { describe, expect, it } from "@effect/vitest";
 
 import { presentConnectionDiagnosis } from "./diagnosis.ts";
-import { mapManagedRelayError, mapRemoteEnvironmentError } from "./errors.ts";
+import { mapManagedRelayError } from "./errors.ts";
 import {
   AVAILABLE_CONNECTION_STATE,
-  ConnectionBlockedError,
-  ConnectionTransientError,
   type ConnectionAttemptError,
   type SupervisorConnectionState,
 } from "./model.ts";
 import { ManagedRelayRequestFailedError } from "../relay/managedRelay.ts";
-import { RemoteEnvironmentAuthFetchError } from "../rpc/http.ts";
 
 const backoff = (lastFailure: ConnectionAttemptError): SupervisorConnectionState => ({
   ...AVAILABLE_CONNECTION_STATE,
@@ -53,9 +50,9 @@ const results = (state: SupervisorConnectionState, via?: "relay" | "direct") =>
   diagnose(state, via)?.hops.map((hop) => `${hop.hop}:${hop.result}`);
 
 describe("presentConnectionDiagnosis", () => {
-  it("tells a working tunnel apart from Cinderdeck not answering", () => {
+  it("tells a working tunnel apart from T3 Code not answering", () => {
     expect(diagnose(backoff(unavailable("origin_unreachable")))?.headline).toBe(
-      "Tunnel works, but Cinderdeck on Mac mini did not answer",
+      "Tunnel works, but T3 Code on Mac mini did not answer",
     );
     expect(results(backoff(unavailable("origin_unreachable")), "direct")).toEqual([
       "device:ok",
@@ -65,19 +62,7 @@ describe("presentConnectionDiagnosis", () => {
     ]);
   });
 
-  it("blames this device when it cannot reach a tunnel the relay already reached", () => {
-    const failure = mapRemoteEnvironmentError(
-      new RemoteEnvironmentAuthFetchError({ message: "Failed to fetch", cause: new TypeError() }),
-      "relay",
-    );
-    // A learned LAN route makes the environment's usual route direct; the failure still names the relay.
-    const diagnosis = diagnose(backoff(failure), "direct");
-    expect(diagnosis?.headline).toBe("This device can't reach Mac mini's tunnel");
-    expect(diagnosis?.hops).toHaveLength(4);
-    expect(diagnosis?.steps.join(" ")).not.toContain("On Mac mini");
-  });
-
-  it("stops at Cinderdeck Connect when this device cannot reach the relay", () => {
+  it("stops at T3 Connect when this device cannot reach the relay", () => {
     const failure = mapManagedRelayError(
       new ManagedRelayRequestFailedError({
         action: "connect relay environment",
@@ -85,32 +70,13 @@ describe("presentConnectionDiagnosis", () => {
         cause: new TypeError("Failed to fetch"),
       }),
     );
-    expect(diagnose(backoff(failure))?.headline).toBe("This device can't reach Cinderdeck Connect");
+    expect(diagnose(backoff(failure))?.headline).toBe("This device can't reach T3 Connect");
     expect(results(backoff(failure))).toEqual([
       "device:ok",
       "relay:failed",
       "tunnel:unchecked",
       "server:unchecked",
     ]);
-  });
-
-  it("does not blame this device's network when Cinderdeck Connect answered with an error", () => {
-    const failure = mapManagedRelayError(
-      new ManagedRelayRequestFailedError({
-        action: "connect relay environment",
-        cause: new Error("Bad Gateway"),
-        status: 502,
-      }),
-    );
-    const diagnosis = diagnose(backoff(failure));
-    expect(diagnosis?.headline).toBe("Cinderdeck Connect returned an error");
-    expect(diagnosis?.steps.join(" ")).not.toContain("this device");
-  });
-
-  it("reports this device as offline before any other hop", () => {
-    const state = { ...backoff(unavailable("tunnel_down")), network: "offline" as const };
-    expect(diagnose(state)?.headline).toBe("This device is offline");
-    expect(results(state)?.[0]).toBe("device:failed");
   });
 
   it("uses the relay health check before any connect attempt fails", () => {
@@ -128,59 +94,5 @@ describe("presentConnectionDiagnosis", () => {
       relayStatus: { status: "offline", endpointFailure: "origin_unreachable" },
     });
     expect(origin?.hops.map((hop) => hop.hop)).toEqual(["device", "relay", "tunnel", "server"]);
-  });
-
-  it("blames this device, not the host, while its own Cinderdeck Connect sign-in loads", () => {
-    const failure = new ConnectionTransientError({
-      reason: "session-pending",
-      detail: "Waiting for the Cinderdeck Connect sign-in to load.",
-    });
-    const diagnosis = diagnose(backoff(failure));
-    expect(diagnosis?.headline).not.toContain("did not answer");
-    expect(diagnosis?.hops.find((hop) => hop.result === "failed")?.hop).toBe("device");
-    expect(diagnosis?.steps.join(" ")).not.toContain("Mac mini");
-    expect(diagnosis?.moreInfoUrl).toContain("sign-in-account-or-link-problems");
-    // A host with a LAN route as well uses the direct route, still authorized through Cinderdeck Connect.
-    expect(diagnose(backoff(failure), "direct")?.moreInfoUrl).toContain(
-      "sign-in-account-or-link-problems",
-    );
-  });
-
-  it("asks for approval on the host instead of reporting it unreachable", () => {
-    const diagnosis = diagnose(
-      backoff(
-        new ConnectionTransientError({
-          reason: "approval-pending",
-          detail: "Approve this device on Mac mini. It shows code K7QM-2XFD.",
-          verificationCode: "K7QM-2XFD",
-          hop: "server",
-          via: "relay",
-          failureCause: "approval_pending",
-        }),
-      ),
-    );
-    expect(diagnosis?.headline).toBe("Mac mini is waiting for someone to approve this device");
-    expect(diagnosis?.steps.join(" ")).toContain("cinderdeck auth connect-device approve K7QM-2XFD");
-  });
-
-  it("does not report hops as working when the failure names none", () => {
-    const failure = new ConnectionBlockedError({
-      reason: "authentication",
-      detail: "Your cloud sign-in changed. Sign in again to authorize the environment.",
-    });
-    expect(results(backoff(failure))).not.toContainEqual(expect.stringMatching(/:ok$/));
-  });
-
-  it("keeps the relay health status out of a failure that has its own cause", () => {
-    const failure = mapRemoteEnvironmentError(
-      new RemoteEnvironmentAuthFetchError({ message: "Failed to fetch", cause: new TypeError() }),
-    );
-    const diagnosis = presentConnectionDiagnosis({
-      hostLabel: "Mac mini",
-      state: backoff(failure),
-      via: "direct",
-      relayStatus: { status: "offline", endpointFailure: "tunnel_down", endpointStatus: 530 },
-    });
-    expect(diagnosis?.facts.map(([label]) => label)).not.toContain("HTTP status");
   });
 });

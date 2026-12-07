@@ -1,7 +1,7 @@
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
@@ -116,6 +116,10 @@ export const clearStaleGpuCaches = Effect.fn("desktop.userData.clearStaleGpuCach
   function* (input: { readonly userDataPath: string; readonly electronVersion: string }) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
+    const profile = Option.getOrUndefined(
+      yield* Config.String("CINDERDECK_PROFILE_ROOT").pipe(Config.option, Effect.orDie),
+    );
+    if (profile && path.isAbsolute(profile)) return profile;
     const markerPath = path.join(input.userDataPath, "gpu-cache-electron-version");
     const cachedVersion = yield* fs.readFileString(markerPath).pipe(
       Effect.catchIf(

@@ -1,5 +1,5 @@
-import { normalizeHost } from "@cinderdeck/source-control-core/server/pullRequestUtils";
-import { SourceControlProviderKind } from "@cinderdeck/contracts";
+import { normalizeHost } from "@t3tools/source-control-core/server/pullRequestUtils";
+import { SourceControlProviderKind } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -9,7 +9,7 @@ import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
-import * as SourceControlRateLimit from "@cinderdeck/source-control-core/server/SourceControlRateLimit";
+import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
@@ -21,7 +21,7 @@ import * as GitHubQuota from "./GitHubQuota.ts";
 const DEFAULT_TIMEOUT = Duration.seconds(30);
 /** GitHub's secondary limits penalize concurrent bursts. */
 const CONCURRENCY = 8;
-const REQUEST_HEADERS = { "x-github-api-version": "2022-11-28", "user-agent": "cinderdeck" };
+const REQUEST_HEADERS = { "x-github-api-version": "2022-11-28", "user-agent": "t3code" };
 
 /** Pin requests to this host's credential across account switches. Keep it out of RPCs/cache keys. */
 export const PinnedGitHubCredential = Context.Reference<{
@@ -29,7 +29,7 @@ export const PinnedGitHubCredential = Context.Reference<{
   readonly token: Redacted.Redacted<string>;
   readonly credentialFingerprint: string;
   readonly source?: GitHubCredentials.GitHubCredentialSource;
-} | null>("@cinderdeck/source-control-github/server/GitHubRequestPolicy/PinnedGitHubCredential", {
+} | null>("@t3tools/source-control-github/server/GitHubRequestPolicy/PinnedGitHubCredential", {
   defaultValue: () => null,
 });
 
@@ -99,6 +99,12 @@ export class GitHubApiResponseError extends Schema.TaggedError<GitHubApiResponse
       : `GitHub returned HTTP ${this.status}.`;
   }
 }
+
+/** GraphQL reports a refusal as typed errors on an HTTP 200. */
+export const isForbiddenResponse = (error: GitHubApiResponseError): boolean =>
+  error.status === 403 ||
+  (error.githubErrorTypes?.includes("FORBIDDEN") === true &&
+    error.githubErrorTypes.every((type) => type === "FORBIDDEN" || type === "NOT_FOUND"));
 
 export type GitHubApiError =
   | GitHubCredentials.GitHubCredentialUnavailableError
@@ -237,7 +243,7 @@ export class GitHubRequestPolicy extends Context.Service<
       host: string,
     ) => Effect.Effect<Option.Option<GitHubHeldCredential>, GitHubAppSignIn.GitHubAppSessionError>;
   }
->()("@cinderdeck/source-control-github/server/GitHubRequestPolicy") {}
+>()("@t3tools/source-control-github/server/GitHubRequestPolicy") {}
 
 export interface GitHubHeldCredential {
   readonly source?: GitHubCredentials.GitHubCredentialSource;

@@ -1,6 +1,6 @@
-import { isListedThreadLineage, type OrchestrationV2ThreadProjection } from "@cinderdeck/contracts";
-import { COMPACTION_SUGGESTION_MIN_TOKENS } from "@cinderdeck/shared/claudeCompaction";
-import { derivePendingBackgroundWork } from "@cinderdeck/shared/orchestrationV2PendingBackgroundWork";
+import { isListedThreadLineage, type OrchestrationV2ThreadProjection } from "@t3tools/contracts";
+import { COMPACTION_SUGGESTION_MIN_TOKENS } from "@t3tools/shared/claudeCompaction";
+import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as DateTime from "effect/DateTime";
 
 // Claude Code's idleCompaction defaults to 200K and won't go below 100K. Below
@@ -71,12 +71,15 @@ export function idleCompactionWindow(
         transfer.targetThreadId === thread.id &&
         transfer.status === "pending",
     ) ||
-    // Background work reports into the next turn; compaction would swallow it.
+    // Background work reports into the next turn; compaction would swallow it. A delegated
+    // child's result arrives later as its own message, so it does not count.
     derivePendingBackgroundWork({
       latestRun,
       runs,
       providerThreads,
-      turnItems,
+      turnItems: turnItems.filter(
+        (item) => item.type !== "subagent" || item.origin !== "app_owned",
+      ),
       activeProviderThreadId: thread.activeProviderThreadId,
     }).length > 0
   )

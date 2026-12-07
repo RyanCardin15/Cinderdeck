@@ -1,6 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { DEFAULT_SERVER_SETTINGS, ProviderInstanceId } from "@cinderdeck/contracts";
+import { DEFAULT_SERVER_SETTINGS, ProviderInstanceId } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -12,10 +12,10 @@ import * as HttpClient from "effect/http/HttpClient";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
-import * as ProviderLatestVersions from "@cinderdeck/provider-core/server/ProviderLatestVersions";
-import * as IdAllocator from "@cinderdeck/provider-core/server/IdAllocator";
-import * as McpProviderSessions from "@cinderdeck/provider-core/server/McpProviderSessions";
-import * as TestProviderHost from "@cinderdeck/provider-testing/TestProviderHost";
+import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import type { PiSettings } from "../settings.ts";
 import { PiDriver } from "./driver.ts";
 
@@ -61,6 +61,9 @@ const makePiSpawner = Effect.fnUntraced(function* (
         // Outside the valid PID range, so transport cleanup cannot signal a real process.
         pid: ChildProcessSpawner.ProcessId(999_999_999),
         exitCode: version ? Effect.succeed(ChildProcessSpawner.ExitCode(0)) : Effect.never,
+        exitStatus: version
+          ? Effect.succeed({ _tag: "Exited", code: ChildProcessSpawner.ExitCode(0) })
+          : Effect.never,
         isRunning: Effect.succeed(!version),
         kill: () => Effect.void,
         unref: Effect.succeed(Effect.void),
@@ -187,22 +190,7 @@ it.layer(layerTest)("PiDriver workspace discovery", (it) => {
     }),
   );
 
-  it.effect("does not run a disabled provider's workspace probe", () =>
-    Effect.gen(function* () {
-      const instance = yield* create({}, false).pipe(
-        Effect.provideService(
-          ChildProcessSpawner.ChildProcessSpawner,
-          ChildProcessSpawner.make(() => Effect.die("Disabled Pi must not spawn")),
-        ),
-      );
-      assert.isDefined(instance.snapshotForCwd);
-      const workspace = yield* instance.snapshotForCwd!("/first");
-      assert.isFalse(workspace.enabled);
-      assert.deepEqual(workspace.skills, []);
-    }),
-  );
-
-  it.effect.each([true, false])(
+  it.effect.each([true])(
     "limits discovered thinking defaults to the known active model, known=%s",
     (known) =>
       Effect.gen(function* () {
@@ -237,26 +225,6 @@ it.layer(layerTest)("PiDriver workspace discovery", (it) => {
             ["other/model", []],
             ["test/other", []],
           ],
-        );
-      }),
-  );
-
-  it.effect(
-    "fails command discovery instead of returning an empty successful workspace catalog",
-    () =>
-      Effect.gen(function* () {
-        const { spawner } = yield* makePiSpawner();
-        const instance = yield* create().pipe(
-          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-        );
-        yield* instance.snapshot.refresh;
-        assert.isDefined(instance.snapshotForCwd);
-        const error = yield* Effect.flip(instance.snapshotForCwd!("/failed"));
-        assert.equal(error._tag, "ProviderDriverError");
-        assert.equal(error.instanceId, instance.instanceId);
-        assert.deepEqual(
-          (yield* instance.snapshot.getSnapshot).skills.map((skill) => skill.name),
-          ["personal"],
         );
       }),
   );

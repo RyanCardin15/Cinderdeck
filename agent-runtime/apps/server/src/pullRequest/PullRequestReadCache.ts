@@ -2,7 +2,7 @@ import * as Cache from "effect/Cache";
 import * as Clock from "effect/Clock";
 import * as Equal from "effect/Equal";
 import * as Hash from "effect/Hash";
-import { PullRequestOperationError, PullRequestUnavailableError } from "@cinderdeck/contracts";
+import { PullRequestOperationError, PullRequestUnavailableError } from "@t3tools/contracts";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Hex from "effect/encoding/Hex";
@@ -80,7 +80,7 @@ export class PullRequestReadCache extends Context.Service<
     ) => Effect.Effect<string, ReadError>;
     readonly invalidate: (scope: string) => Effect.Effect<void>;
   }
->()("@cinderdeck/server/pullRequest/PullRequestReadCache") {}
+>()("t3/pullRequest/PullRequestReadCache") {}
 
 export const make = Effect.gen(function* () {
   const backing = yield* KeyValueStore.KeyValueStore;
@@ -206,33 +206,33 @@ export const make = Effect.gen(function* () {
  * The persisted cache drops an expired entry only when it is read again, so
  * files for PRs nobody reopens would otherwise stay forever.
  */
-export const pruneExpiredEntryFiles = Effect.fn("PullRequestReadCache.pruneExpiredEntryFiles")(
-  function* (directory: string) {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const cutoff = (yield* Clock.currentTimeMillis) - Duration.toMillis(ENTRY_FILE_MAX_AGE);
-    const entries = (yield* fileSystem.readDirectory(directory)).filter((name) =>
-      ENTRY_FILE_NAME.test(name),
+const pruneExpiredEntryFiles = Effect.fn("PullRequestReadCache.pruneExpiredEntryFiles")(function* (
+  directory: string,
+) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const cutoff = (yield* Clock.currentTimeMillis) - Duration.toMillis(ENTRY_FILE_MAX_AGE);
+  const entries = (yield* fileSystem.readDirectory(directory)).filter((name) =>
+    ENTRY_FILE_NAME.test(name),
+  );
+  const [, failures] = yield* Effect.partition(entries, (name) => {
+    const entryPath = path.join(directory, name);
+    return fileSystem.stat(entryPath).pipe(
+      Effect.flatMap((info) =>
+        Option.exists(info.mtime, (mtime) => mtime.getTime() < cutoff)
+          ? fileSystem.remove(entryPath)
+          : Effect.void,
+      ),
+      Effect.catchReason("PlatformError", "NotFound", () => Effect.void),
     );
-    const [, failures] = yield* Effect.partition(entries, (name) => {
-      const entryPath = path.join(directory, name);
-      return fileSystem.stat(entryPath).pipe(
-        Effect.flatMap((info) =>
-          Option.exists(info.mtime, (mtime) => mtime.getTime() < cutoff)
-            ? fileSystem.remove(entryPath)
-            : Effect.void,
-        ),
-        Effect.catchReason("PlatformError", "NotFound", () => Effect.void),
-      );
+  });
+  if (failures.length > 0) {
+    yield* Effect.logWarning("Failed to prune some PR cache files", {
+      failed: failures.length,
+      cause: failures[0],
     });
-    if (failures.length > 0) {
-      yield* Effect.logWarning("Failed to prune some PR cache files", {
-        failed: failures.length,
-        cause: failures[0],
-      });
-    }
-  },
-);
+  }
+});
 
 export const layer = Layer.unwrap(
   Effect.gen(function* () {

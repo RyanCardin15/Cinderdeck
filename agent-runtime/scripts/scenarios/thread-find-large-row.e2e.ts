@@ -1,11 +1,11 @@
 import { expect } from "e2e";
 
-import { test, WEB } from "./cinderdeck.ts";
+import { test, WEB } from "./t3.ts";
 
-test("Find highlights a row with 200,000 matches", WEB, async ({ cinderdeck, app, screen, browser }) => {
-  const project = await cinderdeck.project("find-proof");
-  await cinderdeck.thread({ project, title: "Large row proof", messages: ["go"] });
-  await cinderdeck.open();
+test("Find highlights a row with 200,000 matches", WEB, async ({ t3, app, screen, browser }) => {
+  const project = await t3.project("find-proof");
+  await t3.thread({ project, title: "Large row proof", messages: ["go"] });
+  await t3.open();
   const thread = screen.getByRole("button", /^Large row proof,/);
   await expect(thread).toBeVisible({ timeout: 120_000 });
   await thread.tap();

@@ -19,9 +19,9 @@ export function createDebugLogger(namespace: string): DebugLogger {
       return;
     }
     if (data === undefined) {
-      console.log(`[cinderdeck-${namespace}] ${event}`);
+      console.log(`[t3-${namespace}] ${event}`);
     } else {
-      console.log(`[cinderdeck-${namespace}] ${event}`, data);
+      console.log(`[t3-${namespace}] ${event}`, data);
     }
   };
   return { isEnabled, log };

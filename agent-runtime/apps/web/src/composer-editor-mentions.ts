@@ -1,12 +1,13 @@
-import { collectComposerModelMentions } from "@cinderdeck/client-runtime/composer-model-mentions";
-import type { AssistantCitation } from "@cinderdeck/contracts";
-import { collectAssistantCitations } from "@cinderdeck/shared/assistantCitations";
-import { collectComposerContextReferences } from "@cinderdeck/shared/composerContextReferences";
+import { collectComposerModelMentions } from "@t3tools/client-runtime/composer-model-mentions";
+import type { AssistantCitation } from "@t3tools/contracts";
+import { collectAssistantCitations } from "@t3tools/shared/assistantCitations";
+import { collectComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import {
   collectComposerInlineTokens,
   composerMathRanges,
   type ComposerInlineToken,
-} from "@cinderdeck/shared/composerInlineTokens";
+} from "@t3tools/shared/composerInlineTokens";
+import { markdownMathRanges } from "~/markdown/wordsHast";
 
 export type ComposerPromptSegment =
   | {
@@ -89,7 +90,7 @@ function collectModelTokens(text: string, inlineTokens: ReadonlyArray<ComposerIn
     /\s/.test(text[mention.end] ?? ""),
   );
   if (mentions.length === 0) return [];
-  const taken = [...inlineTokens, ...composerMathRanges(text)];
+  const taken = [...inlineTokens, ...composerMathRanges(text, markdownMathRanges)];
   return mentions
     .filter(
       (mention) => !taken.some((range) => mention.start < range.end && mention.end > range.start),
@@ -98,7 +99,7 @@ function collectModelTokens(text: string, inlineTokens: ReadonlyArray<ComposerIn
 }
 
 export function collectComposerPromptInlineTokens(text: string) {
-  const inlineTokens = collectComposerInlineTokens(text);
+  const inlineTokens = collectComposerInlineTokens(text, { findMath: markdownMathRanges });
   const models = collectModelTokens(text, inlineTokens);
   const tokens =
     models.length === 0

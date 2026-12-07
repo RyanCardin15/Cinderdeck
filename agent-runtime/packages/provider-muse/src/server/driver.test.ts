@@ -5,7 +5,7 @@ import {
   ProviderInstanceId,
   ProviderSessionId,
   ThreadId,
-} from "@cinderdeck/contracts";
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
@@ -14,12 +14,12 @@ import * as Sink from "effect/Sink";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as HttpClient from "effect/http/HttpClient";
 import { vi } from "vite-plus/test";
-import * as IdAllocator from "@cinderdeck/provider-core/server/IdAllocator";
-import * as McpProviderSessions from "@cinderdeck/provider-core/server/McpProviderSessions";
-import * as ProviderEventLoggers from "@cinderdeck/provider-core/server/ProviderEventLoggers";
-import * as ProviderLatestVersions from "@cinderdeck/provider-core/server/ProviderLatestVersions";
-import * as TestProviderHost from "@cinderdeck/provider-testing/TestProviderHost";
-import * as ProviderAdapter from "@cinderdeck/provider-core/server/ProviderAdapter";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
+import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
+import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as sdk from "./sdk.ts";
 import { MuseDriver } from "./driver.ts";
 
@@ -111,6 +111,7 @@ it.layer(layerTest)("MuseDriver usage", (it) => {
             ChildProcessSpawner.makeHandle({
               pid: ChildProcessSpawner.ProcessId(1),
               exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+              exitStatus: Effect.succeed({ _tag: "Exited", code: ChildProcessSpawner.ExitCode(0) }),
               isRunning: Effect.succeed(false),
               kill: () => Effect.void,
               unref: Effect.succeed(Effect.void),
@@ -206,7 +207,7 @@ it.layer(layerTest)("MuseDriver usage", (it) => {
         expect((yield* instance.snapshot.getSnapshot).usageLimits).toEqual(latest.usageLimits);
         expect((yield* instance.snapshot.getSnapshot).auth.label).toBe("tier-2");
         const callsBeforeUsageRefresh = spawn.mock.calls.length;
-        yield* instance.snapshot.refreshUsage!;
+        yield* instance.snapshot.refreshUsage!();
         expect(spawn.mock.calls.length).toBe(callsBeforeUsageRefresh);
         const refreshed = yield* instance.snapshot.refresh;
         expect(refreshed.usageLimits).toEqual(latest.usageLimits);

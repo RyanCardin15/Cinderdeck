@@ -1,19 +1,24 @@
-import { settlePromise, squashAtomCommandFailure } from "@cinderdeck/client-runtime/state/runtime";
+import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { AsyncResult } from "effect/reactivity";
 import * as Dialog from "../../components/ui/Dialog";
 import { TextInputWrapper } from "expo-paste-input";
 import { AppTextInput as TextInput } from "../../components/ui/AppText";
 import { useNativePaste } from "../../lib/useNativePaste";
-import { convertPastedImagesToAttachments } from "../../lib/composerImages";
-import { PROVIDER_SEND_TURN_MAX_ATTACHMENTS, type UserInputQuestion } from "@cinderdeck/contracts";
+import {
+  convertPastedImagesToAttachments,
+  type ComposerMediaSource,
+} from "../../lib/composerImages";
+import { PROVIDER_SEND_TURN_MAX_ATTACHMENTS, type UserInputQuestion } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import { View, type TextInputInstance } from "react-native";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { ComposerAttachmentButton } from "./ComposerAttachmentButton";
 import { ComposerAttachmentStrip } from "../../components/ComposerAttachmentStrip";
-import { pickComposerFiles, pickComposerMedia } from "../../lib/composerImages";
 import { useThreadSelection } from "../../state/use-thread-selection";
 import { useNavigation } from "@react-navigation/native";
+import { useGT } from "gt-react-native";
+import { m } from "../../i18n/messages";
 import { FilePreviewModal, type FilePreviewSource } from "../../components/ui/FilePreviewModal";
 import { VideoPreviewModal, type VideoPreviewSource } from "../../components/ui/VideoPreviewModal";
 import { useServerConfigs } from "../../state/entities";
@@ -22,13 +27,12 @@ import {
   appendComposerDraftAttachments,
   composerDraftsAtom,
   removeComposerDraftAttachment,
-  releaseUnusedComposerAttachmentFiles,
 } from "../../state/use-composer-drafts";
+import { questionAttachmentDraftKey } from "../../state/question-attachments";
 import {
-  changeQuestionAttachmentPreparation,
-  questionAttachmentDraftKey,
-  questionAttachmentPreparationAtom,
-} from "../../state/question-attachments";
+  pickQuestionAttachments,
+  startQuestionImagePreparation,
+} from "../../state/question-attachment-preparation";
 
 export function QuestionAttachments(props: {
   requestId: string;
@@ -39,6 +43,7 @@ export function QuestionAttachments(props: {
   onChangeText: (value: string) => void;
   onInputFocusChange?: ((focused: boolean) => void) | undefined;
 }) {
+  const gt = useGT();
   const { selectedThread } = useThreadSelection();
   const navigation = useNavigation();
   const [previewFile, setPreviewFile] = useState<FilePreviewSource | null>(null);
@@ -50,7 +55,7 @@ export function QuestionAttachments(props: {
   // The caller keys this component by request and question, so unmounting ends any open
   // picker's scope.
   const pickerScope = useRef<{ active: boolean }>({ active: false });
-  // oxlint-disable-next-line cinderdeck/no-unreasoned-state-sync -- opens a scope that native picker and paste callbacks check, and closes it on unmount
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- opens a scope that native picker and paste callbacks check, and closes it on unmount
   useEffect(() => {
     const scope = { active: true };
     pickerScope.current = scope;
@@ -62,7 +67,7 @@ export function QuestionAttachments(props: {
   const releaseFocus = useEffectEvent(() => {
     if (focusedRef.current) onInputFocusChange?.(false);
   });
-  // oxlint-disable-next-line cinderdeck/no-unreasoned-state-sync -- releases keyboard ownership on unmount, since an unmounted native input never emits blur
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- releases keyboard ownership on unmount, since an unmounted native input never emits blur
   useEffect(() => () => releaseFocus(), []);
   // A controlled value makes Fabric rebuild the native text on every keystroke, which discards
   // iOS's pending autocorrection. The input owns its text; the only outside write is an option
@@ -70,7 +75,7 @@ export function QuestionAttachments(props: {
   const inputRef = useRef<TextInputInstance>(null);
   const [initialText] = useState(props.value);
   const nativeText = useRef(props.value);
-  // oxlint-disable-next-line cinderdeck/no-unreasoned-state-sync -- pushes an option selection's cleared draft into the uncontrolled native input
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pushes an option selection's cleared draft into the uncontrolled native input
   useEffect(() => {
     if (props.value !== "" || nativeText.current === "") return;
     nativeText.current = "";
@@ -104,27 +109,25 @@ export function QuestionAttachments(props: {
       props.requestId,
       props.question.id,
     );
-    changeQuestionAttachmentPreparation(key, 1);
+    const preparation = startQuestionImagePreparation(key);
     void convertPastedImagesToAttachments({ uris })
-      .then(async (result) => {
-        if (
-          scope.active &&
-          (appAtomRegistry.get(questionAttachmentPreparationAtom)[key] ?? 0) > 0
-        ) {
-          const problems = [
-            ...(result.error ? [result.error] : []),
-            ...(append(key, result.attachments) > 0 ? ["Too many attachments."] : []),
-          ];
-          if (problems.length) Dialog.alert("Could not paste image", problems.join("\n\n"));
-        } else await releaseUnusedComposerAttachmentFiles(result.attachments);
+      .then((result) =>
+        preparation.complete(result, {
+          isActive: () => scope.active,
+          append: (attachments) => append(key, attachments),
+        }),
+      )
+      .then(({ error, rejected }) => {
+        const problems = [
+          ...(error ? [error] : []),
+          ...(rejected > 0 ? [gt`Too many attachments.`] : []),
+        ];
+        if (problems.length) Dialog.alert(gt`Could not paste image`, problems.join("\n\n"));
       })
       .catch((error) =>
-        Dialog.alert(
-          "Could not paste image",
-          error instanceof Error ? error.message : "Try again.",
-        ),
+        Dialog.alert(gt`Could not paste image`, errorDisplayMessage(error, m) ?? gt`Try again.`),
       )
-      .finally(() => changeQuestionAttachmentPreparation(key, -1));
+      .finally(preparation.finish);
   });
   if (!selectedThread || props.question.allowCustomAnswer === false) return null;
   const { environmentId, id: threadId } = selectedThread;
@@ -137,38 +140,22 @@ export function QuestionAttachments(props: {
     props.question.id,
   );
   const attachments = drafts[key]?.attachments ?? [];
-  const pick = async (kind: "media" | "files") => {
+  const pick = async (kind: ComposerMediaSource | "files") => {
     const scope = pickerScope.current;
-    changeQuestionAttachmentPreparation(key, 1);
     const picked = await settlePromise(async () => {
-      const existingCount = appAtomRegistry.get(composerDraftsAtom)[key]?.attachments.length ?? 0;
-      const result =
-        kind === "files"
-          ? await pickComposerFiles({
-              existingCount,
-              maxBytes: capabilities?.fileAttachments?.maxUploadBytes,
-            })
-          : await pickComposerMedia({
-              existingCount,
-              maxVideoBytes: capabilities?.fileAttachments?.maxUploadBytes,
-            });
-      const picked = "files" in result ? result.files : result.attachments;
-      // Resolution on another client clears the reservation while the picker is open.
-      if (
-        !scope.active ||
-        (appAtomRegistry.get(questionAttachmentPreparationAtom)[key] ?? 0) === 0
-      ) {
-        await releaseUnusedComposerAttachmentFiles(picked);
-        return;
-      }
-      const rejected = append(key, picked);
-      if (result.error || rejected > 0)
-        Dialog.alert("Could not attach file", result.error ?? "Too many attachments.");
+      const result = await pickQuestionAttachments({
+        key,
+        kind,
+        maxUploadBytes: capabilities?.fileAttachments?.maxUploadBytes,
+        isActive: () => scope.active,
+        append: (attachments) => append(key, attachments),
+      });
+      if (result.error || result.rejected > 0)
+        Dialog.alert(gt`Could not attach file`, result.error ?? gt`Too many attachments.`);
     });
-    changeQuestionAttachmentPreparation(key, -1);
     if (AsyncResult.isFailure(picked)) {
       const error = squashAtomCommandFailure(picked);
-      Dialog.alert("Could not attach file", error instanceof Error ? error.message : "Try again.");
+      Dialog.alert(gt`Could not attach file`, errorDisplayMessage(error, m) ?? gt`Try again.`);
     }
   };
   return (
@@ -177,7 +164,7 @@ export function QuestionAttachments(props: {
         <ComposerAttachmentButton
           disabled={props.disabled}
           supportsFiles
-          onPickMedia={() => pick("media")}
+          onPickMedia={pick}
           onPickFiles={() => pick("files")}
         />
       ) : null}
@@ -224,7 +211,7 @@ export function QuestionAttachments(props: {
             focusedRef.current = false;
             onInputFocusChange?.(false);
           }}
-          placeholder="Or type a custom answer"
+          placeholder={gt`Or type a custom answer`}
           className="min-h-[54px] rounded-2xl border border-input-border bg-input px-3.5 py-3 font-sans text-base text-foreground"
         />
       </TextInputWrapper>

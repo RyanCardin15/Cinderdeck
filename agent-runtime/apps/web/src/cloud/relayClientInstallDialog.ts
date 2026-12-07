@@ -2,7 +2,7 @@ import {
   RelayClientInstallProgressStageSchema,
   type RelayClientInstallProgressEvent,
   type RelayClientInstallProgressStage,
-} from "@cinderdeck/contracts";
+} from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
 export class RelayClientInstallConfirmationConflictError extends Schema.TaggedError<RelayClientInstallConfirmationConflictError>()(
@@ -116,11 +116,4 @@ export function completeRelayClientInstallDialogClose(): void {
   if (state.status === "closing") {
     publish(idleState);
   }
-}
-
-export function resetRelayClientInstallDialogForTests(): void {
-  resolveConfirmation?.(false);
-  resolveConfirmation = null;
-  publish(idleState);
-  listeners.clear();
 }

@@ -1,9 +1,9 @@
-import type { ProjectFaviconTarget } from "@cinderdeck/client-runtime/project-favicon-cache";
+import type { ProjectFaviconTarget } from "@t3tools/client-runtime/project-favicon-cache";
 import {
   createAssetEnvironmentAtoms,
   createProjectFaviconUrlAtomFamily,
   projectFaviconResource,
-} from "@cinderdeck/client-runtime/state/assets";
+} from "@t3tools/client-runtime/state/assets";
 import { Atom } from "effect/reactivity";
 
 import { connectionAtomRuntime } from "../connection/runtime";

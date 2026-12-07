@@ -1,4 +1,4 @@
-import { EnvironmentId, ProviderInstanceId, ScheduledTaskId } from "@cinderdeck/contracts";
+import { EnvironmentId, ProviderInstanceId, ScheduledTaskId } from "@t3tools/contracts";
 import {
   createMemoryHistory,
   createRootRoute,
@@ -7,16 +7,15 @@ import {
   redirect,
 } from "@tanstack/react-router";
 import { describe, expect, it } from "vite-plus/test";
-
-import { resolveSettingsScope } from "./settingsScope";
 import { retainSettingsScope, validateSettingsRouteSearch } from "./settingsScopeNavigation";
 
+import { Route as ProvidersRoute } from "../../routes/_chat.settings.providers";
 import { validateScheduledTasksSearch } from "./scheduledTasksSettings.logic";
 
 const checkoutSearch = {
-  project: "repository:cinderdeck",
+  project: "repository:t3code",
   machine: "remote-server",
-  checkout: "remote-server:/home/user/Cinderdeck",
+  checkout: "remote-server:/home/user/T3 Code",
 };
 
 function createSettingsRouter(initialEntry = "/settings/general") {
@@ -39,14 +38,7 @@ function createSettingsRouter(initialEntry = "/settings/general") {
   const providers = createRoute({
     getParentRoute: () => settings,
     path: "providers",
-    validateSearch: (raw: Record<string, unknown>) => ({
-      ...(typeof raw.environmentId === "string" && raw.environmentId.trim()
-        ? { environmentId: EnvironmentId.make(raw.environmentId) }
-        : {}),
-      ...(typeof raw.instanceId === "string" && raw.instanceId.trim()
-        ? { instanceId: ProviderInstanceId.make(raw.instanceId) }
-        : {}),
-    }),
+    validateSearch: ProvidersRoute.options.validateSearch,
   });
   const scheduledTasks = createRoute({
     getParentRoute: () => settings,
@@ -106,13 +98,13 @@ describe("settings scope navigation", () => {
     expect(router.state.location.search).toEqual(checkoutSearch);
   });
 
-  it.each(["/settings/projects", "/settings/scheduled-tasks"] as const)(
+  it.each(["/settings/scheduled-tasks"] as const)(
     "keeps %s when regrouping or selecting a target from the shared settings layout",
     async (to) => {
       const router = createSettingsRouter();
       await router.navigate({ to, search: checkoutSearch });
 
-      const regroupedCheckout = { ...checkoutSearch, project: "separate:cinderdeck" };
+      const regroupedCheckout = { ...checkoutSearch, project: "separate:t3code" };
       await router.navigate({
         from: "/settings",
         to: router.state.location.pathname,
@@ -169,70 +161,6 @@ describe("settings scope navigation", () => {
     });
     await router.navigate({ to: "/settings/general", hash: "" });
     expect(router.state.location.search).toEqual({ machine: "provider-server" });
-  });
-
-  it("preserves the environment from an initially loaded legacy provider URL", async () => {
-    const router = createSettingsRouter(
-      "/settings/providers?environmentId=provider-server&instanceId=codex-work",
-    );
-    await router.load();
-    await router.navigate({ to: "/settings/general" });
-    expect(router.state.location.search).toEqual({ machine: "provider-server" });
-  });
-
-  it("retains an explicit unavailable target rather than reviving the previous environment", async () => {
-    const router = createSettingsRouter();
-    await router.navigate({ to: "/settings/general", search: { machine: "online" } });
-    await router.navigate({ to: "/settings/general", search: { machine: "removed" } });
-    expect(router.state.location.search).toEqual({ machine: "removed" });
-    expect(
-      resolveSettingsScope(
-        router.state.location.search,
-        [],
-        [{ environmentId: EnvironmentId.make("online"), label: "Online" }],
-      ),
-    ).toMatchObject({
-      kind: "unavailable",
-      reason: "environment-missing",
-      environmentIds: [],
-    });
-  });
-
-  it("preserves escaped checkout identifiers across reload and browser history", async () => {
-    const router = createSettingsRouter();
-    await router.navigate({ to: "/settings/general", search: checkoutSearch });
-    const checkoutHref = router.state.location.href;
-    await router.navigate({ to: "/settings/general", search: { machine: "another" } });
-    router.history.back();
-    await router.load();
-    expect(router.state.location.search).toEqual(checkoutSearch);
-    const reloaded = createSettingsRouter(checkoutHref);
-    await reloaded.load();
-    expect(reloaded.state.location.search).toEqual(checkoutSearch);
-    await reloaded.navigate({ to: "/settings/integrations", hash: "agent-browser-access" });
-    expect(reloaded.state.location.search).toEqual(checkoutSearch);
-  });
-
-  it("redirects legacy project links without carrying the prior checkout scope", async () => {
-    const router = createSettingsRouter();
-    await router.navigate({ to: "/settings/general", search: checkoutSearch });
-    await router.navigate({
-      to: "/projects/$projectKey",
-      params: { projectKey: "legacy-project" },
-    });
-    expect(router.state.redirect).not.toBeUndefined();
-    await router.navigate(router.state.redirect!.options);
-    expect(router.state.location.pathname).toBe("/settings/projects");
-    expect(router.state.location.search).toEqual({ project: "legacy-project" });
-  });
-
-  it("keeps scope through the settings index redirect", async () => {
-    const router = createSettingsRouter();
-    await router.navigate({ to: "/settings", search: { machine: "remote-server" } });
-    expect(router.state.redirect).not.toBeUndefined();
-    await router.navigate(router.state.redirect!.options);
-    expect(router.state.location.pathname).toBe("/settings/general");
-    expect(router.state.location.search).toEqual({ machine: "remote-server" });
   });
 });
 

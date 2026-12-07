@@ -1,5 +1,5 @@
-import type { ScopedThreadRef } from "@cinderdeck/contracts";
-import { threadContextRecord } from "@cinderdeck/shared/composerContextReferences";
+import type { ScopedThreadRef } from "@t3tools/contracts";
+import { threadContextRecord } from "@t3tools/shared/composerContextReferences";
 
 export type ThreadContextDropRef = ScopedThreadRef & { readonly title?: string };
 

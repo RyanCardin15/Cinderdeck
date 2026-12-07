@@ -1,4 +1,4 @@
-query CinderdeckExpoViewer {
+query T3ExpoViewer {
   meActor {
     __typename
     ... on UserActor {
@@ -21,7 +21,7 @@ query CinderdeckExpoViewer {
   }
 }
 
-mutation CinderdeckCreateEasSimulatorSession($input: CreateDeviceRunSessionInput!) {
+mutation T3CreateEasSimulatorSession($input: CreateDeviceRunSessionInput!) {
   deviceRunSession {
     createDeviceRunSession(deviceRunSessionInput: $input) {
       id
@@ -29,7 +29,7 @@ mutation CinderdeckCreateEasSimulatorSession($input: CreateDeviceRunSessionInput
   }
 }
 
-query CinderdeckEasSimulatorSession($id: ID!) {
+query T3EasSimulatorSession($id: ID!) {
   deviceRunSessions {
     byId(deviceRunSessionId: $id) {
       id
@@ -46,7 +46,7 @@ query CinderdeckEasSimulatorSession($id: ID!) {
   }
 }
 
-query CinderdeckActiveEasSimulatorSessions($appId: String!, $filter: DeviceRunSessionFilterInput) {
+query T3ActiveEasSimulatorSessions($appId: String!, $filter: DeviceRunSessionFilterInput) {
   app {
     byId(appId: $appId) {
       deviceRunSessionsPaginated(first: 50, filter: $filter) {
@@ -62,7 +62,7 @@ query CinderdeckActiveEasSimulatorSessions($appId: String!, $filter: DeviceRunSe
   }
 }
 
-mutation CinderdeckStopEasSimulatorSession($id: ID!) {
+mutation T3StopEasSimulatorSession($id: ID!) {
   deviceRunSession {
     ensureDeviceRunSessionStopped(deviceRunSessionId: $id) {
       id

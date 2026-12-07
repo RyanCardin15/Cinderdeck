@@ -1,7 +1,7 @@
-import { SourceControlProviderKind } from "@cinderdeck/contracts";
+import { SourceControlProviderKind } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
-import type { ChangeRequest } from "@cinderdeck/contracts";
+import type { ChangeRequest } from "@t3tools/contracts";
 
 const Repository = Schema.Struct({
   full_name: Schema.String,
@@ -57,9 +57,9 @@ export function toForgejoChangeRequest(raw: typeof ForgejoPullRequestSchema.Type
     mergedAt: raw.merged_at ?? null,
     updatedAt: raw.updated_at ?? Option.none(),
     isCrossRepository:
-      raw.head.repo !== null &&
       raw.base.repo !== null &&
-      raw.head.repo.full_name !== raw.base.repo.full_name,
+      (raw.head.repo === null ||
+        raw.head.repo.full_name.toLowerCase() !== raw.base.repo.full_name.toLowerCase()),
     headRepositoryNameWithOwner: raw.head.repo?.full_name ?? null,
     headRepositoryOwnerLogin: raw.head.repo?.owner.login ?? null,
   };

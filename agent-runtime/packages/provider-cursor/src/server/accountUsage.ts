@@ -1,4 +1,4 @@
-import type { UsageRecord } from "@cinderdeck/provider-core/server/usage";
+import type { UsageRecord } from "@t3tools/provider-core/server/usage";
 import * as Digest from "effect/crypto/Digest";
 import * as Cache from "effect/Cache";
 import * as Clock from "effect/Clock";
@@ -67,8 +67,9 @@ const pageRequestBody = (
   JSON.stringify({
     page,
     pageSize,
-    startDate: String(sinceMs),
-    endDate: String(endDate),
+    // Cursor decodes both dates as BigInt and rejects fractional milliseconds.
+    startDate: String(Math.floor(sinceMs)),
+    endDate: String(Math.ceil(endDate)),
     ...(teamId === undefined ? {} : { teamId, userId }),
   });
 

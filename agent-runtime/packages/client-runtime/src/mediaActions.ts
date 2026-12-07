@@ -1,4 +1,4 @@
-import { isWindowsAbsolutePath } from "@cinderdeck/shared/path";
+import { isWindowsAbsolutePath } from "@t3tools/shared/path";
 
 // The file host can use a different path style from the client.
 export function formatFilePathForClipboard(path: string, hostPath = path): string {
@@ -11,5 +11,5 @@ export type MediaActionId =
   | "copy-url"
   | "open-file"
   | "save"
-  | "save-image"
+  | "save-to-library"
   | "copy-image";

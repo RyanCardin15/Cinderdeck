@@ -5,8 +5,8 @@ import {
   ThreadId,
   WS_METHODS,
   type PullRequestRef,
-} from "@cinderdeck/contracts";
-import type { EnvironmentThreadShell } from "@cinderdeck/client-runtime/state/shell";
+} from "@t3tools/contracts";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
   EnvironmentRegistry,
   EnvironmentSupervisor,
@@ -15,8 +15,8 @@ import {
   type SupervisorConnectionState,
   type PreparedConnection,
   type ConnectionCatalogEntry,
-} from "@cinderdeck/client-runtime/connection";
-import type { RpcSession } from "@cinderdeck/client-runtime/rpc";
+} from "@t3tools/client-runtime/connection";
+import type { RpcSession } from "@t3tools/client-runtime/rpc";
 import * as Effect from "effect/Effect";
 import * as Latch from "effect/Latch";
 import * as Option from "effect/Option";
@@ -48,7 +48,7 @@ vi.mock("react-native", () => ({
 vi.mock("../connection/runtime", async () => {
   const { Atom } = await import("effect/reactivity");
   const Layer = await import("effect/Layer");
-  const { EnvironmentRegistry } = await import("@cinderdeck/client-runtime/connection");
+  const { EnvironmentRegistry } = await import("@t3tools/client-runtime/connection");
   return {
     connectionAtomRuntime: Atom.runtime(
       Layer.suspend(() =>
@@ -60,7 +60,10 @@ vi.mock("../connection/runtime", async () => {
 vi.mock("./server", async () => {
   const { Atom } = await import("effect/reactivity");
   const config = Atom.make({ environment: { capabilities: { threadPullRequests: true } } });
-  return { serverEnvironment: { configValueAtom: () => config } };
+  return {
+    environmentServerConfigsAtom: Atom.make(new Map()),
+    serverEnvironment: { configValueAtom: () => config },
+  };
 });
 
 import { ThreadPrDemandProvider } from "./thread-pr-demand";
@@ -268,22 +271,6 @@ it.effect(
     }),
 );
 
-it.effect("does not start a fallback query for a sidebar first mounted hidden", () =>
-  Effect.gen(function* () {
-    using h = yield* setup();
-    yield* Effect.promise(async () => {
-      await h.render({ visible: false });
-      await h.advance(180_000);
-      expect(h.requests).toHaveLength(0);
-      expect(h.badge()).toBe("none");
-      await h.render();
-      expect(h.requests).toHaveLength(1);
-      expect(h.badge()).toBe("#12 pull request open");
-      expect(h.mounts).toBe(1);
-    });
-  }),
-);
-
 it.effect("keeps a shared visible reader polling while its sidebar reader is hidden", () =>
   Effect.gen(function* () {
     using h = yield* setup();
@@ -304,7 +291,7 @@ it.effect("keeps a shared visible reader polling while its sidebar reader is hid
   }),
 );
 
-it.effect.each(["inactive", "background"])("releases sidebar demand while the OS is %s", (state) =>
+it.effect.each(["background"])("releases sidebar demand while the OS is %s", (state) =>
   Effect.gen(function* () {
     using h = yield* setup();
     yield* Effect.promise(async () => {
@@ -319,27 +306,6 @@ it.effect.each(["inactive", "background"])("releases sidebar demand while the OS
       expect(h.badge()).toBe("#12 pull request open");
       expect(h.requests.length - before).toBe(1);
       expect(h.mounts).toBe(1);
-    });
-  }),
-);
-
-it.effect("keeps mounted passive state through an Android-style Activity tab switch", () =>
-  Effect.gen(function* () {
-    using h = yield* setup();
-    yield* Effect.promise(async () => {
-      await h.render();
-      const passive = h.passive();
-      await h.render({ activity: "hidden" });
-      await h.advance(10_000);
-      const before = h.requests.length;
-      await h.advance(180_000);
-      expect(h.requests.length - before).toBe(0);
-      h.holdReplies();
-      await h.render();
-      expect(h.badge()).toBe("#12 pull request open");
-      expect(h.passive()).toBe(passive);
-      expect(h.mounts).toBe(1);
-      expect(h.requests.length - before).toBe(1);
     });
   }),
 );

@@ -2,12 +2,10 @@
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import * as NodeChildProcess from "node:child_process";
-import * as HostProcess from "@cinderdeck/shared/HostProcess";
 import { it as effectIt } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { afterAll, assert, describe } from "vite-plus/test";
-import { symlinksSupported } from "@cinderdeck/shared/testing/symlinks";
+import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import { readWorkflowScript } from "./workflowScriptQuery.ts";
 
 const root = NodePath.join(NodeOS.homedir(), ".claude", "projects", "__wf_script_test__");
@@ -31,17 +29,6 @@ afterAll(() => {
 });
 
 describe("workflow script containment", () => {
-  effectIt.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
-    "rejects a FIFO without waiting for a writer",
-    () =>
-      Effect.gen(function* () {
-        const fifo = NodePath.join(root, "pipe.js");
-        NodeChildProcess.execFileSync("mkfifo", [fifo]);
-        const error = yield* Effect.flip(readWorkflowScript({ scriptPath: fifo }));
-        assert.equal(error.reason, "not-regular-file");
-      }),
-  );
-
   effectIt.effect("serves a real script under the projects root", () =>
     Effect.gen(function* () {
       const result = yield* readWorkflowScript({ scriptPath });

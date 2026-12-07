@@ -3,7 +3,7 @@ import {
   OrchestrationV2GetNativeChildWorkError,
   type OrchestrationV2GetNativeChildWorkInput,
   type OrchestrationV2GetNativeChildWorkResult,
-} from "@cinderdeck/contracts";
+} from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
@@ -26,7 +26,7 @@ export class NativeChildWorkQuery extends Context.Service<
       OrchestrationV2GetNativeChildWorkError
     >;
   }
->()("@cinderdeck/server/orchestration-v2/NativeChildWorkQuery") {}
+>()("t3/orchestration-v2/NativeChildWorkQuery") {}
 
 const NO_CHILDREN: OrchestrationV2GetNativeChildWorkResult = { children: [] };
 
@@ -73,12 +73,23 @@ const make = Effect.gen(function* () {
         ["runs", "providerThreads"],
         { runIds: [subagent.runId, ...others.flatMap((other) => other.runId ?? [])] },
       );
+      const { attempts } = yield* threads.getThreadRecords(parentThreadId, ["attempts"], {
+        attemptIds: runs.flatMap((run) => run.activeAttemptId ?? []),
+      });
       const providerThreadOf = (runId: string | null) => {
         const providerThreadId = runs.find((run) => run.id === runId)?.providerThreadId;
         return providerThreads.find((candidate) => candidate.id === providerThreadId);
       };
+      // Rollback moves the provider thread to a fresh session; a batch's records stay where it ran.
+      const sessionOf = (runId: string | null) => {
+        const attemptId = runs.find((run) => run.id === runId)?.activeAttemptId;
+        return (
+          attempts.find((attempt) => attempt.id === attemptId)?.nativeThreadId ??
+          providerThreadOf(runId)?.nativeThreadRef?.nativeId
+        );
+      };
       const providerThread = providerThreadOf(subagent.runId);
-      const rootSessionId = providerThread?.nativeThreadRef?.nativeId;
+      const rootSessionId = sessionOf(subagent.runId);
       if (!rootSessionId || providerThread?.providerInstanceId !== subagent.providerInstanceId) {
         return NO_CHILDREN;
       }
@@ -94,7 +105,7 @@ const make = Effect.gen(function* () {
         // Only batches from the same agent session can share its records.
         siblings: others.flatMap((other) => {
           const id = other.nativeTaskRef?.nativeId;
-          return id && providerThreadOf(other.runId)?.nativeThreadRef?.nativeId === rootSessionId
+          return id && sessionOf(other.runId) === rootSessionId
             ? [{ nativeTaskId: id, title: other.title, prompt: other.prompt }]
             : [];
         }),

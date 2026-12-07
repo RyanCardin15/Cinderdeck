@@ -71,6 +71,41 @@ private final class ComposerContextAccessibilityElement: UIAccessibilityElement 
   }
 }
 
+/// While the editor has focus, a drag that starts in it selects text, so the stack's back gestures
+/// (iOS 26's full-screen one included) wait for this recognizer to fail instead of moving the page.
+private final class ComposerBackGestureBlocker: UIPanGestureRecognizer, UIGestureRecognizerDelegate {
+  private weak var textView: UITextView?
+
+  init(textView: UITextView) {
+    self.textView = textView
+    super.init(target: nil, action: nil)
+    cancelsTouchesInView = false
+    delaysTouchesEnded = false
+    delegate = self
+  }
+
+  override func shouldBeRequiredToFail(by otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+    var responder = textView?.next
+    while let current = responder {
+      if let navigation = current as? UINavigationController {
+        if otherGestureRecognizer === navigation.interactivePopGestureRecognizer { return true }
+        if #available(iOS 26.0, *),
+           otherGestureRecognizer === navigation.interactiveContentPopGestureRecognizer { return true }
+      }
+      responder = current.next
+    }
+    return false
+  }
+
+  func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+    textView?.isFirstResponder == true
+  }
+
+  func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+    true
+  }
+}
+
 private final class ComposerTextView: UITextView {
   private static let pastedImageDirectoryName = "t3-composer-paste"
   private static let stalePastedImageAge: TimeInterval = 60 * 60
@@ -86,6 +121,8 @@ private final class ComposerTextView: UITextView {
   ])
 
   var onPasteImages: (([String]) -> Void)?
+  /// Change in how many pasted images are still loading: +n when a paste is accepted, -n once it settles.
+  var onPasteImagesPending: ((Int) -> Void)?
   var onPasteContext: (([String: String]) -> Void)?
   var onPasteText: ((String, NSRange) -> Void)?
   var clipboardFragment = ""
@@ -229,7 +266,7 @@ private final class ComposerTextView: UITextView {
       return
     }
     let pasteboard = UIPasteboard.general
-    let context = CinderdeckComposerClipboard.read()
+    let context = T3ComposerClipboard.read()
     if !context["fragment", default: ""].isEmpty || context["html", default: ""].contains("data-t3-context-fragment=") {
       onPasteContext?(context)
       return
@@ -258,7 +295,7 @@ private final class ComposerTextView: UITextView {
     }
     // read() sees only the first item; native paste keeps every item of a longer pasteboard.
     if !bypassTextPasteInterception, pasteboard.numberOfItems == 1,
-       CinderdeckComposerClipboard.hasThreadLink(context["text", default: ""]) {
+       T3ComposerClipboard.hasThreadLink(context["text", default: ""]) {
       onPasteContext?(context)
       return
     }
@@ -308,6 +345,8 @@ private final class ComposerTextView: UITextView {
   }
 
   func loadImages(from providers: [NSItemProvider]) {
+    guard !providers.isEmpty else { return }
+    onPasteImagesPending?(providers.count)
     let group = DispatchGroup()
     let lock = NSLock()
     var images = [(data: Data, fileExtension: String)?](repeating: nil, count: providers.count)
@@ -325,10 +364,11 @@ private final class ComposerTextView: UITextView {
           store((object as? UIImage)?.pngData().map { ($0, "png") })
         }
       }
-      // Decoding a GIF to UIImage keeps only its first frame, so pass its bytes through.
-      if provider.hasItemConformingToTypeIdentifier(UTType.gif.identifier) {
-        _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.gif.identifier) { data, _ in
-          if let data { store((data, "gif")) } else { loadPNG() }
+      // Re-encoding a photo as PNG inflates it several times and keeps only a GIF's first frame,
+      // so pass the provider's own encoding through when it is one the attachment path reads.
+      if let original = Self.passthroughImageType(of: provider) {
+        _ = provider.loadDataRepresentation(forTypeIdentifier: original.type.identifier) { data, _ in
+          if let data { store((data, original.fileExtension)) } else { loadPNG() }
         }
       } else {
         loadPNG()
@@ -336,7 +376,11 @@ private final class ComposerTextView: UITextView {
     }
 
     group.notify(queue: .main) { [weak self] in
-      guard let self, !self.isReadOnly else {
+      guard let self else {
+        return
+      }
+      defer { self.onPasteImagesPending?(-providers.count) }
+      guard !self.isReadOnly else {
         return
       }
       let urls = images.compactMap { $0 }.compactMap {
@@ -352,7 +396,7 @@ private final class ComposerTextView: UITextView {
     guard selectedRange.length > 0 else {
       return super.copy(sender)
     }
-    CinderdeckComposerClipboard.write(text: serializedText(in: selectedRange), fragment: clipboardFragment)
+    T3ComposerClipboard.write(text: serializedText(in: selectedRange), fragment: clipboardFragment)
   }
 
   override func cut(_ sender: Any?) {
@@ -416,6 +460,23 @@ private final class ComposerTextView: UITextView {
       }
     }
     return sourceOffset
+  }
+
+  private static let passthroughImageTypes: [(type: UTType, fileExtension: String)] = [
+    (.gif, "gif"), (.jpeg, "jpg"), (.heic, "heic"), (.png, "png"), (.webP, "webp"),
+  ]
+
+  /// Providers list representations best first, so the first supported one is the original.
+  private static func passthroughImageType(
+    of provider: NSItemProvider
+  ) -> (type: UTType, fileExtension: String)? {
+    for identifier in provider.registeredTypeIdentifiers {
+      guard let registered = UTType(identifier) else { continue }
+      if let match = passthroughImageTypes.first(where: { registered.conforms(to: $0.type) }) {
+        return match
+      }
+    }
+    return nil
   }
 
   private static func writeTemporaryImage(_ image: UIImage) -> String? {
@@ -507,6 +568,7 @@ public final class T3ComposerEditorView: ExpoView, UITextViewDelegate, UITextDro
   let onComposerBlur = EventDispatcher()
   let onComposerSubmit = EventDispatcher()
   let onComposerPasteImages = EventDispatcher()
+  let onComposerPasteImagesPending = EventDispatcher()
   let onComposerContextPress = EventDispatcher()
   let onComposerPasteContext = EventDispatcher()
   let onComposerPasteText = EventDispatcher()
@@ -522,7 +584,8 @@ public final class T3ComposerEditorView: ExpoView, UITextViewDelegate, UITextDro
     textView.backgroundColor = .clear
     textView.textContainerInset = .zero
     textView.textContainer.lineFragmentPadding = 0
-    textView.keyboardDismissMode = .interactive
+    // Scrolling a long draft must not drag the keyboard away; the feed above owns that gesture.
+    textView.keyboardDismissMode = .none
     textView.alwaysBounceVertical = false
     textView.showsVerticalScrollIndicator = true
     textView.adjustsFontForContentSizeCategory = true
@@ -536,6 +599,9 @@ public final class T3ComposerEditorView: ExpoView, UITextViewDelegate, UITextDro
     }
     textView.onPasteImages = { [weak self] urls in
       self?.onComposerPasteImages(["uris": urls])
+    }
+    textView.onPasteImagesPending = { [weak self] delta in
+      self?.onComposerPasteImagesPending(["delta": delta])
     }
     textView.onPasteContext = { [weak self] context in
       guard let self else { return }
@@ -569,6 +635,7 @@ public final class T3ComposerEditorView: ExpoView, UITextViewDelegate, UITextDro
     contextTap.cancelsTouchesInView = false
     contextTap.delegate = self
     textView.addGestureRecognizer(contextTap)
+    textView.addGestureRecognizer(ComposerBackGestureBlocker(textView: textView))
     addSubview(textView)
 
     placeholderLabel.numberOfLines = 0
@@ -1036,7 +1103,7 @@ public final class T3ComposerEditorView: ExpoView, UITextViewDelegate, UITextDro
   private func makeAttachmentString(_ token: ComposerTokenPayload) -> NSAttributedString {
     let color = token.accent.flatMap { UIColor(composerHex: $0) }
       ?? UIColor(composerHex: theme.text) ?? .label
-    let chipFont = UIFont(name: "DMSans-Medium", size: fontSize)
+    let chipFont = (fontFamily.hasPrefix("DMSans") ? UIFont(name: "DMSans-Medium", size: fontSize) : nil)
       ?? UIFont.systemFont(ofSize: fontSize, weight: .medium)
     let icon = token.iconUri.flatMap(iconImage(for:)).map {
       token.tintsIcon == true ? Self.tinted($0, color: color) : $0

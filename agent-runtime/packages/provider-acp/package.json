@@ -1,5 +1,5 @@
 {
-  "name": "@cinderdeck/provider-acp",
+  "name": "@t3tools/provider-acp",
   "private": true,
   "type": "module",
   "exports": {
@@ -18,6 +18,10 @@
     "./server/clientTerminals": {
       "types": "./src/server/clientTerminals.ts",
       "import": "./src/server/clientTerminals.ts"
+    },
+    "./server/elicitationForm": {
+      "types": "./src/server/elicitationForm.ts",
+      "import": "./src/server/elicitationForm.ts"
     },
     "./server/mcpOverAcpBridge": {
       "types": "./src/server/mcpOverAcpBridge.ts",
@@ -45,9 +49,9 @@
     "test": "vp test run --config ../../vite.config.ts --dir ."
   },
   "dependencies": {
-    "@cinderdeck/contracts": "workspace:*",
-    "@cinderdeck/provider-core": "workspace:*",
-    "@cinderdeck/shared": "workspace:*",
+    "@t3tools/contracts": "workspace:*",
+    "@t3tools/provider-core": "workspace:*",
+    "@t3tools/shared": "workspace:*",
     "diff": "8.0.3",
     "effect": "catalog:"
   },

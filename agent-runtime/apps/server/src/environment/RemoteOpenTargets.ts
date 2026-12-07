@@ -1,7 +1,7 @@
-import { type RemoteOpenTarget } from "@cinderdeck/contracts";
-import * as HostProcess from "@cinderdeck/shared/HostProcess";
-import * as NetService from "@cinderdeck/shared/Net";
-import { readTailscaleSshEnabled, readTailscaleStatus } from "@cinderdeck/tailscale";
+import { type RemoteOpenTarget } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NetService from "@t3tools/shared/Net";
+import { readTailscaleSshEnabled, readTailscaleStatus } from "@t3tools/tailscale";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -16,8 +16,10 @@ export class RemoteOpenTargets extends Context.Service<
   RemoteOpenTargets,
   {
     readonly resolveTargets: () => Effect.Effect<ReadonlyArray<RemoteOpenTarget>>;
+    /** Waits for an expired value's refresh instead of answering stale. */
+    readonly resolveSettledTargets: () => Effect.Effect<ReadonlyArray<RemoteOpenTarget>>;
   }
->()("@cinderdeck/server/environment/RemoteOpenTargets") {}
+>()("t3/environment/RemoteOpenTargets") {}
 
 /** @public */
 export const make = Effect.gen(function* () {
@@ -90,11 +92,14 @@ export const make = Effect.gen(function* () {
 
   // Advertised on every client connect; probing sshd and tailscaled is slow
   // on a loaded host, so serve the last result while it refreshes.
-  const resolveTargets = yield* makeStaleWhileRevalidate(discoverTargets, TARGETS_CACHE_TTL);
+  const cachedTargets = yield* makeStaleWhileRevalidate(discoverTargets, TARGETS_CACHE_TTL);
 
   return RemoteOpenTargets.of({
     resolveTargets: Effect.fn("RemoteOpenTargets.resolveTargets")(function () {
-      return resolveTargets;
+      return cachedTargets.read;
+    }),
+    resolveSettledTargets: Effect.fn("RemoteOpenTargets.resolveSettledTargets")(function () {
+      return cachedTargets.settled;
     }),
   });
 });

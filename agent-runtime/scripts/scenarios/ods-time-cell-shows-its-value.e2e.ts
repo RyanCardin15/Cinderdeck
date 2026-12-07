@@ -1,6 +1,6 @@
 import { expect } from "e2e";
 
-import { test, WEB } from "./cinderdeck.ts";
+import { test, WEB } from "./t3.ts";
 
 // A valid ODS whose only cell is typed time with no optional <text:p> display paragraph.
 const TIME_ONLY_ODS =
@@ -9,12 +9,12 @@ const TIME_ONLY_ODS =
 test(
   "An ODS time cell without a display paragraph shows its value",
   WEB,
-  async ({ cinderdeck, app, screen }) => {
-    const project = await cinderdeck.project("demo", {
+  async ({ t3, app, screen }) => {
+    const project = await t3.project("demo", {
       "shifts.ods": Buffer.from(TIME_ONLY_ODS, "base64"),
     });
-    const thread = await cinderdeck.thread({ project, title: "Shifts", messages: ["Start"] });
-    await cinderdeck.open(thread);
+    const thread = await t3.thread({ project, title: "Shifts", messages: ["Start"] });
+    await t3.open(thread);
 
     await screen.getByRole("button", "Toggle right panel").tap();
     await screen.getByRole("button", "Files F").tap();

@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "repository": "https://github.com/pingdotgg/t3code.git",
+  "branch": "main",
+  "commit": "cc1a7212f845ec34b59fb3e75982f233718cce4e",
+  "excludedPaths": [
+    ".github",
+    ".repos",
+    "apps/marketing",
+    "apps/docs",
+    "infra",
+    "packaging"
+  ]
+}

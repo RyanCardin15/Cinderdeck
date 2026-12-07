@@ -37,27 +37,6 @@ describe("tailscale endpoint provider", () => {
     }).pipe(Effect.provide(layerUnusedTailscaleExternalServices)),
   );
 
-  it.effect("keeps native Tailscale interfaces with missing, malformed, or stale status", () =>
-    Effect.gen(function* () {
-      for (const interfaceName of ["tailscale0", "Tailscale"]) {
-        for (const statusJson of [null, "not-json", `{"Self":{"TailscaleIPs":[]}}`]) {
-          const endpoints = yield* resolveTailscaleAdvertisedEndpoints({
-            port: 3773,
-            networkInterfaces: {
-              pvpnksintrf1: protonAndTailscaleInterfaces.pvpnksintrf1,
-              [interfaceName]: protonAndTailscaleInterfaces.tailscale0,
-            },
-            statusJson,
-          });
-          assert.deepEqual(
-            endpoints.map((endpoint) => endpoint.httpBaseUrl),
-            ["http://100.74.126.34:3773/"],
-          );
-        }
-      }
-    }).pipe(Effect.provide(layerUnusedTailscaleExternalServices)),
-  );
-
   it.effect(
     "recognizes a macOS Tailscale tunnel by its IPv6 address when status is unavailable",
     () =>
@@ -101,7 +80,7 @@ describe("tailscale endpoint provider", () => {
                       new URL(request.url).hostname === "127.0.0.1"
                         ? "desktop-backend"
                         : servedEnvironmentId,
-                    label: "Cinderdeck server",
+                    label: "T3 server",
                     platform: { os: "linux", arch: "x64" },
                     serverVersion: "0.1.9",
                     capabilities: { repositoryIdentity: true },

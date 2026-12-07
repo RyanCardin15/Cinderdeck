@@ -1,9 +1,8 @@
 import {
   AuthOrchestrationOperateScope,
-  AuthProvidersManageScope,
   EnvironmentId,
   type AuthSessionState,
-} from "@cinderdeck/contracts";
+} from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
@@ -21,7 +20,7 @@ vi.mock("@effect/atom-react", async () => {
   };
 });
 vi.mock("../connection/runtime", () => ({ connectionAtomRuntime: {} }));
-vi.mock("@cinderdeck/client-runtime/state/session", () => ({
+vi.mock("@t3tools/client-runtime/state/session", () => ({
   createEnvironmentSessionAtoms: () => ({
     sessionStateAtom: Atom.family((_id: EnvironmentId) =>
       Atom.make(AsyncResult.initial<AuthSessionState, Error>()).pipe(Atom.keepAlive),
@@ -112,26 +111,4 @@ it("uses exact new-server permissions and keeps old-server grants usable", () =>
   expect(readEnvironmentScope(primary, AuthOrchestrationOperateScope)).toBe(true);
   appAtomRegistry.set(source(primary), AsyncResult.success(session(true)));
   expect(useEnvironmentScope(primary, AuthOrchestrationOperateScope)).toBe(true);
-});
-
-it("limits provider accounts to environments granting provider management", () => {
-  const environments = [{ environmentId: primary }, { environmentId: secondary }];
-  const permitted = () => useEnvironmentsWithScope(environments, AuthProvidersManageScope);
-  appAtomRegistry.set(
-    source(primary),
-    AsyncResult.success({ ...session(true), permissions: [AuthOrchestrationOperateScope] }),
-  );
-  expect(permitted()).toEqual(new Set());
-  appAtomRegistry.set(
-    source(secondary),
-    AsyncResult.success({ ...session(false), permissions: [AuthProvidersManageScope] }),
-  );
-  expect(permitted()).toEqual(new Set([secondary]));
-  appAtomRegistry.set(source(primary), AsyncResult.success(session(true)));
-  expect(permitted()).toEqual(new Set([primary, secondary]));
-  appAtomRegistry.set(
-    source(secondary),
-    AsyncResult.success({ ...session(true), scopes: [AuthProvidersManageScope], permissions: [] }),
-  );
-  expect(permitted()).toEqual(new Set([primary]));
 });

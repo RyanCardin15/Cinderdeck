@@ -15,6 +15,20 @@ import {
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
 import { ExecutionEnvironmentDescriptor } from "./environment.ts";
+import {
+  RelayApproveHostRequestPayload,
+  RelayHostRequest,
+  RelayHostRequestConflictError,
+  RelayHostRequestHostView,
+  RelayHostRequestInvalidError,
+  RelayHostRequestNotFoundError,
+  RelayHostRequestParams,
+  RelayHostRequestProofRequest,
+  RelayHostRequestRateLimitedError,
+  RelayListHostRequestsResponse,
+} from "./relayHostRequests.ts";
+
+export * from "./relayHostRequests.ts";
 
 export const RelayAgentAwarenessPlatform = Schema.Literals(["ios", "android"]);
 export type RelayAgentAwarenessPlatform = typeof RelayAgentAwarenessPlatform.Type;
@@ -330,7 +344,7 @@ export const RelayEnvironmentLinkRequest = Schema.Struct({
   notificationsEnabled: Schema.Boolean,
   liveActivitiesEnabled: Schema.Boolean,
   managedTunnelsEnabled: Schema.Boolean,
-}).annotate({ description: "Links an authenticated cloud user to a Cinderdeck environment." });
+}).annotate({ description: "Links an authenticated cloud user to a T3 environment." });
 export type RelayEnvironmentLinkRequest = typeof RelayEnvironmentLinkRequest.Type;
 
 export const RelayEnvironmentLinkResponse = Schema.Struct({
@@ -352,6 +366,7 @@ export const RelayEnvironmentLinkProofInvalidReason = Schema.Literals([
   "challenge_invalid",
   "origin_not_allowed",
   "endpoint_not_secure",
+  "environment_key_mismatch",
 ]);
 export type RelayEnvironmentLinkProofInvalidReason =
   typeof RelayEnvironmentLinkProofInvalidReason.Type;
@@ -381,7 +396,7 @@ export type RelayEnvironmentEndpointUnavailableReason =
 /**
  * Which part of the path from the relay to the environment failed. `tunnel_down`
  * means Cloudflare has no live connector for the tunnel; `origin_unreachable`
- * means the tunnel answered but Cinderdeck behind it did not. Optional on the wire
+ * means the tunnel answered but T3 Code behind it did not. Optional on the wire
  * so old relays and old clients keep working.
  */
 export const RelayEnvironmentEndpointFailure = Schema.Literals([
@@ -618,6 +633,10 @@ export const RelayProtectedError = Schema.Union([
   RelayEnvironmentLinkLimitExceededError,
   RelayAgentActivityPublishProofExpiredError,
   RelayAgentActivityPublishProofInvalidError,
+  RelayHostRequestInvalidError,
+  RelayHostRequestNotFoundError,
+  RelayHostRequestConflictError,
+  RelayHostRequestRateLimitedError,
   RelayInternalError,
 ]);
 export type RelayProtectedError = typeof RelayProtectedError.Type;
@@ -631,6 +650,15 @@ const RelayEnvironmentLinkErrors = [
   RelayEnvironmentLinkUnavailableError,
   RelayEnvironmentLinkLimitExceededError,
   RelayEnvironmentLinkFailedError,
+  RelayInternalError,
+] as const;
+
+const RelayHostRequestErrors = [
+  RelayAuthInvalidError,
+  RelayHostRequestInvalidError,
+  RelayHostRequestNotFoundError,
+  RelayHostRequestConflictError,
+  RelayHostRequestRateLimitedError,
   RelayInternalError,
 ] as const;
 
@@ -657,7 +685,7 @@ export class RelayClientPrincipal extends Context.Service<
     readonly proofKeyThumbprint?: string;
     readonly dpopScopes?: ReadonlyArray<RelayDpopAccessTokenScope>;
   }
->()("@cinderdeck/contracts/relay/RelayClientPrincipal") {}
+>()("@t3tools/contracts/relay/RelayClientPrincipal") {}
 
 export class RelayEnvironmentPrincipal extends Context.Service<
   RelayEnvironmentPrincipal,
@@ -665,12 +693,12 @@ export class RelayEnvironmentPrincipal extends Context.Service<
     readonly environmentId: string;
     readonly environmentPublicKey: string;
   }
->()("@cinderdeck/contracts/relay/RelayEnvironmentPrincipal") {}
+>()("@t3tools/contracts/relay/RelayEnvironmentPrincipal") {}
 
 const RelayClientBearerAuthorization = HttpApiSecurity.http({ scheme: "bearer" }).pipe(
   HttpApiSecurity.annotate(
     OpenApi.Description,
-    "Clerk session or OAuth bearer token for the signed-in Cinderdeck Connect user.",
+    "Clerk session or OAuth bearer token for the signed-in T3 Connect user.",
   ),
 );
 
@@ -968,7 +996,7 @@ export type RelayT3ChatPlan = typeof RelayT3ChatPlan.Type;
 
 export const DEFAULT_MANAGED_TUNNEL_LIMIT = 3;
 
-// A linked paid Cinderdeck Chat plan raises the default managed tunnel cap.
+// A linked paid T3 Chat plan raises the default managed tunnel cap.
 export const T3CHAT_PLAN_TUNNEL_LIMITS = { pro: 10, premier: 100 } as const;
 
 export const RelayT3ChatLink = Schema.Struct({
@@ -978,10 +1006,10 @@ export const RelayT3ChatLink = Schema.Struct({
 export type RelayT3ChatLink = typeof RelayT3ChatLink.Type;
 
 export const RelayT3ChatLinkResponse = Schema.Struct({
-  // False when this relay has no Cinderdeck Chat secret, so clients hide the feature.
+  // False when this relay has no T3 Chat secret, so clients hide the feature.
   available: Schema.Boolean,
   link: Schema.NullOr(RelayT3ChatLink),
-  // A manual cap that replaces the plan's; Cinderdeck Chat upgrades do not raise it.
+  // A manual cap that replaces the plan's; T3 Chat upgrades do not raise it.
   maxTunnelsOverride: Schema.optionalKey(Schema.Number),
 });
 export type RelayT3ChatLinkResponse = typeof RelayT3ChatLinkResponse.Type;
@@ -1135,21 +1163,42 @@ const RelayClientGroup = HttpApiGroup.make("client")
         OpenApi.Description,
         "Deletes the provisioned Cloudflare tunnel while keeping the environment link and its hostname reservation, so a later link re-provisions the tunnel under the same URL. Environments call this when they shut down; Cloudflare bills per provisioned tunnel, so idle tunnels should not outlive their environment.",
       ),
+    HttpApiEndpoint.get("listHostRequests", "/v1/client/host-requests", {
+      headers: RelayBearerRequestHeaders,
+      success: RelayListHostRequestsResponse,
+      error: RelayHostRequestErrors,
+    }).annotate(
+      OpenApi.Summary,
+      "List live pending and approved machines asking to join this account",
+    ),
+    HttpApiEndpoint.post("approveHostRequest", "/v1/client/host-requests/:requestId/approve", {
+      headers: RelayBearerRequestHeaders,
+      params: RelayHostRequestParams,
+      payload: RelayApproveHostRequestPayload,
+      success: RelayHostRequest,
+      error: RelayHostRequestErrors,
+    }).annotate(OpenApi.Summary, "Approve a host request for this exact host key"),
+    HttpApiEndpoint.post("rejectHostRequest", "/v1/client/host-requests/:requestId/reject", {
+      headers: RelayBearerRequestHeaders,
+      params: RelayHostRequestParams,
+      success: RelayHostRequest,
+      error: RelayHostRequestErrors,
+    }).annotate(OpenApi.Summary, "Reject a host request"),
     HttpApiEndpoint.get("getT3ChatLink", "/v1/client/t3chat-link", {
       headers: RelayBearerRequestHeaders,
       success: RelayT3ChatLinkResponse,
       error: RelayAuthAndInternalErrors,
-    }).annotate(OpenApi.Summary, "Get the linked Cinderdeck Chat account"),
+    }).annotate(OpenApi.Summary, "Get the linked T3 Chat account"),
     HttpApiEndpoint.post("createT3ChatLinkRequest", "/v1/client/t3chat-link-requests", {
       headers: RelayBearerRequestHeaders,
       success: RelayT3ChatLinkRequestResponse,
       error: RelayAuthAndInternalErrors,
-    }).annotate(OpenApi.Summary, "Start linking a Cinderdeck Chat account"),
+    }).annotate(OpenApi.Summary, "Start linking a T3 Chat account"),
     HttpApiEndpoint.delete("unlinkT3Chat", "/v1/client/t3chat-link", {
       headers: RelayBearerRequestHeaders,
       success: RelayOkResponse,
       error: RelayAuthAndInternalErrors,
-    }).annotate(OpenApi.Summary, "Unlink the Cinderdeck Chat account"),
+    }).annotate(OpenApi.Summary, "Unlink the T3 Chat account"),
   )
   .annotate(OpenApi.Description, "Cloud-user environment links and registered devices.")
   .middleware(RelayClientAuth);
@@ -1262,6 +1311,19 @@ const RelayServerGroup = HttpApiGroup.make("server")
         error: RelayAuthAndInternalErrors,
       },
     ).annotate(OpenApi.Summary, "Update an environment's link preferences"),
+    HttpApiEndpoint.post(
+      "updateLiveActivityPreference",
+      "/v1/environments/:environmentId/live-activity-preference",
+      {
+        params: Schema.Struct({ environmentId: EnvironmentId }),
+        payload: Schema.Struct({
+          cloudUserId: Schema.String,
+          liveActivitiesEnabled: Schema.Boolean,
+        }),
+        success: RelayOkResponse,
+        error: RelayAuthAndInternalErrors,
+      },
+    ),
     HttpApiEndpoint.post("wakeHeldHooks", "/v1/environments/:environmentId/hooks/wake", {
       params: Schema.Struct({ environmentId: EnvironmentId }),
       success: RelayWakeHeldHooksResponse,
@@ -1273,6 +1335,42 @@ const RelayServerGroup = HttpApiGroup.make("server")
   )
   .annotate(OpenApi.Description, "Environment-authenticated activity publication.")
   .middleware(RelayEnvironmentAuth);
+
+/** Capabilities come from the approved request, so the host cannot widen them here. */
+export const RelayHostRequestLinkRequest = Schema.Struct({ proof: RelayEnvironmentLinkProof });
+export type RelayHostRequestLinkRequest = typeof RelayHostRequestLinkRequest.Type;
+
+// No account credential: each call is authenticated by a proof signed with the host's own key.
+const RelayHostEnrollmentGroup = HttpApiGroup.make("hostEnrollment")
+  .add(
+    HttpApiEndpoint.post("createHostRequest", "/v1/host-requests", {
+      payload: RelayHostRequestProofRequest,
+      success: RelayHostRequestHostView,
+      error: RelayHostRequestErrors,
+    }).annotate(OpenApi.Summary, "Ask to add this machine to an account"),
+    HttpApiEndpoint.post("pollHostRequest", "/v1/host-requests/:requestId/poll", {
+      params: RelayHostRequestParams,
+      payload: RelayHostRequestProofRequest,
+      success: RelayHostRequestHostView,
+      error: RelayHostRequestErrors,
+    }).annotate(OpenApi.Summary, "Check a host request"),
+    HttpApiEndpoint.post("cancelHostRequest", "/v1/host-requests/:requestId/cancel", {
+      params: RelayHostRequestParams,
+      payload: RelayHostRequestProofRequest,
+      success: RelayHostRequestHostView,
+      error: RelayHostRequestErrors,
+    }).annotate(OpenApi.Summary, "Cancel a host request"),
+    HttpApiEndpoint.post("linkHostRequest", "/v1/host-requests/:requestId/link", {
+      params: RelayHostRequestParams,
+      payload: RelayHostRequestLinkRequest,
+      success: RelayEnvironmentLinkResponse,
+      error: [...RelayEnvironmentLinkErrors, ...RelayHostRequestErrors],
+    }).annotate(
+      OpenApi.Summary,
+      "Claim an approval once and link the machine to the approving account",
+    ),
+  )
+  .annotate(OpenApi.Description, "Host enrollment without an account credential on the host.");
 
 // Path token authenticates; forward raw bytes for signature verification.
 // endpointKey is the managed endpoint hash, not the account-linkable environment id.
@@ -1308,6 +1406,11 @@ const RelayMobileTelemetryGroup = HttpApiGroup.make("mobileTelemetry")
   )
   .annotate(OpenApi.Description, "Receive mobile app telemetry from expo-observe.");
 
+// Clerk signs with Svix headers; the handler reads raw bytes to verify the signature.
+const RelayAccountWebhooksGroup = HttpApiGroup.make("accountWebhooks")
+  .add(HttpApiEndpoint.post("clerk", "/v1/webhooks/clerk"))
+  .annotate(OpenApi.Description, "Receive Clerk account lifecycle events.");
+
 export const RelayApi = HttpApi.make("RelayApi")
   .add(
     RelayHealthGroup,
@@ -1317,13 +1420,15 @@ export const RelayApi = HttpApi.make("RelayApi")
     RelayTokenGroup,
     RelayDpopClientGroup,
     RelayServerGroup,
+    RelayHostEnrollmentGroup,
     RelayHooksGroup,
     RelayMobileTelemetryGroup,
+    RelayAccountWebhooksGroup,
   )
-  .annotate(OpenApi.Title, "Cinderdeck Relay API")
+  .annotate(OpenApi.Title, "T3 Code Relay API")
   .annotate(OpenApi.Version, "1.0.0")
   .annotate(
     OpenApi.Description,
-    "Control-plane API for linking Cinderdeck environments, connecting authorized clients, and publishing agent activity.",
+    "Control-plane API for linking T3 environments, connecting authorized clients, and publishing agent activity.",
   );
 export type RelayApi = typeof RelayApi;

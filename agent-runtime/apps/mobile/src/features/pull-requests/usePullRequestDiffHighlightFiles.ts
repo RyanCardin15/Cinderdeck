@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { EnvironmentId } from "@cinderdeck/contracts";
+import { EnvironmentId } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 
 import { environmentCatalog } from "../../connection/catalog";

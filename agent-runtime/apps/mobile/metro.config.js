@@ -32,9 +32,9 @@ config.resolver = {
   ],
   extraNodeModules: {
     ...config.resolver?.extraNodeModules,
-    "@cinderdeck/mobile-third-party-licenses": generatedLicenseModuleRoot,
-    "@cinderdeck/mobile-device-stream": generatedDeviceStreamRoot,
-    "@cinderdeck/mobile-preview-stream": generatedPreviewStreamRoot,
+    "@t3tools/mobile-third-party-licenses": generatedLicenseModuleRoot,
+    "@t3tools/mobile-device-stream": generatedDeviceStreamRoot,
+    "@t3tools/mobile-preview-stream": generatedPreviewStreamRoot,
   },
 };
 

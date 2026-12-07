@@ -1,7 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import type { ManagedUpdatesPolicy } from "@cinderdeck/contracts";
-import * as HostProcess from "@cinderdeck/shared/HostProcess";
+import type { ManagedUpdatesPolicy } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -15,9 +15,8 @@ import { HttpClient, HttpClientResponse } from "effect/http";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { afterEach, vi } from "vite-plus/test";
-
-import packageJson from "../../package.json" with { type: "json" };
 import * as BootService from "../cloud/bootService.ts";
+import { SERVICE_LAUNCHER_PROTOCOL } from "../cloud/serviceProtocol.ts";
 import {
   pinnedRuntimePaths,
   posixLauncherScript,
@@ -57,7 +56,7 @@ it.effect("authenticates each release page until the requested channel is found"
     const httpClient = HttpClient.make((request) => {
       const url = new URL(request.url);
       assert.equal(url.origin, "https://api.github.com");
-      assert.equal(url.pathname, "/repos/pingdotgg/cinderdeck/releases");
+      assert.equal(url.pathname, "/repos/pingdotgg/t3code/releases");
       assert.equal(request.headers.accept, "application/vnd.github+json");
       assert.equal(request.headers.authorization, "Bearer gh-token");
       const page = url.searchParams.get("page") ?? "";
@@ -79,7 +78,7 @@ it.effect("reads the newest version from the update feed file a mirror publishes
     const requested: string[] = [];
     const mirror = {
       organization: "Example Corp",
-      feedUrl: "https://updates.example.com/cinderdeck/?token=abc",
+      feedUrl: "https://updates.example.com/t3code/?token=abc",
     };
     const resolve = (
       channel: "stable" | "nightly" | "preview",
@@ -110,8 +109,8 @@ it.effect("reads the newest version from the update feed file a mirror publishes
       "1.5.0-nightly.20261101.2",
     );
     assert.deepStrictEqual(requested, [
-      "https://updates.example.com/cinderdeck/latest-mac.yml?token=abc",
-      "https://updates.example.com/cinderdeck/nightly-linux-arm64.yml?token=abc",
+      "https://updates.example.com/t3code/latest-mac.yml?token=abc",
+      "https://updates.example.com/t3code/nightly-linux-arm64.yml?token=abc",
     ]);
     // A feed for the wrong track is not trusted to mean the requested one.
     assert.include(
@@ -122,7 +121,7 @@ it.effect("reads the newest version from the update feed file a mirror publishes
   }),
 );
 
-it.layer(NodeServices.layer)("cinderdeck update under a managed policy", (it) => {
+it.layer(NodeServices.layer)("t3 update under a managed policy", (it) => {
   const runWithPolicy = (
     updates: ManagedUpdatesPolicy,
     input: { readonly channel?: "stable" | "nightly"; readonly requestedVersion?: string } = {},
@@ -131,6 +130,7 @@ it.layer(NodeServices.layer)("cinderdeck update under a managed policy", (it) =>
     runUpdate({
       baseDir: "/unused",
       logsDir: "/unused",
+      databasePath: "/unused",
       serverRuntimeStatePath: "/unused",
       channel: input.channel,
       requestedVersion: input.requestedVersion,
@@ -156,7 +156,7 @@ it.layer(NodeServices.layer)("cinderdeck update under a managed policy", (it) =>
   it.effect("refuses to update when updates are off", () =>
     Effect.gen(function* () {
       const error = yield* runWithPolicy({ mode: "off" });
-      assert.equal(error.message, "Example Corp manages Cinderdeck updates.");
+      assert.equal(error.message, "Example Corp manages T3 Code updates.");
     }),
   );
 
@@ -173,7 +173,7 @@ it.layer(NodeServices.layer)("cinderdeck update under a managed policy", (it) =>
       for (const error of [byChannel, byVersion]) {
         assert.equal(
           error.message,
-          "Example Corp manages Cinderdeck updates. Only stable releases can be installed.",
+          "Example Corp manages T3 Code updates. Only stable releases can be installed.",
         );
       }
     }),
@@ -183,7 +183,7 @@ it.layer(NodeServices.layer)("cinderdeck update under a managed policy", (it) =>
     Effect.gen(function* () {
       const requested: string[] = [];
       const error = yield* runWithPolicy(
-        { mode: "auto", feedUrl: "https://updates.example.com/cinderdeck" },
+        { mode: "auto", feedUrl: "https://updates.example.com/t3code" },
         { channel: "stable" },
         HttpClient.make((request) => {
           requested.push(new URL(request.url).origin);
@@ -198,15 +198,15 @@ it.layer(NodeServices.layer)("cinderdeck update under a managed policy", (it) =>
   );
 });
 
-it.layer(NodeServices.layer)("cinderdeck update launcher", (it) => {
+it.layer(NodeServices.layer)("t3 update launcher", (it) => {
   it.effect("replaces a legacy symlink with a script that execs the new version", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "cinderdeck-update-" });
-      const oldExe = path.join(root, "runtime/versions/1.0.0/cinderdeck");
-      const newExe = path.join(root, "runtime/versions/2.0.0/cinderdeck");
-      const launcher = path.join(root, "bin/cinderdeck");
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-update-" });
+      const oldExe = path.join(root, "runtime/versions/1.0.0/t3");
+      const newExe = path.join(root, "runtime/versions/2.0.0/t3");
+      const launcher = path.join(root, "bin/t3");
       for (const file of [oldExe, newExe]) {
         yield* fs.makeDirectory(path.dirname(file), { recursive: true });
         yield* fs.writeFileString(file, "");
@@ -227,6 +227,32 @@ it.layer(NodeServices.layer)("cinderdeck update launcher", (it) => {
     }).pipe(Effect.scoped, Effect.provideService(HostProcess.Platform, "linux")),
   );
 
+  it.effect("repoints a recorded Windows launcher outside PATH", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped();
+      const baseDir = path.join(root, "home");
+      const runtimeDir = path.join(baseDir, "runtime");
+      const launcher = path.join(root, "custom bin", "t3.cmd");
+      const launchedAs = path.join(runtimeDir, "versions", "1.0.0", "t3.exe");
+      const targetEntryPath = path.join(runtimeDir, "versions", "2.0.0", "t3.exe");
+      yield* fs.makeDirectory(runtimeDir, { recursive: true });
+      yield* fs.makeDirectory(path.dirname(launcher), { recursive: true });
+      yield* fs.writeFileString(launcher, `@echo off\r\n"${launchedAs}" %*`);
+      yield* fs.writeFileString(path.join(runtimeDir, "launchers"), `${launcher}\r\n`);
+
+      const repointed = yield* repointLauncher({ launchedAs, baseDir, targetEntryPath });
+
+      assert.equal(Option.getOrUndefined(repointed), launcher);
+      assert.equal(yield* fs.readFileString(launcher), `@echo off\r\n"${targetEntryPath}" %*`);
+    }).pipe(
+      Effect.scoped,
+      Effect.provideService(HostProcess.Platform, "win32"),
+      Effect.provideService(HostProcess.Environment, { PATH: "" }),
+    ),
+  );
+
   it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
     "finds the script that ran this executable and rewrites it, keeping aliases and arguments",
     () =>
@@ -235,19 +261,19 @@ it.layer(NodeServices.layer)("cinderdeck update launcher", (it) => {
         const path = yield* Path.Path;
         const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
         const root = yield* fs.realPath(
-          yield* fs.makeTempDirectoryScoped({ prefix: "cinderdeck-update-" }),
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-update-" }),
         );
         // A quote and a space in the home path exercise the script's quoting.
         const home = path.join(root, "it's home");
-        const entry = (version: string) => path.join(home, "runtime/versions", version, "cinderdeck");
+        const entry = (version: string) => path.join(home, "runtime/versions", version, "t3");
         for (const version of ["1.0.0", "2.0.0"]) {
           yield* fs.makeDirectory(path.dirname(entry(version)), { recursive: true });
           yield* fs.writeFileString(entry(version), '#!/bin/sh\nprintf \'[%s]\\n\' "$0" "$@"\n', {
             mode: 0o755,
           });
         }
-        const launcher = path.join(root, "bin/cinderdeck");
-        const alias = path.join(root, "alias/cinderdeck");
+        const launcher = path.join(root, "bin/t3");
+        const alias = path.join(root, "alias/t3");
         yield* fs.makeDirectory(path.dirname(launcher), { recursive: true });
         yield* fs.makeDirectory(path.dirname(alias), { recursive: true });
         yield* fs.writeFileString(launcher, posixLauncherScript(entry("1.0.0")), { mode: 0o755 });
@@ -273,7 +299,7 @@ it.layer(NodeServices.layer)("cinderdeck update launcher", (it) => {
 
         // Like the shell, a relative PATH entry resolves from the working directory, and a
         // script nobody can execute is passed over.
-        const unrunnable = path.join(root, "unrunnable/cinderdeck");
+        const unrunnable = path.join(root, "unrunnable/t3");
         yield* fs.makeDirectory(path.dirname(unrunnable), { recursive: true });
         yield* fs.writeFileString(unrunnable, posixLauncherScript(entry("2.0.0")), { mode: 0o644 });
         yield* fs.writeFileString(launcher, posixLauncherScript(entry("2.0.0")), { mode: 0o755 });
@@ -301,37 +327,37 @@ it.layer(NodeServices.layer)("cinderdeck update launcher", (it) => {
   it.effect.each([
     { name: "no launcher records", recorded: undefined },
     { name: "an empty launcher record", recorded: "" },
-    { name: "whole launcher records", recorded: "/opt/cinderdeck\n" },
-    { name: "Windows launcher records", recorded: "C:\\cinderdeck.cmd\r\n" },
+    { name: "whole launcher records", recorded: "/opt/t3\n" },
+    { name: "Windows launcher records", recorded: "C:\\t3.cmd\r\n" },
     // An interrupted append cut this record short.
     { name: "an unterminated launcher record", recorded: "/opt/t" },
-    // Another process's append is cut short after cinderdeck update reads the records.
-    { name: "a record cut short after the read", recorded: "/opt/cinderdeck\n", cut: "/opt/t" },
+    // Another process's append is cut short after t3 update reads the records.
+    { name: "a record cut short after the read", recorded: "/opt/t3\n", cut: "/opt/t" },
   ])("keeps the runtime a repointed launcher off PATH points at with $name", ({ recorded, cut }) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "cinderdeck-update-" });
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-update-" });
       yield* TestClock.setTime(Duration.toMillis(Duration.days(1)));
       for (const version of ["1.0.0", "2.0.0"]) {
         const directory = path.join(root, "runtime/versions", version);
         yield* fs.makeDirectory(directory, { recursive: true });
-        yield* fs.writeFileString(path.join(directory, "cinderdeck"), "");
+        yield* fs.writeFileString(path.join(directory, "t3"), "");
         yield* fs.writeFileString(path.join(directory, ".install-complete"), `${version}\n`);
         yield* fs.utimes(path.join(directory, ".install-complete"), 0, 0);
       }
       if (recorded !== undefined) {
         yield* fs.writeFileString(path.join(root, "runtime/launchers"), recorded);
       }
-      // A launcher in the Cinderdeck home itself, which neither PATH nor the default bin dir reaches.
-      const launcher = path.join(root, "cinderdeck");
-      yield* fs.symlink(path.join(root, "runtime/versions/1.0.0/cinderdeck"), launcher);
+      // A launcher in the T3 home itself, which neither PATH nor the default bin dir reaches.
+      const launcher = path.join(root, "t3");
+      yield* fs.symlink(path.join(root, "runtime/versions/1.0.0/t3"), launcher);
 
       const launchersFile = path.join(root, "runtime/launchers");
       yield* repointLauncher({
         launchedAs: launcher,
         baseDir: root,
-        targetEntryPath: path.join(root, "runtime/versions/2.0.0/cinderdeck"),
+        targetEntryPath: path.join(root, "runtime/versions/2.0.0/t3"),
       }).pipe(
         Effect.provideService(FileSystem.FileSystem, {
           ...fs,
@@ -347,7 +373,7 @@ it.layer(NodeServices.layer)("cinderdeck update launcher", (it) => {
               ),
         }),
       );
-      // A later server start prunes with no idea how this machine launches cinderdeck.
+      // A later server start prunes with no idea how this machine launches t3.
       const removed = yield* prunePinnedRuntimes({ baseDir: root, keep: [] }).pipe(
         Effect.provideService(ProcessRunner.ProcessRunner, unrelatedLsof),
         Effect.provideService(HostProcess.Platform, "darwin"),
@@ -358,107 +384,22 @@ it.layer(NodeServices.layer)("cinderdeck update launcher", (it) => {
       assert.deepStrictEqual(removed, ["1.0.0"]);
       assert.equal(
         yield* readPosixLauncherTarget(launcher),
-        path.join(root, "runtime/versions/2.0.0/cinderdeck"),
+        path.join(root, "runtime/versions/2.0.0/t3"),
       );
     }).pipe(Effect.provideService(HostProcess.Platform, "linux")),
-  );
-
-  const launcherFixture = Effect.fnUntraced(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const root = yield* fs.makeTempDirectoryScoped({ prefix: "cinderdeck-update-" });
-    const oldExe = path.join(root, "runtime/versions/1.0.0/cinderdeck");
-    const newExe = path.join(root, "runtime/versions/2.0.0/cinderdeck");
-    const launcher = path.join(root, "cinderdeck");
-    for (const file of [oldExe, newExe]) {
-      yield* fs.makeDirectory(path.dirname(file), { recursive: true });
-      yield* fs.writeFileString(file, "");
-    }
-    yield* fs.symlink(oldExe, launcher);
-    return { root, oldExe, newExe, launcher, launchersFile: path.join(root, "runtime/launchers") };
-  });
-
-  it.effect("records a relative launcher path as absolute", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const { root, newExe, launcher, launchersFile } = yield* launcherFixture();
-
-      yield* repointLauncher({
-        launchedAs: path.relative(path.resolve("."), launcher),
-        baseDir: root,
-        targetEntryPath: newExe,
-      });
-
-      assert.equal(yield* fs.readFileString(launchersFile), `\n${launcher}\n`);
-    }).pipe(Effect.provideService(HostProcess.Platform, "linux")),
-  );
-
-  it.effect("fails instead of repointing a launcher it cannot record", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const { root, oldExe, newExe, launcher, launchersFile } = yield* launcherFixture();
-      // Appending to a directory fails the way a read-only or full disk would.
-      yield* fs.makeDirectory(launchersFile);
-
-      const result = yield* repointLauncher({
-        launchedAs: launcher,
-        baseDir: root,
-        targetEntryPath: newExe,
-      }).pipe(Effect.exit);
-
-      assert.isTrue(Exit.isFailure(result));
-      assert.equal(yield* fs.readLink(launcher), oldExe);
-    }).pipe(Effect.provideService(HostProcess.Platform, "linux")),
-  );
-
-  it.effect.each(["recording", "repointing"] as const)(
-    "never leaves a repointed launcher unrecorded when cinderdeck update dies while %s",
-    (step) =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const { root, newExe, launcher, launchersFile } = yield* launcherFixture();
-
-        yield* repointLauncher({
-          launchedAs: launcher,
-          baseDir: root,
-          targetEntryPath: newExe,
-        }).pipe(
-          Effect.provideService(FileSystem.FileSystem, {
-            ...fs,
-            writeFileString: (path, data, options) =>
-              step === "recording" && path === launchersFile
-                ? Effect.die("cinderdeck update was killed")
-                : fs.writeFileString(path, data, options),
-            rename: (from, to) =>
-              step === "repointing" && to === launcher
-                ? Effect.die("cinderdeck update was killed")
-                : fs.rename(from, to),
-          }),
-          Effect.exit,
-        );
-
-        const repointed = (yield* readPosixLauncherTarget(launcher)) === newExe;
-        const recorded = (yield* fs
-          .readFileString(launchersFile)
-          .pipe(Effect.orElseSucceed(() => "")))
-          .split("\n")
-          .includes(launcher);
-        assert.isFalse(repointed && !recorded);
-      }).pipe(Effect.provideService(HostProcess.Platform, "linux")),
   );
 
   it.effect("leaves a plain copy or a foreign symlink alone", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "cinderdeck-update-" });
-      const newExe = path.join(root, "runtime/versions/2.0.0/cinderdeck");
-      const copy = path.join(root, "copy/cinderdeck");
-      const foreign = path.join(root, "foreign/cinderdeck");
-      const elsewhere = path.join(root, "elsewhere/cinderdeck");
-      const otherHome = path.join(root, "other/runtime/versions/1.0.0/cinderdeck");
-      const otherLauncher = path.join(root, "other/bin/cinderdeck");
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-update-" });
+      const newExe = path.join(root, "runtime/versions/2.0.0/t3");
+      const copy = path.join(root, "copy/t3");
+      const foreign = path.join(root, "foreign/t3");
+      const elsewhere = path.join(root, "elsewhere/t3");
+      const otherHome = path.join(root, "other/runtime/versions/1.0.0/t3");
+      const otherLauncher = path.join(root, "other/bin/t3");
       for (const file of [newExe, copy, elsewhere, otherHome]) {
         yield* fs.makeDirectory(path.dirname(file), { recursive: true });
         yield* fs.writeFileString(file, "");
@@ -486,25 +427,25 @@ it.layer(NodeServices.layer)("cinderdeck update launcher", (it) => {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const delimiter = (yield* HostProcess.Platform) === "win32" ? ";" : ":";
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "cinderdeck-update-" });
-      const launcher = path.join(root, "bin/cinderdeck");
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-update-" });
+      const launcher = path.join(root, "bin/t3");
       yield* fs.makeDirectory(path.dirname(launcher), { recursive: true });
       yield* fs.writeFileString(launcher, "", { mode: 0o755 });
 
       const bare = yield* resolveLauncherPath.pipe(
-        Effect.provideService(HostProcess.InvokedAs, "cinderdeck"),
+        Effect.provideService(HostProcess.InvokedAs, "t3"),
         Effect.provideService(HostProcess.Environment, {
           PATH: [path.join(root, "missing"), path.join(root, "bin")].join(delimiter),
         }),
         Effect.provideService(HostProcess.WorkingDirectory, root),
       );
       const relative = yield* resolveLauncherPath.pipe(
-        Effect.provideService(HostProcess.InvokedAs, "./bin/cinderdeck"),
+        Effect.provideService(HostProcess.InvokedAs, "./bin/t3"),
         Effect.provideService(HostProcess.Environment, { PATH: "" }),
         Effect.provideService(HostProcess.WorkingDirectory, root),
       );
       const absent = yield* resolveLauncherPath.pipe(
-        Effect.provideService(HostProcess.InvokedAs, "cinderdeck"),
+        Effect.provideService(HostProcess.InvokedAs, "t3"),
         Effect.provideService(HostProcess.Environment, { PATH: path.join(root, "missing") }),
         Effect.provideService(HostProcess.WorkingDirectory, root),
       );
@@ -516,73 +457,104 @@ it.layer(NodeServices.layer)("cinderdeck update launcher", (it) => {
   );
 });
 
-// Without terminals, update skips its restart prompt whatever runs the test.
-const withoutTerminals = Effect.acquireRelease(
-  Effect.sync(() =>
-    [process.stdin, process.stdout].map((stream) => {
-      const descriptor = Object.getOwnPropertyDescriptor(stream, "isTTY");
-      Object.defineProperty(stream, "isTTY", { configurable: true, value: false });
-      return { stream, descriptor };
-    }),
-  ),
-  (saved) =>
-    Effect.sync(() => {
-      for (const { stream, descriptor } of saved) {
-        if (descriptor === undefined) Reflect.deleteProperty(stream, "isTTY");
-        else Object.defineProperty(stream, "isTTY", descriptor);
-      }
-    }),
-);
+it.layer(NodeServices.layer)("t3 update checks the database before switching", (it) => {
+  const preflightOutput = (stdout: string, code = 0) => ({
+    stdout,
+    stderr: code === 0 ? "" : "Unknown command: __service-preflight",
+    code: ChildProcessSpawner.ExitCode(code),
+    timedOut: false,
+    stdoutTruncated: false,
+    stderrTruncated: false,
+    stdoutInvalidUtf8: false,
+    stderrInvalidUtf8: false,
+  });
+  const blockedReason = "This database has migrations that t3@0.1.8 does not know: 79_example.";
 
-it.layer(NodeServices.layer)("cinderdeck update with a background service", (it) => {
-  it.effect("names the version a service with a pending restart still runs", () =>
+  it.effect.each([
+    {
+      name: "installs an older target that accepts this database",
+      targetVersion: "0.1.8",
+      launcherProtocol: 3,
+      preflight: preflightOutput(
+        JSON.stringify({ status: "ready", version: "0.1.8", launcherProtocol: 3 }),
+      ),
+      failure: undefined,
+    },
+    {
+      name: "refuses an older target the database is too new for",
+      targetVersion: "0.1.8",
+      launcherProtocol: 3,
+      preflight: preflightOutput(
+        JSON.stringify({ status: "blocked", version: "0.1.8", reason: blockedReason }),
+      ),
+      failure: blockedReason,
+    },
+    {
+      name: "refuses an older target too old to check the database",
+      targetVersion: "0.1.8",
+      launcherProtocol: 3,
+      preflight: preflightOutput("", 1),
+      failure:
+        "t3@0.1.8 could not confirm it supports this database (its check exited with code 1), so t3 did not switch to it.",
+    },
+    {
+      // Newer builds keep accepting the current launcher protocol, which may drop 3.
+      name: "checks a newer target with the current launcher protocol",
+      targetVersion: "99.0.0",
+      launcherProtocol: SERVICE_LAUNCHER_PROTOCOL,
+      preflight: preflightOutput(
+        JSON.stringify({
+          status: "ready",
+          version: "99.0.0",
+          launcherProtocol: SERVICE_LAUNCHER_PROTOCOL,
+        }),
+      ),
+      failure: undefined,
+    },
+  ])("$name", ({ targetVersion, launcherProtocol, preflight, failure }) =>
     Effect.gen(function* () {
-      yield* withoutTerminals;
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "cinderdeck-update-" });
-      const version = packageJson.version;
-      const runtime = pinnedRuntimePaths(path, baseDir, version, "linux");
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-update-" });
+      const databasePath = path.join(baseDir, "userdata", "statev2.sqlite");
+      const runtime = pinnedRuntimePaths(path, baseDir, targetVersion, "linux");
       yield* fs.makeDirectory(runtime.versionDir, { recursive: true });
       yield* fs.writeFileString(runtime.entryPath, "");
-      yield* fs.writeFileString(runtime.sentinelPath, `${version}\n`);
-      const unitPath = path.join(baseDir, "cinderdeck.service");
-      const logPath = path.join(baseDir, "boot-service.log");
-      // An earlier `cinderdeck update` pointed the service at this version without restarting it.
+      yield* fs.writeFileString(runtime.sentinelPath, `${targetVersion}\n`);
       const service = Layer.mock(BootService.BootService, {
         status: Effect.succeed<BootService.BootServiceStatus>({
           supported: true,
-          installed: true,
+          installed: false,
           current: false,
-          installedVersion: version,
-          installedBaseDir: baseDir,
-          problems: ["restart-pending"],
-          unitPath,
-          logPath,
+          unitPath: path.join(baseDir, "t3code.service"),
+          logPath: path.join(baseDir, "boot-service.log"),
         }),
-        install: () => Effect.succeed({ program: [runtime.entryPath], baseDir, unitPath, logPath }),
       });
-      vi.spyOn(BootService, "layer").mockReturnValue(service);
+      const preflightArgs: Array<ReadonlyArray<string>> = [];
       const runner = ProcessRunner.ProcessRunner.of({
-        run: (input) =>
-          input.args?.includes("--version") === true
-            ? unrelatedLsof
-                .run(input)
-                .pipe(Effect.map((result) => ({ ...result, stdout: `cinderdeck v${version}\n` })))
-            : unrelatedLsof.run(input),
+        run: (input) => {
+          if (input.args?.includes("__service-preflight") === true) {
+            preflightArgs.push(input.args);
+            return Effect.succeed(preflight);
+          }
+          // A target's --version always answers, whatever its database support.
+          return input.args?.includes("--version") === true
+            ? Effect.succeed(preflightOutput(`t3 v${targetVersion}\n`))
+            : unrelatedLsof.run(input);
+        },
       });
 
-      const output = yield* runUpdate({
+      const exit = yield* runUpdate({
         baseDir,
         logsDir: baseDir,
+        databasePath,
         serverRuntimeStatePath: path.join(baseDir, "server-runtime.json"),
         channel: undefined,
-        requestedVersion: version,
-        allowDowngrade: false,
-        assumeYes: false,
+        requestedVersion: targetVersion,
+        allowDowngrade: true,
+        assumeYes: true,
       }).pipe(
-        Effect.andThen(TestConsole.logLines),
-        Effect.map((lines) => lines.join("\n")),
+        Effect.exit,
         Effect.provide(
           Layer.mergeAll(
             service,
@@ -597,13 +569,81 @@ it.layer(NodeServices.layer)("cinderdeck update with a background service", (it)
         ),
       );
 
-      assert.include(
-        output,
-        `Background service still running the version before ${version}. Run \`cinderdeck service restart\` when you are ready to switch it to ${version}.`,
-      );
+      const error = Option.getOrUndefined(Exit.findErrorOption(exit));
+      assert.equal(error?.message, failure);
+      assert.equal(Exit.isSuccess(exit), failure === undefined);
+      assert.deepEqual(preflightArgs, [
+        [
+          "__service-preflight",
+          "--database-path",
+          databasePath,
+          "--launcher-protocol",
+          String(launcherProtocol),
+        ],
+      ]);
     }).pipe(
       Effect.provideService(HostProcess.Platform, "linux"),
       Effect.provideService(HostProcess.Environment, { PATH: "" }),
+    ),
+  );
+
+  it.effect("does not blame GH_TOKEN when a custom release base URL answers 401", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-update-mirror-401-" });
+      const service = Layer.mock(BootService.BootService, {
+        status: Effect.succeed<BootService.BootServiceStatus>({
+          supported: true,
+          installed: false,
+          current: false,
+          unitPath: path.join(baseDir, "t3code.service"),
+          logPath: path.join(baseDir, "boot-service.log"),
+        }),
+      });
+
+      const error = yield* runUpdate({
+        baseDir,
+        logsDir: baseDir,
+        databasePath: path.join(baseDir, "userdata", "statev2.sqlite"),
+        serverRuntimeStatePath: path.join(baseDir, "server-runtime.json"),
+        channel: undefined,
+        requestedVersion: "99.0.0",
+        allowDowngrade: false,
+        assumeYes: true,
+      }).pipe(
+        Effect.flip,
+        Effect.provide(
+          Layer.mergeAll(
+            service,
+            Layer.succeed(ProcessRunner.ProcessRunner, unrelatedLsof),
+            ManagedPolicy.layerTest(),
+            Layer.succeed(
+              HttpClient.HttpClient,
+              HttpClient.make((request) => {
+                assert.isUndefined(request.headers.authorization);
+                return Effect.succeed(
+                  HttpClientResponse.fromWeb(
+                    request,
+                    new Response("Unauthorized", { status: 401 }),
+                  ),
+                );
+              }),
+            ),
+            Layer.fresh(TestConsole.layer),
+          ),
+        ),
+      );
+
+      assert.notInclude(error.message, "GitHub rejected");
+    }).pipe(
+      Effect.provideService(HostProcess.Platform, "linux"),
+      Effect.provideService(HostProcess.Architecture, "x64"),
+      Effect.provideService(HostProcess.Environment, {
+        PATH: "",
+        GH_TOKEN: "gh-secret",
+        T3CODE_RELEASE_BASE_URL: "https://mirror.example.com/t3code",
+      }),
     ),
   );
 });

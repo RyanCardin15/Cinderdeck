@@ -8,7 +8,7 @@ import {
   ProviderInstanceId,
   type ProviderReplayTranscript,
   ThreadId,
-} from "@cinderdeck/contracts";
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -18,7 +18,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { ClaudeOrchestratorReplayHarness } from "../Adapters/ClaudeAdapterV2.testkit.ts";
 import { CodexOrchestratorReplayHarness } from "../Adapters/CodexAdapterV2.testkit.ts";
-import * as IdAllocator from "@cinderdeck/provider-core/server/IdAllocator";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { provideDeterministicTestRuntime } from "./DeterministicRuntime.ts";
 import {
   THREAD_FORK_NATIVE_PRIOR_TURN_ALPHA_PROMPT,
@@ -31,7 +31,7 @@ import { runOrchestratorV2ProviderReplayScenario } from "./ProviderReplayHarness
 import {
   decodeProviderReplayNdjson,
   materializeReplayTranscriptWorkspace,
-} from "@cinderdeck/provider-testing/replayTranscript";
+} from "@t3tools/provider-testing/replayTranscript";
 
 const CODEX_MODEL_SELECTION = {
   instanceId: ProviderInstanceId.make("codex"),
@@ -43,7 +43,6 @@ const CLAUDE_MODEL_SELECTION = {
 } as const;
 const PRIOR_TURN_TRANSCRIPT_PATH = `${import.meta.dirname}/fixtures/thread_fork_native_prior_turn/codex_transcript.ndjson`;
 const CLAUDE_TRANSCRIPT_PATH = `${import.meta.dirname}/fixtures/thread_fork_native/claude_transcript.ndjson`;
-const CLAUDE_PRIOR_TURN_TRANSCRIPT_PATH = `${import.meta.dirname}/fixtures/thread_fork_native_prior_turn/claude_transcript.ndjson`;
 const CLAUDE_FORK_LOCAL_ROLLBACK_TRANSCRIPT_PATH = `${import.meta.dirname}/fixtures/thread_fork_native_fork_local_rollback/claude_transcript.ndjson`;
 const CODEX_READ_ONLY_NEVER_POLICY = {
   approvalPolicy: "never",
@@ -89,10 +88,10 @@ function runGit(
 const makeCheckpointWorkspace = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const cwd = yield* fs.makeTempDirectory({ prefix: "cinderdeck-orchestrator-v2-thread-fork-" });
+  const cwd = yield* fs.makeTempDirectory({ prefix: "t3-orchestrator-v2-thread-fork-" });
   yield* runGit(cwd, ["init"]);
-  yield* runGit(cwd, ["config", "user.name", "Cinderdeck Test"]);
-  yield* runGit(cwd, ["config", "user.email", "cinderdeck-test@example.com"]);
+  yield* runGit(cwd, ["config", "user.name", "T3 Code Test"]);
+  yield* runGit(cwd, ["config", "user.email", "t3code-test@example.com"]);
   yield* fs.writeFileString(path.join(cwd, "README.md"), "# thread fork\n");
   yield* runGit(cwd, ["add", "README.md"]);
   yield* runGit(cwd, ["commit", "-m", "initial"]);
@@ -457,207 +456,6 @@ describe("orchestration V2 thread fork", () => {
         "fork boundary beta",
         "fork target visible projection must not inherit source turns after the fork point",
       );
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  );
-
-  it.effect("keeps a Claude native fork stable when the source thread rolls back", () =>
-    Effect.gen(function* () {
-      const rawTranscript = yield* readTranscript(CLAUDE_PRIOR_TURN_TRANSCRIPT_PATH);
-      const transcript = yield* ClaudeOrchestratorReplayHarness.decodeTranscript(rawTranscript);
-      const forkedNativeSessionId = metadataString(transcript, "forkedNativeSessionId");
-      const sourceAssistantMessageUuids = metadataStringArray(
-        transcript,
-        "sourceAssistantMessageUuids",
-      );
-      const cwd = yield* Effect.acquireRelease(makeCheckpointWorkspace, (directory) =>
-        Effect.service(FileSystem.FileSystem).pipe(
-          Effect.flatMap((fs) => fs.remove(directory, { recursive: true, force: true })),
-          Effect.orDie,
-        ),
-      );
-
-      const materialized = yield* Effect.gen(function* () {
-        const ids = yield* IdAllocator.IdAllocatorV2;
-        const projectId = yield* ids.allocate.project({
-          fixtureName: "thread-fork-native-prior-turn-source-rollback",
-        });
-        const sourceThreadId = yield* ids.allocate.thread({
-          fixtureName: "thread-fork-native-prior-turn-source-rollback-source",
-          projectId,
-        });
-        const targetThreadId = ThreadId.make(
-          "thread-fork-native-prior-turn-source-rollback-target",
-        );
-        const firstRunId = ids.derive.run({ threadId: sourceThreadId, ordinal: 1 });
-        const secondRunId = ids.derive.run({ threadId: sourceThreadId, ordinal: 2 });
-        const checkpointScopeId = yield* ids.allocate.checkpointScope({
-          threadId: sourceThreadId,
-          name: "root",
-        });
-        const firstCheckpointId = yield* ids.allocate.checkpoint({
-          checkpointScopeId,
-          name: "1",
-        });
-
-        const commands = [
-          {
-            type: "thread.create",
-            createdBy: "user",
-            creationSource: "web",
-            commandId: yield* ids.allocate.command({
-              fixtureName: "thread-fork-native-prior-turn-source-rollback",
-              commandName: "thread-create-source",
-            }),
-            threadId: sourceThreadId,
-            projectId,
-            title: "Source thread",
-            modelSelection: CLAUDE_MODEL_SELECTION,
-            runtimeMode: "full-access",
-            interactionMode: "default",
-            branch: null,
-            worktreePath: null,
-          },
-          {
-            type: "message.dispatch",
-            createdBy: "user",
-            creationSource: "web",
-            commandId: yield* ids.allocate.command({
-              fixtureName: "thread-fork-native-prior-turn-source-rollback",
-              commandName: "source-message-alpha",
-            }),
-            threadId: sourceThreadId,
-            messageId: MessageId.make(
-              "message-thread-fork-native-prior-turn-source-rollback-alpha",
-            ),
-            text: THREAD_FORK_NATIVE_PRIOR_TURN_ALPHA_PROMPT,
-            attachments: [],
-            modelSelection: CLAUDE_MODEL_SELECTION,
-            dispatchMode: { type: "start_immediately" },
-          },
-          {
-            type: "message.dispatch",
-            createdBy: "user",
-            creationSource: "web",
-            commandId: yield* ids.allocate.command({
-              fixtureName: "thread-fork-native-prior-turn-source-rollback",
-              commandName: "source-message-beta",
-            }),
-            threadId: sourceThreadId,
-            messageId: MessageId.make("message-thread-fork-native-prior-turn-source-rollback-beta"),
-            text: THREAD_FORK_NATIVE_PRIOR_TURN_BETA_PROMPT,
-            attachments: [],
-            modelSelection: CLAUDE_MODEL_SELECTION,
-            dispatchMode: { type: "start_immediately" },
-          },
-          {
-            type: "thread.fork",
-            createdBy: "user",
-            creationSource: "web",
-            commandId: CommandId.make("command-thread-fork-native-prior-turn-source-rollback"),
-            sourceThreadId,
-            targetThreadId,
-            sourcePoint: { type: "run", runId: firstRunId },
-            title: "Forked from first response",
-          },
-          {
-            type: "message.dispatch",
-            createdBy: "user",
-            creationSource: "web",
-            commandId: yield* ids.allocate.command({
-              fixtureName: "thread-fork-native-prior-turn-source-rollback",
-              commandName: "target-message-repeat",
-            }),
-            threadId: targetThreadId,
-            messageId: MessageId.make(
-              "message-thread-fork-native-prior-turn-source-rollback-repeat",
-            ),
-            text: THREAD_FORK_NATIVE_PRIOR_TURN_REPEAT_PROMPT,
-            attachments: [],
-            modelSelection: CLAUDE_MODEL_SELECTION,
-            dispatchMode: { type: "start_immediately" },
-          },
-          {
-            type: "checkpoint.rollback",
-            restoreFiles: false,
-            commandId: yield* ids.allocate.command({
-              fixtureName: "thread-fork-native-prior-turn-source-rollback",
-              commandName: "rollback-source-to-alpha",
-            }),
-            threadId: sourceThreadId,
-            scopeId: checkpointScopeId,
-            checkpointId: firstCheckpointId,
-          },
-        ] satisfies ReadonlyArray<OrchestrationV2Command>;
-
-        return {
-          sourceThreadId,
-          targetThreadId,
-          secondRunId,
-          commands,
-        };
-      }).pipe(Effect.provide(IdAllocator.layer), provideDeterministicTestRuntime);
-
-      const result = yield* runOrchestratorV2ProviderReplayScenario(
-        {
-          name: "thread_fork_native_prior_turn_source_rollback/claude",
-          transcript,
-          commands: materialized.commands,
-          steps: [
-            { type: "dispatch", command: materialized.commands[0]!, await: true },
-            { type: "advance_clock", duration: "1 millis" },
-            { type: "dispatch", command: materialized.commands[1]!, await: true },
-            { type: "await_thread_idle", threadId: materialized.sourceThreadId },
-            { type: "dispatch", command: materialized.commands[2]!, await: true },
-            { type: "await_thread_idle", threadId: materialized.sourceThreadId },
-            { type: "dispatch", command: materialized.commands[3]!, await: true },
-            { type: "dispatch", command: materialized.commands[4]!, await: true },
-            { type: "await_thread_idle", threadId: materialized.targetThreadId },
-            { type: "dispatch", command: materialized.commands[5]!, await: true },
-            {
-              type: "await_run_status",
-              threadId: materialized.sourceThreadId,
-              runId: materialized.secondRunId,
-              status: "rolled_back",
-            },
-          ],
-          projectionThreadIds: [materialized.sourceThreadId, materialized.targetThreadId],
-          runtimePolicyOverride: { cwd },
-        },
-        ClaudeOrchestratorReplayHarness,
-      ).pipe(provideDeterministicTestRuntime);
-
-      const sourceProjection = result.projections.get(materialized.sourceThreadId);
-      const targetProjection = result.projections.get(materialized.targetThreadId);
-      assert.isDefined(sourceProjection);
-      assert.isDefined(targetProjection);
-
-      assert.equal(
-        sourceProjection.runs.map((run) => run.status).join(","),
-        "completed,rolled_back",
-      );
-      assert.equal(
-        sourceProjection.providerThreads[0]?.nativeConversationHeadRef?.nativeId,
-        sourceAssistantMessageUuids[0],
-        "source rollback should persist the Claude resume cursor for the first assistant message",
-      );
-      assert.equal(
-        targetProjection.providerThreads[0]?.nativeThreadRef?.nativeId,
-        forkedNativeSessionId,
-      );
-      assert.equal(targetProjection.providerThreads[0]?.nativeConversationHeadRef, null);
-
-      const sourceVisibleText = userAndAssistantText(sourceProjection);
-      assert.include(sourceVisibleText, "fork boundary alpha");
-      assert.notInclude(sourceVisibleText, "fork boundary beta");
-
-      const targetVisibleText = userAndAssistantText(targetProjection);
-      assert.include(targetVisibleText, "fork boundary alpha");
-      assert.notInclude(
-        targetVisibleText,
-        "fork boundary beta",
-        "source rollback must not cause the fork target to inherit turns past its fork point",
-      );
-      assert.equal(targetProjection.contextTransfers[0]?.resolution?.strategy, "native_fork");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 

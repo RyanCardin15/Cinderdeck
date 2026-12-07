@@ -23,15 +23,6 @@ const CODEX_FILE_CITATION_NAME = "codex-file-citation";
 const CODEX_FOLLOW_UP_NAME = "codex-followup";
 const CODEX_ARTIFACT_TEMPLATE_NAME = "artifact-template";
 
-export const CODEX_ARTIFACT_TEMPLATE_HAST_PROPERTIES = [
-  "dataCodexArtifactTemplate",
-  "dataArtifactKind",
-  "dataDisplayName",
-  "dataGalleryKind",
-  "dataSkillDirectory",
-  "dataSkillName",
-] as const;
-
 interface MarkdownPosition {
   readonly start: { readonly offset?: number };
   readonly end: { readonly offset?: number };
@@ -327,13 +318,14 @@ function collectDirectiveMatches(node: MarkdownAstNode, matches: DirectiveMatch[
 function renderDirectiveMatches(
   markdown: string,
   replacementFor: (match: DirectiveMatch) => string | undefined,
+  renderLabel = (label: string) => label,
 ): string {
   const matches: DirectiveMatch[] = [];
   collectDirectiveMatches(parseCodexMarkdown(markdown), matches, bomLength(markdown));
   let rendered = markdown;
   for (const match of matches.sort((left, right) => right.start - left.start)) {
     const replacement = match.labelRange
-      ? markdown.slice(...match.labelRange)
+      ? renderLabel(markdown.slice(...match.labelRange))
       : replacementFor(match);
     if (replacement !== undefined) {
       rendered = rendered.slice(0, match.start) + replacement + rendered.slice(match.end);
@@ -350,7 +342,14 @@ export function renderCodexInlineDirectivesAsMarkdown(markdown: string): string 
     return markdown;
   }
 
-  return renderDirectiveMatches(markdown, (match) => match.markdown);
+  return renderDirectiveMatches(
+    markdown,
+    (match) => match.markdown,
+    (label) =>
+      label
+        .replace(/^( {0,3})#(?=#{0,5}(?:[ \t\r\n]|$))/, "$1\\#")
+        .replace(/^( {0,3})([-*_])(?=(?:[ \t]*\2){2,}[ \t]*$)/, "$1\\$2"),
+  );
 }
 
 export function renderCodexDirectivesForCopy(markdown: string): string {
@@ -409,21 +408,4 @@ export function splitCodexArtifactTemplateMarkdown(
     segments.push({ kind: "markdown", markdown: markdown.slice(cursor), sourceOffset: cursor });
   }
   return segments;
-}
-
-export function artifactTemplateFromHastProperties(
-  properties: Readonly<Record<string, unknown>> | null | undefined,
-): CodexArtifactTemplate | null {
-  if (properties?.dataCodexArtifactTemplate !== "true") return null;
-  const stringProperty = (name: string) => {
-    const value = properties[name];
-    return typeof value === "string" ? value : undefined;
-  };
-  return resolveCodexArtifactTemplate({
-    artifact_kind: stringProperty("dataArtifactKind"),
-    display_name: stringProperty("dataDisplayName"),
-    gallery_kind: stringProperty("dataGalleryKind"),
-    skill_directory: stringProperty("dataSkillDirectory"),
-    skill_name: stringProperty("dataSkillName"),
-  });
 }

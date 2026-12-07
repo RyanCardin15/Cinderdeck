@@ -7,7 +7,7 @@
 import {
   defineSourceControlDriver,
   withOwnServices,
-} from "@cinderdeck/source-control-core/server/driver";
+} from "@t3tools/source-control-core/server/driver";
 import * as Effect from "effect/Effect";
 
 import { definition } from "../shared/definition.ts";

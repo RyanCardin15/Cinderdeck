@@ -1,7 +1,10 @@
+import { msg } from "gt-react-native";
+
+import { m } from "../../i18n/messages";
 import {
   throwIfVoiceTranscriptionAborted,
   type VoiceRecorder,
-} from "@cinderdeck/client-runtime/voice-input";
+} from "@t3tools/client-runtime/voice-input";
 
 type Subscription = { remove(): void };
 type RecordingDestination = "local" | "environment";
@@ -120,7 +123,7 @@ export function createLazyVoiceRecorder<TStatus, TRecorderState>(input: {
       );
     },
     record(options) {
-      if (!recorder) throw new Error("The voice recorder isn’t ready. Try again.");
+      if (!recorder) throw new Error(m(msg("The voice recorder isn’t ready. Try again.")));
       recorder.record(options);
     },
     stop() {

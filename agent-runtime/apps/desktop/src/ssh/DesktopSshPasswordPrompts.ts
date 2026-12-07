@@ -1,6 +1,6 @@
-import type { DesktopSshPasswordPromptRequest } from "@cinderdeck/contracts";
-import { DesktopSshPasswordPromptResolutionInputSchema } from "@cinderdeck/contracts";
-import type { SshPasswordRequest } from "@cinderdeck/ssh/auth";
+import type { DesktopSshPasswordPromptRequest } from "@t3tools/contracts";
+import { DesktopSshPasswordPromptResolutionInputSchema } from "@t3tools/contracts";
+import type { SshPasswordRequest } from "@t3tools/ssh/auth";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
@@ -190,7 +190,7 @@ export class DesktopSshPasswordPrompts extends Context.Service<
       input: DesktopSshPasswordPromptResolutionInput,
     ) => Effect.Effect<void, DesktopSshPasswordPromptResolveError>;
   }
->()("@cinderdeck/desktop/ssh/DesktopSshPasswordPrompts") {}
+>()("@t3tools/desktop/ssh/DesktopSshPasswordPrompts") {}
 
 interface PendingSshPasswordPrompt {
   readonly requestId: string;

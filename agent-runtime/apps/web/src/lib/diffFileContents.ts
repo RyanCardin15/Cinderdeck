@@ -1,8 +1,9 @@
+import { msg } from "gt-react";
 import type { FileDiffContentsLoader, FileDiffMetadata } from "@pierre/diffs";
 import {
   squashAtomCommandFailure,
   type AtomCommandResult,
-} from "@cinderdeck/client-runtime/state/runtime";
+} from "@t3tools/client-runtime/state/runtime";
 import type {
   EnvironmentId,
   PullRequestDiffFileContentsInput,
@@ -11,8 +12,9 @@ import type {
   ReviewDiffFileContentsInput,
   ReviewDiffFileContentsResult,
   ReviewDiffPreviewSourceKind,
-} from "@cinderdeck/contracts";
+} from "@t3tools/contracts";
 
+import { m } from "../i18n/messages";
 import { resolveFileDiffPath } from "./diffRendering";
 
 interface GitDiffFileContentsSource {
@@ -128,7 +130,7 @@ function createDiffFileContentsLoader(
     }
     if (!reproducesPatch(fileDiff, contents.oldContents, contents.newContents)) {
       throw new Error(
-        "This file changed since the diff was loaded. Refresh the diff to expand it.",
+        m(msg("This file changed since the diff was loaded. Refresh the diff to expand it.")),
       );
     }
     return {

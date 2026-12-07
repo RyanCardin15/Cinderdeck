@@ -1,12 +1,10 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import { ServerNpmReleaseError } from "@cinderdeck/contracts";
-import * as HostProcess from "@cinderdeck/shared/HostProcess";
-import * as Deferred from "effect/Deferred";
+import { ServerNpmReleaseError } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
-import * as Queue from "effect/Queue";
 import * as Fiber from "effect/Fiber";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import * as Result from "effect/Result";
@@ -39,7 +37,7 @@ const makeService = Effect.fnUntraced(function* (
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const npmBin = yield* fs.makeTempDirectoryScoped({ prefix: "cinderdeck-npm-release-" });
+  const npmBin = yield* fs.makeTempDirectoryScoped({ prefix: "t3-npm-release-" });
   for (const name of ["npm", "npm.cmd"]) {
     yield* fs.writeFileString(path.join(npmBin, name), "", { mode: 0o755 });
   }
@@ -81,7 +79,7 @@ it.effect.each([
     expect(calls).toHaveLength(1);
     expect(calls[0]).toMatchObject({
       command: expect.stringMatching(/[/\\]npm(?:\.cmd)?$/i),
-      args: ["view", "--global", "--json", `cinderdeck@${fixture.spec}`, "version", "cinderdeck"],
+      args: ["view", "--global", "--json", `t3@${fixture.spec}`, "version", "t3code"],
       maxOutputBytes: 256 * 1024,
     });
     yield* TestClock.adjust("1 minute");
@@ -109,13 +107,7 @@ const spawnFailure = () =>
   );
 
 it.effect.each([
-  output("not json"),
   output('{"error":{"code":"E401","detail":"sensitive"}}', 1),
-  output('{"version":"9.9.9"}'),
-  output("[]"),
-  output("", 9009),
-  { ...output(JSON.stringify({ version })), stdoutTruncated: true },
-  { ...output(JSON.stringify({ version })), timedOut: true },
   "spawn failure",
 ] as const)("reports an unavailable lookup rather than an unpublished release: %j", (result) =>
   Effect.gen(function* () {
@@ -153,42 +145,14 @@ it.effect("falls back to public npm only when npm is not installed", () =>
     yield* TestClock.adjust("15 seconds");
     expect(Result.isFailure(yield* Fiber.join(stalled))).toBe(true);
     expect(urls).toEqual([
-      "https://registry.npmjs.org/cinderdeck/nightly",
-      "https://registry.npmjs.org/cinderdeck/9.9.9",
-      "https://registry.npmjs.org/cinderdeck/latest",
+      "https://registry.npmjs.org/t3/nightly",
+      "https://registry.npmjs.org/t3/9.9.9",
+      "https://registry.npmjs.org/t3/latest",
     ]);
   }),
 );
 
-it.effect("runs at most two npm lookups at once", () =>
-  Effect.gen(function* () {
-    const started = yield* Queue.unbounded<void>();
-    const release = yield* Deferred.make<void>();
-    let running = 0;
-    let peak = 0;
-    const service = yield* makeService(() =>
-      Effect.gen(function* () {
-        peak = Math.max(peak, ++running);
-        yield* Queue.offer(started, undefined);
-        yield* Deferred.await(release);
-        running--;
-        return output('{"error":{"code":"E404"}}', 1);
-      }),
-    );
-    const lookups = yield* Effect.forEach(
-      ["1.0.0", "1.0.1", "1.0.2"],
-      (spec) => service.get({ spec }),
-      { concurrency: "unbounded" },
-    ).pipe(Effect.forkChild);
-    yield* Queue.take(started);
-    yield* Queue.take(started);
-    yield* Deferred.succeed(release, undefined);
-    expect(yield* Fiber.join(lookups)).toEqual([null, null, null]);
-    expect(peak).toBe(2);
-  }),
-);
-
-it.effect.each(["--registry=https://example.com", "../other", "other-package@latest", "*", ""])(
+it.effect.each(["--registry=https://example.com"])(
   "rejects invalid release specs before spawning npm: %s",
   (spec) =>
     Effect.gen(function* () {

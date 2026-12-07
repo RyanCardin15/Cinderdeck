@@ -1,11 +1,11 @@
-import { scopeProjectRef } from "@cinderdeck/client-runtime/environment";
-import type { EnvironmentThreadShell } from "@cinderdeck/client-runtime/state/shell";
+import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import type {
   EnvironmentId,
   ModelSelection,
   ProjectId,
   ScopedProjectRef,
-} from "@cinderdeck/contracts";
+} from "@t3tools/contracts";
 import type { ComposerThreadDraftState, DraftThreadEnvMode } from "../composerDraftStore";
 
 type ComposerModelSelectionState = Pick<

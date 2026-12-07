@@ -7,14 +7,15 @@ import {
   type ProviderInstanceId,
   type ServerProvider,
   type ServerProviderModel,
-} from "@cinderdeck/contracts";
-import { createModelCapabilities, resolveSelectableModel } from "@cinderdeck/shared/model";
+} from "@t3tools/contracts";
+import { createModelCapabilities, resolveSelectableModel } from "@t3tools/shared/model";
 
 const EMPTY_CAPABILITIES: ModelCapabilities = createModelCapabilities({
   optionDescriptors: [],
 });
 const DEFAULT_DRIVER_KIND = ProviderDriverKind.make("codex");
 const RUNTIME_MODEL_CATALOG_DRIVERS: ReadonlySet<string> = new Set([
+  "codex",
   "opencode",
   "antigravity",
   "cursor",

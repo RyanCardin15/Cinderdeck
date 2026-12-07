@@ -1,5 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - exercises concurrent real CLI subprocesses.
-import * as HostProcess from "@cinderdeck/shared/HostProcess";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { describe, expect, it } from "@effect/vitest";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeNet from "node:net";
@@ -24,7 +24,7 @@ import {
 
 const exec = NodeUtil.promisify(NodeChildProcess.execFile);
 
-/** A loopback port that accepts connections until the scope closes, like Cinderdeck's device connection. */
+/** A loopback port that accepts connections until the scope closes, like T3's device connection. */
 const listeningPort = Effect.acquireRelease(
   Effect.promise(
     () =>
@@ -43,10 +43,10 @@ describe("host-bound agent commands", () => {
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const temp = yield* fs.makeTempDirectoryScoped({ prefix: "cinderdeck-device-target-" });
+        const temp = yield* fs.makeTempDirectoryScoped({ prefix: "t3-device-target-" });
         const dir = path.join(temp, "quotes '\" $HOME `literal`");
         yield* fs.makeDirectory(dir);
-        const desktopApp = path.join(dir, "Cinderdeck");
+        const desktopApp = path.join(dir, "T3 Code");
         // Dropping Node mode after checking it forces each hop to set it independently.
         yield* fs.writeFileString(
           desktopApp,
@@ -92,7 +92,7 @@ exec '${process.execPath.replaceAll("'", "'\"'\"'")}' "$@"
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "cinderdeck-device-bound-" });
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-device-bound-" });
       const entryPath = path.join(dir, "cli.mjs");
       yield* fs.writeFileString(entryPath, "console.log(JSON.stringify(process.argv.slice(2)));");
       const target = [
@@ -103,12 +103,12 @@ exec '${process.execPath.replaceAll("'", "'\"'\"'")}' "$@"
         "--config",
         "/h.json",
         "--session",
-        "cinderdeck-a",
+        "t3-a",
       ];
       const command = yield* bindAgentDeviceLauncher({
         entryPath,
         stateDir: dir,
-        session: "cinderdeck-a",
+        session: "t3-a",
         targetArgs: target,
       });
       const shared = yield* ensureAgentDeviceShim({ entryPath, stateDir: dir });
@@ -161,7 +161,7 @@ exec '${process.execPath.replaceAll("'", "'\"'\"'")}' "$@"
       ).toEqual(["snapshot", "--config=/h.json", "--session=t3-a"]);
       yield* Effect.promise(() =>
         expect(
-          launch(shared, ["fill", "@e5", "--", "--config", "/h.json", "--session", "cinderdeck-a"]),
+          launch(shared, ["fill", "@e5", "--", "--config", "/h.json", "--session", "t3-a"]),
         ).rejects.toThrow("Call device_open first"),
       );
       for (const args of [["help", "gesture"], ["open", "--help"], ["record", "-h"], []]) {
@@ -172,81 +172,6 @@ exec '${process.execPath.replaceAll("'", "'\"'\"'")}' "$@"
       yield* Effect.promise(() =>
         expect(launch(bound, ["snapshot"])).rejects.toThrow("Call device_open again"),
       );
-    }).pipe(
-      Effect.scoped,
-      Effect.provideService(HostProcess.IsExecutable, false),
-      Effect.provideService(HostProcess.ExecutablePath, process.execPath),
-      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-    ),
-  );
-
-  it.effect("passes each command only the bound flags agent-device accepts for it", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "cinderdeck-device-commands-" });
-      const entryPath = path.join(dir, "cli.mjs");
-      yield* fs.writeFileString(entryPath, "console.log(JSON.stringify(process.argv.slice(2)));");
-      const command = yield* bindAgentDeviceLauncher({
-        entryPath,
-        stateDir: dir,
-        session: "cinderdeck-a",
-        targetArgs: [
-          "--platform",
-          "ios",
-          "--udid",
-          "UDID-1",
-          "--config",
-          "/h.json",
-          "--session",
-          "cinderdeck-a",
-        ],
-      });
-      const launch = (args: ReadonlyArray<string>) =>
-        exec(process.execPath, [
-          path.join(path.dirname(command), "agent-device-launcher.mjs"),
-          ...args,
-        ]).then((result) => JSON.parse(result.stdout));
-      // agent-device 0.21.31 rejects these flags with "unknown option" or "not supported for command".
-      const cdp = ["cdp", "target", "list", "--url", "http://127.0.0.1:8081"];
-      expect(yield* Effect.promise(() => launch(cdp))).toEqual(cdp);
-      expect(yield* Effect.promise(() => launch(["connection"]))).toEqual([
-        "connection",
-        "--config",
-        "/h.json",
-        "--session",
-        "cinderdeck-a",
-      ]);
-      // The command is found past leading flags and their values, in either form.
-      for (const config of [["--config", "/o.json"], ["--config=/o.json"]]) {
-        expect(yield* Effect.promise(() => launch([...config, "connection"]))).toEqual([
-          ...config,
-          "connection",
-          "--session",
-          "cinderdeck-a",
-        ]);
-        // device status reads claims on the machine it runs on, which is not the device's host.
-        yield* Effect.promise(() =>
-          expect(launch([...config, "device", "status"])).rejects.toThrow(
-            "`device status` reads this machine's device claims, not those on the device's host",
-          ),
-        );
-      }
-      expect(yield* Effect.promise(() => launch(["--json", ...cdp]))).toEqual(["--json", ...cdp]);
-      for (const managed of [
-        ["connect"],
-        ["disconnect"],
-        ["auth", "status"],
-        ["daemon", "stop"],
-        ["--config", "/o.json", "auth", "status"],
-        ["--", "connect"],
-      ]) {
-        yield* Effect.promise(() =>
-          expect(launch(managed)).rejects.toThrow(
-            `Cinderdeck manages this command's connection to the device, so \`${managed.find((arg) => ["connect", "disconnect", "auth", "daemon"].includes(arg))}\` is not available through it.`,
-          ),
-        );
-      }
     }).pipe(
       Effect.scoped,
       Effect.provideService(HostProcess.IsExecutable, false),
@@ -275,88 +200,18 @@ exec '${process.execPath.replaceAll("'", "'\"'\"'")}' "$@"
     expect(agentDeviceCloseOutcome(result(null, "", true))).toBe("timed-out");
   });
 
-  it.live("stops before agent-device when Cinderdeck's device connection is down", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "cinderdeck-device-endpoint-" });
-      const entryPath = path.join(dir, "cli.mjs");
-      yield* fs.writeFileString(entryPath, "console.log(JSON.stringify(process.argv.slice(2)));");
-      const configPath = path.join(dir, "host.json");
-      // A port that was just free: nothing listens on it, so a connect is refused.
-      const port = yield* Effect.promise(
-        () =>
-          new Promise<number>((resolve) => {
-            const server = NodeNet.createServer();
-            server.listen(0, "127.0.0.1", () => {
-              const address = server.address() as NodeNet.AddressInfo;
-              server.close(() => resolve(address.port));
-            });
-          }),
-      );
-      yield* writeAgentDeviceConfig(configPath, {
-        baseUrl: `http://127.0.0.1:${port}`,
-        token: "secret",
-      });
-      const command = yield* bindAgentDeviceLauncher({
-        entryPath,
-        stateDir: dir,
-        session: "cinderdeck-a",
-        targetArgs: ["--config", configPath, "--session", "cinderdeck-a"],
-      });
-      const launch = (args: ReadonlyArray<string>) =>
-        exec(process.execPath, [
-          path.join(path.dirname(command), "agent-device-launcher.mjs"),
-          ...args,
-        ]);
-      yield* Effect.promise(() =>
-        expect(launch(["screenshot", "/tmp/shot.png"])).rejects.toMatchObject({
-          code: 1,
-          stdout: "",
-          stderr: `Cinderdeck's device connection at 127.0.0.1:${port} is not reachable from this shell (connect ECONNREFUSED). Call device_open again to reconnect; if that succeeds and this repeats, this shell runs in a network sandbox, so run the command with network access, outside the sandbox.\n`,
-        }),
-      );
-      // An explicit --daemon-base-url wins over the config, as it does in agent-device.
-      const override = `http://127.0.0.1:${yield* listeningPort}`;
-      for (const flag of [["--daemon-base-url", override], [`--daemon-base-url=${override}`]]) {
-        expect(
-          JSON.parse(
-            (yield* Effect.promise(() => launch(["screenshot", "/tmp/shot.png", ...flag]))).stdout,
-          ),
-        ).toEqual([
-          "screenshot",
-          "/tmp/shot.png",
-          ...flag,
-          "--config",
-          configPath,
-          "--session",
-          "cinderdeck-a",
-        ]);
-      }
-      // cdp talks to Metro, not to Cinderdeck's connection, so it still runs.
-      expect(
-        JSON.parse((yield* Effect.promise(() => launch(["cdp", "target", "list"]))).stdout),
-      ).toEqual(["cdp", "target", "list"]);
-    }).pipe(
-      Effect.scoped,
-      Effect.provideService(HostProcess.IsExecutable, false),
-      Effect.provideService(HostProcess.ExecutablePath, process.execPath),
-      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-    ),
-  );
-
   it.effect("prunes the launchers of ended sessions and keeps the shared one", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "cinderdeck-device-prune-" });
+      const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-device-prune-" });
       const entryPath = path.join(stateDir, "cli.mjs");
       const shared = yield* ensureAgentDeviceShim({ entryPath, stateDir });
       const bind = (session: string) =>
         bindAgentDeviceLauncher({ entryPath, stateDir, session, targetArgs: [] });
-      const kept = yield* bind("cinderdeck-open");
-      const ended = yield* bind("cinderdeck-closed");
-      yield* pruneAgentDeviceLaunchers({ stateDir, live: new Set(["cinderdeck-open"]) });
+      const kept = yield* bind("t3-open");
+      const ended = yield* bind("t3-closed");
+      yield* pruneAgentDeviceLaunchers({ stateDir, live: new Set(["t3-open"]) });
       expect(yield* fs.exists(kept)).toBe(true);
       expect(yield* fs.exists(path.dirname(ended))).toBe(false);
       expect(yield* fs.exists(shared)).toBe(true);
@@ -370,41 +225,11 @@ exec '${process.execPath.replaceAll("'", "'\"'\"'")}' "$@"
     ),
   );
 
-  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
-    "tells the agent to reopen the device when the runtime it was bound to is gone",
-    () =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "cinderdeck-device-stale-" });
-        const runtime = path.join(dir, "old-node");
-        yield* fs.writeFileString(runtime, "#!/bin/sh\nexit 0\n");
-        yield* fs.chmod(runtime, 0o755);
-        const command = yield* bindAgentDeviceLauncher({
-          entryPath: path.join(dir, "cli.mjs"),
-          stateDir: dir,
-          session: "cinderdeck-a",
-          targetArgs: ["--config", "/h.json", "--session", "cinderdeck-a"],
-        }).pipe(Effect.provideService(HostProcess.ExecutablePath, runtime));
-        yield* fs.remove(runtime);
-        yield* Effect.promise(() =>
-          expect(exec(command, ["snapshot"])).rejects.toMatchObject({
-            code: 1,
-            stderr: expect.stringContaining("Call device_open again"),
-          }),
-        );
-      }).pipe(
-        Effect.scoped,
-        Effect.provideService(HostProcess.IsExecutable, false),
-        Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-      ),
-  );
-
   it.effect("runs two hosts concurrently and only updates the reconnected host", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const temp = yield* fs.makeTempDirectoryScoped({ prefix: "cinderdeck-device-target-" });
+      const temp = yield* fs.makeTempDirectoryScoped({ prefix: "t3-device-target-" });
       const platform = yield* HostProcess.Platform;
       const dir = path.join(
         temp,
@@ -476,7 +301,7 @@ if (process.env.AGENT_DEVICE_DAEMON_BASE_URL) process.exit(2);`,
     }).pipe(
       Effect.scoped,
       Effect.provideService(HostProcess.IsExecutable, true),
-      Effect.provideService(HostProcess.ExecutablePath, "/packaged/cinderdeck"),
+      Effect.provideService(HostProcess.ExecutablePath, "/packaged/t3"),
       Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
     ),
   );

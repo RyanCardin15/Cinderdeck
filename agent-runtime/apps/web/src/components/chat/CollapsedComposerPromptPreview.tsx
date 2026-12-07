@@ -1,8 +1,8 @@
-import { isProviderSkillUserInvocable } from "@cinderdeck/client-runtime/providerSkills";
-import type { ServerProviderSkill } from "@cinderdeck/contracts";
-import { assistantCitationLabel } from "@cinderdeck/shared/assistantCitations";
-import { formatProviderSkillDisplayName } from "@cinderdeck/shared/inlineSkills";
-import { fileBasename } from "@cinderdeck/shared/path";
+import { isProviderSkillUserInvocable } from "@t3tools/client-runtime/providerSkills";
+import type { ServerProviderSkill } from "@t3tools/contracts";
+import { assistantCitationLabel } from "@t3tools/shared/assistantCitations";
+import { formatProviderSkillDisplayName } from "@t3tools/shared/inlineSkills";
+import { fileDisplayName } from "@t3tools/shared/path";
 import {
   CircleDashedIcon,
   ImageIcon,
@@ -89,7 +89,7 @@ export function CollapsedComposerPromptPreview(props: {
             key={key}
             kind="mention"
             icon={<PierreEntryIcon pathValue={segment.path} kind="file" theme={props.theme} />}
-            label={fileBasename(segment.path)}
+            label={fileDisplayName(segment.path)}
           />
         );
       case "context-reference": {

@@ -1,5 +1,5 @@
-import { createReviewEnvironmentAtoms } from "@cinderdeck/client-runtime/state/review";
-import type { EnvironmentId, ReviewDiffPreviewSource } from "@cinderdeck/contracts";
+import { createReviewEnvironmentAtoms } from "@t3tools/client-runtime/state/review";
+import type { EnvironmentId, ReviewDiffPreviewSource } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import { Atom } from "effect/reactivity";
 
@@ -22,10 +22,17 @@ export function lastReviewGitSectionsAtom(environmentId: EnvironmentId, cwd: str
 
 export const reviewEnvironment = createReviewEnvironmentAtoms(connectionAtomRuntime, {
   onDiffPreviewAnswer: (target, value, registry) =>
-    Effect.sync(() =>
+    Effect.sync(() => {
+      const atom = lastReviewGitSectionsAtom(target.environmentId, target.input.cwd);
+      const kind = target.input.sourceKind;
       registry.set(
-        lastReviewGitSectionsAtom(target.environmentId, target.input.cwd),
-        value.sources,
-      ),
-    ),
+        atom,
+        kind === undefined
+          ? value.sources
+          : [
+              ...registry.get(atom).filter((source) => source.kind !== kind),
+              ...value.sources.filter((source) => source.kind === kind),
+            ],
+      );
+    }),
 });

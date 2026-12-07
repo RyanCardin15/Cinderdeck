@@ -1,4 +1,4 @@
-import type { RepositoryIdentity } from "@cinderdeck/contracts";
+import type { RepositoryIdentity } from "@t3tools/contracts";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -12,6 +12,7 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import type * as Scope from "effect/Scope";
 
+import { withoutParentSpan } from "../serverActivation.ts";
 import * as ProjectFaviconResolver from "./ProjectFaviconResolver.ts";
 import * as RepositoryIdentityResolver from "./RepositoryIdentityResolver.ts";
 
@@ -59,7 +60,7 @@ export class ProjectEnrichmentService extends Context.Service<
       Scope.Scope
     >;
   }
->()("@cinderdeck/server/project/ProjectEnrichmentService") {}
+>()("t3/project/ProjectEnrichmentService") {}
 
 function availableValue<A, E>(cached: Option.Option<Exit.Exit<A, E>>): A | null {
   return Option.match(cached, {
@@ -235,6 +236,7 @@ export const make = Effect.fn("ProjectEnrichmentService.make")(function* (
         resolve(workspaceRoot).pipe(Effect.ensuring(removePending(lane, workspaceRoot))),
       ),
       Effect.forever,
+      withoutParentSpan,
     );
     return Effect.forEach(Array.from({ length: concurrency }), () => Effect.forkScoped(worker), {
       discard: true,

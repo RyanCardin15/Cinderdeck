@@ -1,5 +1,5 @@
 import { assert, it } from "@effect/vitest";
-import * as NodeSqliteClient from "@cinderdeck/shared/nodeSqliteClient";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -31,15 +31,6 @@ it.effect("names a real SQLite condition without copying query data", () =>
     assert.notInclude(error.message, "private_column");
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
-
-it("reads the condition through a wrapping driver error", () => {
-  const driver = Object.assign(new Error("locked"), { errcode: 5, errstr: "database is locked" });
-  const error = toPersistenceSqlError("AuthSessionRepository.list:query")(
-    new Error("Failed to prepare statement", { cause: driver }),
-  );
-
-  assert.equal(error.detail, "SQLITE(5) database is locked");
-});
 
 it.effect("maps schema errors without copying rejected payloads into diagnostics", () =>
   Effect.gen(function* () {

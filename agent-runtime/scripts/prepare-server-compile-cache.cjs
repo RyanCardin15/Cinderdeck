@@ -1,4 +1,4 @@
-/* oxlint-disable cinderdeck/no-global-process-runtime -- Packaging must compare the build host with the executable target. */
+/* oxlint-disable t3code/no-global-process-runtime -- Packaging must compare the build host with the executable target. */
 const { spawnSync } = require("node:child_process");
 const path = require("node:path");
 const fs = require("node:fs");
@@ -51,7 +51,7 @@ module.exports = async ({ appOutDir, electronPlatformName, arch, packager }) => 
   for (const name of Object.keys(env)) {
     if (name.startsWith("NODE_") || name.startsWith("T3CODE_")) delete env[name];
   }
-  const state = fs.mkdtempSync(path.join(os.tmpdir(), "cinderdeck-release-cache-"));
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), "t3-release-cache-"));
   env.T3CODE_HOME = state;
   let result;
   try {

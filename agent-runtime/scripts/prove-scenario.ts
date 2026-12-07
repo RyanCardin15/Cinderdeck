@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 // Runs one scenario with `e2e run` on a base and a head commit and says whether it fails on
-// base and passes on head. See docs/operations/scenarios.md.
+// base and passes on head. See docs/internals/15_testing.md#scenarios.
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import * as HostProcess from "@cinderdeck/shared/HostProcess";
-import { fromJsonStringPretty } from "@cinderdeck/shared/schemaJson";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { fromJsonStringPretty } from "@t3tools/shared/schemaJson";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -269,7 +269,7 @@ const runSide = Effect.fn("prove.runSide")(function* (
   return result;
 });
 
-/** The one target a scenario runs on: an iOS scenario imports `cinderdeck-mobile.ts`, a web one does not. */
+/** The one target a scenario runs on: an iOS scenario imports `t3-mobile.ts`, a web one does not. */
 const targetOf = Effect.fn("prove.targetOf")(function* (scenarioPath: string) {
   const fs = yield* FileSystem.FileSystem;
   const source = yield* fs.readFileString(scenarioPath).pipe(Effect.orElseSucceed(() => ""));
@@ -357,7 +357,7 @@ const command = Command.make(
     ),
     target: Flag.String("target").pipe(
       Flag.withDescription(
-        "Target to run on: web or ios. Default: ios when the scenario imports cinderdeck-mobile.ts, else web.",
+        "Target to run on: web or ios. Default: ios when the scenario imports t3-mobile.ts, else web.",
       ),
       Flag.optional,
     ),

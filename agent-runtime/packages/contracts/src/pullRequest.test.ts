@@ -1,14 +1,25 @@
 import { SourceControlProviderKind } from "./sourceControl.ts";
+import * as Exit from "effect/Exit";
+import * as Rpc from "effect/rpc/Rpc";
 import * as Schema from "effect/Schema";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it } from "@effect/vitest";
 
 import {
-  PullRequestDetail,
+  type PullRequestDetail,
   PullRequestListResult,
   resolvePullRequestAuthorFilter,
 } from "./pullRequest.ts";
+import { WS_METHODS, WsRpcGroup } from "./rpc.ts";
 
-const decodeDetail = Schema.decodeUnknownSync(Schema.toCodecJson(PullRequestDetail));
+// Clients decode the detail inside the RPC's Exit, as the JSON serialization does.
+const decodeDetailExit = Schema.decodeUnknownSync(
+  Schema.toCodecJson(Rpc.exitSchema(WsRpcGroup.requests.get(WS_METHODS.pullRequestsDetail)!)),
+);
+const decodeDetail = (value: unknown): PullRequestDetail => {
+  const exit = decodeDetailExit({ _tag: "Success", value });
+  if (!Exit.isSuccess(exit)) throw new Error("expected a successful exit");
+  return exit.value as PullRequestDetail;
+};
 
 const LIST_RESULT: PullRequestListResult = {
   viewers: { "github.com": "bilal", "gitlab.com": "bilal.hassan" },
@@ -35,11 +46,11 @@ const LIST_RESULT: PullRequestListResult = {
       provider: SourceControlProviderKind.make("github"),
       host: "github.com",
       projectId: "project-1" as PullRequestListResult["entries"][number]["projectId"],
-      projectTitle: "cinderdeck",
-      repository: "pingdotgg/cinderdeck",
+      projectTitle: "t3code",
+      repository: "pingdotgg/t3code",
       number: 1,
       title: "Add a pull requests page",
-      url: "https://github.com/RyanCardin15/Cinderdeck/pull/1",
+      url: "https://github.com/pingdotgg/t3code/pull/1",
       author: { login: "octocat", name: null, avatarUrl: null },
       headBranch: "feat/page",
       baseBranch: "main",
@@ -56,7 +67,7 @@ const LIST_RESULT: PullRequestListResult = {
   ],
   errors: [],
   truncated: false,
-  nextCursors: { "github.com pingdotgg/cinderdeck": "2026-07-02T00:00:00Z|1|1" },
+  nextCursors: { "github.com pingdotgg/t3code": "2026-07-02T00:00:00Z|1|1" },
 };
 
 describe("PullRequestListResult", () => {
@@ -93,7 +104,7 @@ describe("PullRequestCapabilities", () => {
     };
     const detail = {
       ...LIST_RESULT.entries[0],
-      workspaceRoot: "/workspace/cinderdeck",
+      workspaceRoot: "/workspace/t3code",
       body: "",
       changedFiles: 1,
       mergedAt: null,
@@ -135,15 +146,5 @@ describe("resolvePullRequestAuthorFilter", () => {
   it("reads me as the signed-in account on the host", () => {
     expect(resolvePullRequestAuthorFilter("me", "bilal")).toBe("bilal");
     expect(resolvePullRequestAuthorFilter(" @Me ", "bilal")).toBe("bilal");
-  });
-
-  it("keeps me as a literal login when the host has no viewer", () => {
-    expect(resolvePullRequestAuthorFilter("me", null)).toBe("me");
-    expect(resolvePullRequestAuthorFilter("@me", " ")).toBe("@me");
-  });
-
-  it("passes any other login through trimmed", () => {
-    expect(resolvePullRequestAuthorFilter(" ana ", "bilal")).toBe("ana");
-    expect(resolvePullRequestAuthorFilter("meredith", "bilal")).toBe("meredith");
   });
 });

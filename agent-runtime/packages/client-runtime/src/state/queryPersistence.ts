@@ -1,4 +1,4 @@
-import type { EnvironmentId } from "@cinderdeck/contracts";
+import type { EnvironmentId } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -14,7 +14,7 @@ export class EnvironmentQueryStore extends Context.Reference<{
     key: string,
     payload: string,
   ) => Effect.Effect<void>;
-} | null>("@cinderdeck/client-runtime/EnvironmentQueryStore", {
+} | null>("@t3tools/client-runtime/EnvironmentQueryStore", {
   defaultValue: () => null,
 }) {}
 

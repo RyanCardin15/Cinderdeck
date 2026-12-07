@@ -1,3 +1,4 @@
+import { useGT, useMessages } from "gt-react-native";
 import { useState } from "react";
 import type { NativeSyntheticEvent } from "react-native";
 import { useNavigation } from "@react-navigation/native";
@@ -5,13 +6,14 @@ import * as Arr from "effect/Array";
 import { pipe } from "effect/Function";
 import * as Result from "effect/Result";
 
-import type { EnvironmentId, ThreadId } from "@cinderdeck/contracts";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import {
   buildReviewCommentTarget,
   clearReviewCommentTarget,
   completeReviewCommentRange,
   formatReviewSelectedRangeLabel,
+  reviewCommentRangeText,
   getSelectedReviewCommentLines,
   nextReviewSheetId,
   reviewCommentSelectionScope,
@@ -29,6 +31,8 @@ export function useReviewCommentSelectionController(input: {
   readonly nativeReviewDiffData: NativeReviewDiffData;
 }) {
   const { environmentId, nativeReviewDiffData, selectedSection, threadId } = input;
+  const gt = useGT();
+  const messages = useMessages();
   const navigation = useNavigation();
   const [sheetId] = useState(nextReviewSheetId);
   // Scoping the selection to this sheet, thread, section and diff drops it when the sheet
@@ -72,11 +76,16 @@ export function useReviewCommentSelectionController(input: {
 
   const selectionAction = hasRangeTarget
     ? {
-        title: `Comment on ${formatReviewSelectedRangeLabel(activeCommentTarget)}`,
+        title: gt`Comment on ${{
+          range: reviewCommentRangeText(
+            formatReviewSelectedRangeLabel(activeCommentTarget),
+            messages,
+          ),
+        }}`,
         onOpenComment: openReviewCommentSheet,
       }
     : pendingRange
-      ? { title: "Select range end", onOpenComment: null }
+      ? { title: gt`Select range end`, onOpenComment: null }
       : null;
 
   const onPressLine = (

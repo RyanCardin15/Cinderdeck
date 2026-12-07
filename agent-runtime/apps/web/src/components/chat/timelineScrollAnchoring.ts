@@ -1,4 +1,4 @@
-import type { MessageId, RunId } from "@cinderdeck/contracts";
+import type { MessageId, RunId } from "@t3tools/contracts";
 
 export interface TimelineRunObservation {
   readonly threadKey: string | null;
@@ -32,7 +32,7 @@ export function observeTimelineRun(
   }
   return { observation, anchorMessageId: input.messageId };
 }
-import type { RunAttemptId } from "@cinderdeck/contracts";
+import type { RunAttemptId } from "@t3tools/contracts";
 
 // Match the titlebar fade inset so draft promotion preserves the first row's position.
 export const CHAT_TIMELINE_ANCHOR_OFFSET = 24;
@@ -89,27 +89,6 @@ export function timelineContentOverflowsViewport(
   }
   const visibleScrollLength = Math.max(0, scrollLength - input.composerInset - input.anchorOffset);
   return lastBottom > visibleScrollLength;
-}
-
-export function resolveDisclosureRevealScrollDelta({
-  rowTop,
-  rowBottom,
-  viewportTop,
-  viewportBottom,
-  composerOverlayHeight,
-  anchorOffset,
-}: {
-  readonly rowTop: number;
-  readonly rowBottom: number;
-  readonly viewportTop: number;
-  readonly viewportBottom: number;
-  readonly composerOverlayHeight: number;
-  readonly anchorOffset: number;
-}): number {
-  const hiddenBelow = rowBottom - (viewportBottom - composerOverlayHeight);
-  if (!(hiddenBelow > 0)) return 0;
-  const roomAbove = rowTop - (viewportTop + anchorOffset);
-  return Math.max(0, Math.min(hiddenBelow, roomAbove));
 }
 
 export interface RememberedTimelinePosition {

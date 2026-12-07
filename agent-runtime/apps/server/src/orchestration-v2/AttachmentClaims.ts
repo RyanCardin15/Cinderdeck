@@ -3,10 +3,10 @@ import {
   ChatAttachmentId,
   getProviderAttachmentLimitError,
   type ChatAttachment,
-} from "@cinderdeck/contracts";
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { isSvgAttachment } from "@cinderdeck/shared/image";
+import { isSvgAttachment } from "@t3tools/shared/image";
 
 import {
   parseThreadSegmentFromAttachmentId,

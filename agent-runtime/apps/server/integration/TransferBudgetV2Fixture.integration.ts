@@ -19,7 +19,7 @@ import {
   type OrchestrationV2DomainEvent,
   type RepositoryIdentity,
   type OrchestrationV2TurnItem,
-} from "@cinderdeck/contracts";
+} from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import {
   diagnosticOutput,
@@ -841,13 +841,13 @@ export function staleTodoListThreadBatches(
 
 const FLEET_PROJECT_ID = ProjectId.make("transfer-project");
 export const FLEET_PROJECT_IDENTITY: RepositoryIdentity = {
-  canonicalKey: "github.com/cinderdeck/transfer-budget",
+  canonicalKey: "github.com/t3/transfer-budget",
   locator: {
     source: "git-remote",
     remoteName: "origin",
-    remoteUrl: "git@github.com:cinderdeck/transfer-budget.git",
+    remoteUrl: "git@github.com:t3/transfer-budget.git",
   },
-  owner: "cinderdeck",
+  owner: "t3",
   name: "transfer-budget",
 };
 

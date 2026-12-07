@@ -1,71 +1,126 @@
 import { describe, expect, it } from "@effect/vitest";
+import type * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Socket from "effect/socket/Socket";
+
 import {
   joinSocketFrameParts,
+  MAX_SOCKET_ACK_WINDOW,
+  parseSocketAckWindow,
+  SOCKET_FRAME_PART_BYTES,
   splitLargeSocketFrames,
   splitSocketFrame,
 } from "./socketFrameParts.ts";
 
-describe("negotiated socket frame parts", () => {
-  it("bounds UTF-8 frames without breaking multibyte characters or JSON", () => {
-    const frame = JSON.stringify({ text: "é€😀x".repeat(80) });
-    const parts = splitSocketFrame(frame, 17);
+const makeChunkSocket = (chunks: ReadonlyArray<Arr.NonEmptyReadonlyArray<string | Uint8Array>>) => {
+  let index = 0;
+  const written: Array<string | Uint8Array | Socket.CloseEvent> = [];
+  const socket = Socket.make({
+    reader: Effect.succeed({
+      upgrade: () => Effect.void,
+      pull: Effect.suspend(() => {
+        const next = chunks[index++];
+        return next
+          ? Effect.succeed(next)
+          : Effect.fail(
+              new Socket.SocketError({
+                reason: new Socket.SocketCloseError({ code: 1000 }),
+              }),
+            );
+      }),
+    }),
+    writer: Effect.succeed({
+      write: (chunk) => Effect.sync(() => void written.push(chunk)),
+      writeAll: (batch) => Effect.sync(() => void written.push(...batch)),
+    }),
+  });
+  return { socket, written };
+};
+
+describe("socketFrameParts", () => {
+  it("keeps liveness-safe 48 KiB part cap and splits larger multi-byte frames cleanly", () => {
+    expect(SOCKET_FRAME_PART_BYTES).toBe(48 * 1024);
+
+    const medium = "a".repeat(SOCKET_FRAME_PART_BYTES - 1);
+    expect(splitSocketFrame(medium)).toEqual([medium]);
+
+    const large = "é€😀x".repeat(16 * 1024);
+    const parts = splitSocketFrame(large);
     expect(parts.length).toBeGreaterThan(1);
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder("utf-8", { fatal: true });
     for (const part of parts) {
-      expect(new TextEncoder().encode(part).length).toBeLessThanOrEqual(17);
-      expect(part.isWellFormed()).toBe(true);
+      const encoded = encoder.encode(part);
+      expect(encoded.length).toBeLessThanOrEqual(SOCKET_FRAME_PART_BYTES);
+      expect(decoder.decode(encoded)).toBe(part);
     }
-    expect(parts.slice(0, -1).every((part) => part.startsWith("\u001e"))).toBe(true);
-    expect(parts.at(-1)?.startsWith("\u001e")).toBe(false);
-    const restored = parts
-      .map((part) => (part.startsWith("\u001e") ? part.slice(1) : part))
-      .join("");
-    expect(restored).toBe(frame);
-    expect(JSON.parse(restored)).toEqual(JSON.parse(frame));
-    expect(splitSocketFrame("{}", 17)).toEqual(["{}"]);
+    const rejoined = parts.map((part, i) => (i < parts.length - 1 ? part.slice(1) : part)).join("");
+    expect(rejoined).toBe(large);
   });
 
-  it.effect("preserves message ordering and binary data across writer and reader batches", () =>
-    Effect.gen(function* () {
-      const frame = JSON.stringify({ text: "😀".repeat(32 * 1024) });
-      const binary = new Uint8Array([0, 1, 255]);
-      const sent: Array<string | Uint8Array> = [];
-      const writerSocket = Socket.make({
-        reader: Effect.die("writer test must not read"),
-        writer: Effect.succeed({
-          write: (chunk) =>
-            Effect.sync(() => {
-              if (typeof chunk === "string" || chunk instanceof Uint8Array) sent.push(chunk);
-            }),
-          writeAll: (chunks) =>
-            Effect.sync(() => {
-              for (const chunk of chunks) {
-                if (typeof chunk === "string" || chunk instanceof Uint8Array) sent.push(chunk);
-              }
-            }),
-        }),
-      });
-      const writer = yield* splitLargeSocketFrames(writerSocket).writer;
-      yield* writer.writeAll([frame, binary, "{}"]);
-      const expectedParts = splitSocketFrame(frame);
-      expect(sent).toEqual([...expectedParts, binary, "{}"]);
+  it.effect(
+    "reassembles default 48 KiB, larger, and mixed part sizes while passing binary through",
+    () =>
+      Effect.gen(function* () {
+        const large = "é€😀x".repeat(16 * 1024);
+        const defaultParts = splitSocketFrame(large);
+        const largerParts = splitSocketFrame(large, 96 * 1024);
+        const prefix = large.slice(0, 60 * 1024);
+        const prefixParts = splitSocketFrame(prefix, 24 * 1024);
+        expect(prefixParts.length).toBeGreaterThan(1);
+        const lastPrefixPart = prefixParts[prefixParts.length - 1] ?? "";
+        const mixedParts = [
+          prefixParts[0],
+          ...prefixParts.slice(1, -1),
+          `\u001e${lastPrefixPart}`,
+          large.slice(60 * 1024),
+        ] as const;
+        const binary = new Uint8Array([1, 2, 3, 4]);
 
-      let index = 0;
-      const readerSocket = Socket.make({
-        reader: Effect.succeed({
-          upgrade: () => Effect.void,
-          pull: Effect.sync(() => [sent[index++]!]),
-        }),
-        writer: Effect.die("reader test must not write"),
-      });
-      const reader = yield* joinSocketFrameParts(readerSocket).reader;
-      for (let part = 0; part < expectedParts.length - 1; part++) {
-        expect(yield* reader.pull).toEqual(['{"_tag":"Pong"}']);
-      }
-      expect(yield* reader.pull).toEqual([frame]);
-      expect(yield* reader.pull).toEqual([binary]);
-      expect(yield* reader.pull).toEqual(["{}"]);
-    }),
+        const { socket, written } = makeChunkSocket([
+          defaultParts,
+          largerParts,
+          mixedParts,
+          [binary],
+        ]);
+
+        const writerSocket = splitLargeSocketFrames(socket);
+        const writer = yield* writerSocket.writer;
+        yield* writer.write(large);
+        yield* writer.write(binary);
+        expect(written).toEqual([...defaultParts, binary]);
+
+        const readerSocket = joinSocketFrameParts(socket);
+        const reader = yield* readerSocket.reader;
+        const firstBatch = yield* reader.pull;
+        const secondBatch = yield* reader.pull;
+        const thirdBatch = yield* reader.pull;
+        const fourthBatch = yield* reader.pull;
+
+        expect(firstBatch.slice(0, -1)).toEqual(
+          Array.from({ length: defaultParts.length - 1 }, () => '{"_tag":"Pong"}'),
+        );
+        expect(firstBatch.at(-1)).toBe(large);
+        expect(secondBatch.slice(0, -1)).toEqual(
+          Array.from({ length: largerParts.length - 1 }, () => '{"_tag":"Pong"}'),
+        );
+        expect(secondBatch.at(-1)).toBe(large);
+        expect(thirdBatch.at(-1)).toBe(large);
+        expect(fourthBatch).toEqual([binary]);
+      }).pipe(Effect.scoped),
   );
+
+  it("parses and clamps ackWindow query values safely", () => {
+    expect(parseSocketAckWindow(null)).toBe(1);
+    expect(parseSocketAckWindow(undefined)).toBe(1);
+    expect(parseSocketAckWindow("")).toBe(1);
+    expect(parseSocketAckWindow("0")).toBe(1);
+    expect(parseSocketAckWindow("-4")).toBe(1);
+    expect(parseSocketAckWindow("abc")).toBe(1);
+    expect(parseSocketAckWindow("4abc")).toBe(1);
+    expect(parseSocketAckWindow("1")).toBe(1);
+    expect(parseSocketAckWindow("2")).toBe(2);
+    expect(parseSocketAckWindow("4")).toBe(4);
+    expect(parseSocketAckWindow("99")).toBe(MAX_SOCKET_ACK_WINDOW);
+  });
 });

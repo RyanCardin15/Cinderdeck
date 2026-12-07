@@ -1,5 +1,5 @@
 {
-  "name": "@cinderdeck/tailscale",
+  "name": "@t3tools/tailscale",
   "private": true,
   "type": "module",
   "exports": {
@@ -13,8 +13,8 @@
     "test": "vp test run --config ../../vite.config.ts --dir ."
   },
   "dependencies": {
-    "@cinderdeck/contracts": "workspace:*",
-    "@cinderdeck/shared": "workspace:*",
+    "@t3tools/contracts": "workspace:*",
+    "@t3tools/shared": "workspace:*",
     "effect": "catalog:"
   },
   "devDependencies": {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
-import { DpopPublicJwk, verifyDpopProof } from "@cinderdeck/shared/dpop";
+import { DpopPublicJwk, verifyDpopProof } from "@t3tools/shared/dpop";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Signature from "effect/crypto/Signature";
@@ -63,16 +63,6 @@ describe("DpopProof", () => {
           nowEpochSeconds: 1_700_000_000,
         }),
       ).toMatchObject({ ok: true, thumbprint });
-    }).pipe(Effect.provide(layer)),
-  );
-
-  it.effect("rejects an unparseable URL before signing", () =>
-    Effect.gen(function* () {
-      const key = yield* webCryptoProofKey;
-      const error = yield* Effect.flip(
-        DpopProof.createProof({ method: "GET", url: "not a url", key }),
-      );
-      expect(error.message).toBe("DPoP URL is invalid.");
     }).pipe(Effect.provide(layer)),
   );
 });

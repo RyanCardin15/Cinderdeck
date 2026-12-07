@@ -1,8 +1,8 @@
-import type { DiscoveredLocalServer, ScopedThreadRef } from "@cinderdeck/contracts";
+import type { DiscoveredLocalServer, ScopedThreadRef } from "@t3tools/contracts";
 import {
   mapAtomCommandResult,
   type AtomCommandResult,
-} from "@cinderdeck/client-runtime/state/runtime";
+} from "@t3tools/client-runtime/state/runtime";
 
 import { resolveDiscoveredServerUrl } from "~/browser/browserTargetResolver";
 import type { BrowserSettingsReadError, OpenPreviewMutation } from "~/browser/openFileInPreview";

@@ -7,7 +7,7 @@ import type {
 } from "@pierre/trees";
 
 import { resolveFileDiffPath } from "~/lib/diffRendering";
-import { basenameOfPath, resolvePierreIconForEntry, CINDERDECK_PIERRE_ICONS } from "~/pierre-icons";
+import { basenameOfPath, resolvePierreIconForEntry, T3_PIERRE_ICONS } from "~/pierre-icons";
 
 export interface DiffFileTreeEntry {
   readonly path: string;
@@ -50,7 +50,7 @@ export function diffFileTreeModel(paths: ReadonlyArray<string>) {
   const occupiedNames = new Set(paths.flatMap((path) => path.toLowerCase().split("/")));
   const selectionByModelPath = new Map<string, string>();
   const modelBySelectionPath = new Map<string, string>();
-  const byFileName: FileTreeIconConfig["byFileName"] = { ...CINDERDECK_PIERRE_ICONS.byFileName };
+  const byFileName: FileTreeIconConfig["byFileName"] = { ...T3_PIERRE_ICONS.byFileName };
   const modelPaths = paths.map((path) => {
     if (!directories.has(`${path}/`)) return path;
     let modelPath = path;
@@ -68,7 +68,7 @@ export function diffFileTreeModel(paths: ReadonlyArray<string>) {
     paths: modelBySelectionPath.size === 0 ? paths : modelPaths,
     selectionPath: (modelPath: string) => selectionByModelPath.get(modelPath) ?? modelPath,
     modelPath: (path: string) => modelBySelectionPath.get(path) ?? path,
-    icons: modelBySelectionPath.size === 0 ? CINDERDECK_PIERRE_ICONS : { ...CINDERDECK_PIERRE_ICONS, byFileName },
+    icons: modelBySelectionPath.size === 0 ? T3_PIERRE_ICONS : { ...T3_PIERRE_ICONS, byFileName },
   };
 }
 
@@ -83,49 +83,6 @@ export function collectDirectoryPaths(paths: ReadonlyArray<string>): ReadonlyArr
     }
   }
   return [...directories];
-}
-
-export function diffFileTreePositions(paths: ReadonlyArray<string>): ReadonlyMap<string, number> {
-  const positions = new Map<string, number>();
-  paths.forEach((path, index) => {
-    positions.set(path, index);
-    let directory = "";
-    for (const segment of path.split("/").slice(0, -1)) {
-      directory += `${segment}/`;
-      if (!positions.has(directory)) positions.set(directory, index);
-    }
-  });
-  return positions;
-}
-
-// A flat list in tree order: each directory stays contiguous, siblings ranked as
-// compareDiffFileTreeEntries ranks them, so the list never disagrees with the tree.
-export function orderDiffFilesLikeTree(
-  files: ReadonlyArray<FileDiffMetadata>,
-): ReadonlyArray<FileDiffMetadata> {
-  const paths = files.map(resolveFileDiffPath);
-  const positions = diffFileTreePositions(paths);
-  const keys = paths.map((path) => {
-    const key: number[] = [];
-    let directory = "";
-    for (const segment of path.split("/").slice(0, -1)) {
-      directory += `${segment}/`;
-      key.push(positions.get(directory)!);
-    }
-    key.push(positions.get(path)!);
-    return key;
-  });
-  return files
-    .map((file, index) => ({ file, key: keys[index]! }))
-    .toSorted((left, right) => {
-      const length = Math.min(left.key.length, right.key.length);
-      for (let index = 0; index < length; index++) {
-        const difference = left.key[index]! - right.key[index]!;
-        if (difference !== 0) return difference;
-      }
-      return left.key.length - right.key.length;
-    })
-    .map(({ file }) => file);
 }
 
 export function compareDiffFileTreeEntries(

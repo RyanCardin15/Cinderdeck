@@ -14,6 +14,7 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import expo.modules.kotlin.AppContext
 import expo.modules.kotlin.modules.Module
@@ -23,37 +24,34 @@ import expo.modules.kotlin.views.ExpoView
 
 class T3SecretInputModule : Module() {
   override fun definition() = ModuleDefinition {
-    Name("CinderdeckSecretInput")
+    Name("T3SecretInput")
 
-    View(CinderdeckSecretInputView::class) {
-      Prop("value") { view: CinderdeckSecretInputView, value: String -> view.setValue(value) }
-      Prop("placeholder") { view: CinderdeckSecretInputView, value: String ->
+    View(T3SecretInputView::class) {
+      Prop("value") { view: T3SecretInputView, value: String -> view.setValue(value) }
+      Prop("placeholder") { view: T3SecretInputView, value: String ->
         view.input.hint = value
       }
       // Not "accessibilityLabel": React Native applies that to the outer view, not the EditText.
-      Prop("inputLabel") { view: CinderdeckSecretInputView, value: String ->
+      Prop("inputLabel") { view: T3SecretInputView, value: String ->
         view.input.contentDescription = value
       }
-      Prop("textColor") { view: CinderdeckSecretInputView, value: Int ->
-        view.input.setTextColor(value)
-      }
-      Prop("placeholderColor") { view: CinderdeckSecretInputView, value: Int ->
+      Prop("textColor") { view: T3SecretInputView, value: Int -> view.input.setTextColor(value) }
+      Prop("placeholderColor") { view: T3SecretInputView, value: Int ->
         view.input.setHintTextColor(value)
       }
-      Prop("cursorColor") { view: CinderdeckSecretInputView, value: Int ->
-        view.setCursorColor(value)
-      }
-      Prop("fontSize") { view: CinderdeckSecretInputView, value: Float ->
+      Prop("cursorColor") { view: T3SecretInputView, value: Int -> view.setCursorColor(value) }
+      Prop("fontSize") { view: T3SecretInputView, value: Float ->
         view.input.setTextSize(TypedValue.COMPLEX_UNIT_DIP, value)
       }
-      Prop("editable") { view: CinderdeckSecretInputView, value: Boolean ->
-        view.input.isEnabled =
-          value
-      }
-      Prop("revealed") { view: CinderdeckSecretInputView, value: Boolean ->
-        view.setRevealed(value)
+      Prop("editable") { view: T3SecretInputView, value: Boolean -> view.input.isEnabled = value }
+      Prop("revealed") { view: T3SecretInputView, value: Boolean -> view.setRevealed(value) }
+      Prop("returnKey") { view: T3SecretInputView, value: String ->
+        view.input.imeOptions =
+          if (value == "next") EditorInfo.IME_ACTION_NEXT else EditorInfo.IME_ACTION_DONE
       }
       Events("onChangeText", "onSubmit")
+
+      AsyncFunction("focus") { view: T3SecretInputView -> view.focusInput() }
     }
   }
 }
@@ -63,10 +61,7 @@ class T3SecretInputModule : Module() {
  * credential autofill, so password managers offer logins above the keyboard; this view owns the
  * EditText so it can.
  */
-class CinderdeckSecretInputView(
-  context: Context,
-  appContext: AppContext
-) : ExpoView(context, appContext) {
+class T3SecretInputView(context: Context, appContext: AppContext) : ExpoView(context, appContext) {
   // Yoga sizes this view; the EditText inside is laid out by Android.
   override val shouldUseAndroidLayout = true
 
@@ -115,7 +110,12 @@ class CinderdeckSecretInputView(
       }
     )
     input.setOnEditorActionListener { _, actionId, event ->
-      if (actionId == EditorInfo.IME_ACTION_DONE || event?.keyCode == KeyEvent.KEYCODE_ENTER) {
+      // Next is submitted too: JS moves focus to the following field.
+      if (
+        actionId == EditorInfo.IME_ACTION_DONE ||
+        actionId == EditorInfo.IME_ACTION_NEXT ||
+        event?.keyCode == KeyEvent.KEYCODE_ENTER
+      ) {
         // Hardware Enter reports IME_NULL on Android 13 and earlier, and both key down and key up.
         if (event == null || event.action == KeyEvent.ACTION_DOWN) {
           onSubmit(mapOf("value" to input.text.toString()))
@@ -157,6 +157,12 @@ class CinderdeckSecretInputView(
     input.transformationMethod = method
     if (start >= 0 && end >= 0) input.setSelection(start, end)
     applyingValue = false
+  }
+
+  fun focusInput() {
+    input.requestFocus()
+    val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+    imm?.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
   }
 
   fun setCursorColor(color: Int) {

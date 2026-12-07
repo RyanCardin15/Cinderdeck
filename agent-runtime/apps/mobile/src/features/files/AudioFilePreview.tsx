@@ -1,5 +1,6 @@
 import { Button } from "../../components/ui/Button";
 import { useAudioPlayerStatus } from "expo-audio";
+import { T, useGT } from "gt-react-native";
 import { useEffect, useState } from "react";
 import { AppState, View } from "react-native";
 import { AppText as Text } from "../../components/ui/AppText";
@@ -14,6 +15,7 @@ function timestamp(seconds: number) {
 
 export function AudioFilePreview(props: { uri: string; onRetry: () => void }) {
   const player = usePlaybackAudioPlayer(props.uri);
+  const gt = useGT();
   const status = useAudioPlayerStatus(player);
   const [playbackRequested, setPlaybackRequested] = useState(false);
   const playback = createAudioPlaybackSession(player, false, setPlaybackRequested);
@@ -21,12 +23,12 @@ export function AudioFilePreview(props: { uri: string; onRetry: () => void }) {
   // Video teardown deactivates the shared iOS session, which would stop this player.
   useMediaAudioSessionHold(status.playing);
   const fullscreenVideoOpen = useFullscreenVideoOpen();
-  // oxlint-disable-next-line cinderdeck/no-unreasoned-state-sync -- keeps the shared audio session in step with the native player status and fullscreen video
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps the shared audio session in step with the native player status and fullscreen video
   useEffect(() => {
     if (fullscreenVideoOpen || status.didJustFinish || status.error) playback.pause();
     else playback.playingChanged(status.playing);
   }, [fullscreenVideoOpen, status.didJustFinish, status.error, status.playing, playback]);
-  // oxlint-disable-next-line cinderdeck/no-unreasoned-state-sync -- subscribes to AppState to pause playback in the background, and pauses on cleanup
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to AppState to pause playback in the background, and pauses on cleanup
   useEffect(() => {
     const subscription = AppState.addEventListener("change", (state) => {
       if (state !== "active") playback.pause();
@@ -49,13 +51,17 @@ export function AudioFilePreview(props: { uri: string; onRetry: () => void }) {
         <Button
           label="−15s"
           tone="text"
-          accessibilityLabel="Back 15 seconds"
+          accessibilityLabel={gt`Back 15 seconds`}
           disabled={!status.isLoaded}
           onPress={() => seek(Math.max(0, status.currentTime - 15))}
         />
         <Button
           label={
-            playbackRequested || status.playing ? "Pause" : !status.isLoaded ? "Loading…" : "Play"
+            playbackRequested || status.playing
+              ? gt`Pause`
+              : !status.isLoaded
+                ? gt`Loading…`
+                : gt`Play`
           }
           tone="secondary"
           disabled={!status.isLoaded && !playbackRequested}
@@ -76,7 +82,7 @@ export function AudioFilePreview(props: { uri: string; onRetry: () => void }) {
         <Button
           label="+15s"
           tone="text"
-          accessibilityLabel="Forward 15 seconds"
+          accessibilityLabel={gt`Forward 15 seconds`}
           disabled={!status.isLoaded}
           onPress={() => seek(Math.min(status.duration, status.currentTime + 15))}
         />
@@ -84,10 +90,10 @@ export function AudioFilePreview(props: { uri: string; onRetry: () => void }) {
       {status.error || seekError ? (
         <View className="items-center gap-3">
           <Text className="text-center text-foreground">
-            This audio could not be played. Try again or save it to open in another app.
+            <T>This audio could not be played. Try again or save it to open in another app.</T>
           </Text>
           <View className="items-center">
-            <Button label="Try again" tone="secondary" onPress={props.onRetry} />
+            <Button label={gt`Try again`} tone="secondary" onPress={props.onRetry} />
           </View>
         </View>
       ) : null}

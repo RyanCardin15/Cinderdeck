@@ -1,4 +1,4 @@
-import type { ProjectEntry } from "@cinderdeck/contracts";
+import type { ProjectEntry } from "@t3tools/contracts";
 
 export interface FileTreeNode {
   readonly path: string;

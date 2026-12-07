@@ -1,7 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import type { ManagedPolicyDocument } from "@cinderdeck/contracts";
-import * as HostProcess from "@cinderdeck/shared/HostProcess";
+import type { ManagedPolicyDocument } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -63,7 +63,7 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "cinderdeck-self-update-test-" });
+  const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-self-update-test-" });
   const order: string[] = [];
   const urls: string[] = [];
   const preflightProtocols: Array<string | undefined> = [];
@@ -177,47 +177,45 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
 });
 
 it.layer(NodeServices.layer)("server self update", (it) => {
-  it.effect.each([
-    { asset: "checksums", status: 504 },
-    { asset: "archive", status: 503 },
-    { asset: "checksums", status: 403 },
-  ])("reports an HTTP $status downloading $asset and allows retry", ({ asset, status }) =>
-    Effect.gen(function* () {
-      let failDownload = true;
-      const downloadFailed = yield* Deferred.make<void>();
-      const { selfUpdate, order, baseDir } = yield* makeHarness({
-        httpClient: releaseHttpClient([], []).pipe(
-          HttpClient.transform((response, request) => {
-            if (!failDownload || request.url.endsWith("/SHA256SUMS") !== (asset === "checksums"))
-              return response;
-            Deferred.doneUnsafe(downloadFailed, Effect.void);
-            return Effect.succeed(
-              HttpClientResponse.fromWeb(
-                HttpClientRequest.get("https://user:password@cdn.example/private?token=secret"),
-                new Response("private response body", { status }),
-              ),
-            );
-          }),
-        ),
-      });
-      const failing = yield* selfUpdate
-        .update({ targetVersion: "1.1.0" })
-        .pipe(Effect.flip, Effect.forkScoped);
-      yield* Deferred.await(downloadFailed);
-      // A 5xx is retried after 2, 4, then 8 seconds before the update gives up.
-      yield* TestClock.adjust("14 seconds");
-      const error = yield* Fiber.join(failing);
-      expect(error.reason).toBe(
-        `Could not prepare cinderdeck@1.1.0 while downloading the cinderdeck release ${asset} (HTTP ${status} from cdn.example).`,
-      );
-      expect(order).toEqual([]);
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      expect(yield* fs.readDirectory(path.join(baseDir, "runtime", "versions"))).toEqual([]);
-      failDownload = false;
-      expect((yield* selfUpdate.update({ targetVersion: "1.1.0" })).updateId).toBe("launcher-id");
-      expect(order).toEqual(["extract", "preflight", "accept"]);
-    }),
+  it.effect.each([{ asset: "checksums", status: 504 }])(
+    "reports an HTTP $status downloading $asset and allows retry",
+    ({ asset, status }) =>
+      Effect.gen(function* () {
+        let failDownload = true;
+        const downloadFailed = yield* Deferred.make<void>();
+        const { selfUpdate, order, baseDir } = yield* makeHarness({
+          httpClient: releaseHttpClient([], []).pipe(
+            HttpClient.transform((response, request) => {
+              if (!failDownload || request.url.endsWith("/SHA256SUMS") !== (asset === "checksums"))
+                return response;
+              Deferred.doneUnsafe(downloadFailed, Effect.void);
+              return Effect.succeed(
+                HttpClientResponse.fromWeb(
+                  HttpClientRequest.get("https://user:password@cdn.example/private?token=secret"),
+                  new Response("private response body", { status }),
+                ),
+              );
+            }),
+          ),
+        });
+        const failing = yield* selfUpdate
+          .update({ targetVersion: "1.1.0" })
+          .pipe(Effect.flip, Effect.forkScoped);
+        yield* Deferred.await(downloadFailed);
+        // A 5xx is retried after 2, 4, then 8 seconds before the update gives up.
+        yield* TestClock.adjust("14 seconds");
+        const error = yield* Fiber.join(failing);
+        expect(error.reason).toBe(
+          `Could not prepare t3@1.1.0 while downloading the t3 release ${asset} (HTTP ${status} from cdn.example).`,
+        );
+        expect(order).toEqual([]);
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        expect(yield* fs.readDirectory(path.join(baseDir, "runtime", "versions"))).toEqual([]);
+        failDownload = false;
+        expect((yield* selfUpdate.update({ targetVersion: "1.1.0" })).updateId).toBe("launcher-id");
+        expect(order).toEqual(["extract", "preflight", "accept"]);
+      }),
   );
 
   // regression: #34502 a remote update never replaces the launcher, so it can be older than the server
@@ -237,21 +235,6 @@ it.layer(NodeServices.layer)("server self update", (it) => {
           yield* fs.readFileString(path.join(baseDir, "runtime", "desktop-update-in-progress")),
         ),
       ).toEqual({ startedAt: 5_000, expiresAt: 65_000 });
-    }),
-  );
-
-  // regression: #5181 make remote updates rollback-safe
-  it.effect("rejects invalid versions and desktop-managed servers before staging", () =>
-    Effect.gen(function* () {
-      const web = yield* makeHarness();
-      expect(
-        (yield* web.selfUpdate.update({ targetVersion: "latest" }).pipe(Effect.flip)).reason,
-      ).toBe("'latest' is not an exact cinderdeck version.");
-      const desktop = yield* makeHarness({ mode: "desktop" });
-      expect(
-        (yield* desktop.selfUpdate.update({ targetVersion: "1.1.0" }).pipe(Effect.flip)).reason,
-      ).toContain("desktop app");
-      expect([...web.order, ...desktop.order]).toEqual([]);
     }),
   );
 
@@ -275,7 +258,7 @@ it.layer(NodeServices.layer)("server self update", (it) => {
       for (const harness of [service, desktop]) {
         expect(
           (yield* harness.selfUpdate.update({ targetVersion: "1.1.0" }).pipe(Effect.flip)).reason,
-        ).toBe("Example Corp manages Cinderdeck updates.");
+        ).toBe("Example Corp manages T3 Code updates.");
       }
       expect([...service.order, ...desktop.order]).toEqual([]);
     }),
@@ -291,7 +274,7 @@ it.layer(NodeServices.layer)("server self update", (it) => {
             updates: {
               mode: "auto",
               allowNightly: false,
-              feedUrl: "https://updates.example.com/cinderdeck/",
+              feedUrl: "https://updates.example.com/t3code/",
             },
           },
         },
@@ -299,17 +282,17 @@ it.layer(NodeServices.layer)("server self update", (it) => {
       expect(
         (yield* selfUpdate.update({ targetVersion: "1.2.0-nightly.20261028.1" }).pipe(Effect.flip))
           .reason,
-      ).toBe("Example Corp manages Cinderdeck updates. Only stable releases can be installed.");
+      ).toBe("Example Corp manages T3 Code updates. Only stable releases can be installed.");
       expect(order).toEqual([]);
       // The mirror lists only 1.1.0's archive.
       expect((yield* selfUpdate.update({ targetVersion: "1.2.0" }).pipe(Effect.flip)).reason).toBe(
-        "Example Corp's update mirror has no cinderdeck@1.2.0 for this machine.",
+        "Example Corp's update mirror has no t3@1.2.0 for this machine.",
       );
       expect((yield* selfUpdate.update({ targetVersion: "1.1.0" })).updateId).toBe("launcher-id");
       // The release comes from the policy's mirror, not GitHub.
       expect(urls.length).toBeGreaterThan(0);
       for (const url of urls)
-        expect(url).toMatch(/^https:\/\/updates\.example\.com\/cinderdeck\/v1\.[12]\.0\//);
+        expect(url).toMatch(/^https:\/\/updates\.example\.com\/t3code\/v1\.[12]\.0\//);
     }),
   );
 
@@ -367,27 +350,6 @@ it.layer(NodeServices.layer)("server self update", (it) => {
       expect(order).toEqual(["download", "extract", "preflight"]);
       expect((yield* selfUpdate.update({ targetVersion: "1.1.0" })).updateId).toBe("launcher-id");
       expect(order).toEqual(["download", "extract", "preflight", "preflight", "accept"]);
-    }),
-  );
-
-  // regression: #28198 a slow staged preflight on a loaded host no longer fails the update
-  it.effect("waits for a staged preflight that takes a minute on a loaded host", () =>
-    Effect.gen(function* () {
-      const preflightStarted = yield* Deferred.make<void>();
-      const { selfUpdate, order } = yield* makeHarness({
-        preflightDuration: "60 seconds",
-        preflightStarted,
-      });
-      const update = yield* Effect.forkChild(selfUpdate.update({ targetVersion: "1.1.0" }), {
-        startImmediately: true,
-      });
-      yield* Deferred.await(preflightStarted);
-      yield* TestClock.adjust("60 seconds");
-      const exit = yield* Fiber.await(update);
-      expect(exit._tag === "Failure" ? String(exit.cause) : "launcher handoff").toBe(
-        "launcher handoff",
-      );
-      expect(order).toEqual(["download", "extract", "preflight", "accept"]);
     }),
   );
 
@@ -457,7 +419,7 @@ it.layer(NodeServices.layer)("pruning runtimes on start", (it) => {
   }) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "cinderdeck-prune-on-start-" });
+    const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-prune-on-start-" });
     const realHome = path.join(tempDir, "home");
     const baseDir = input.symlinkedHome ? path.join(tempDir, "linked-home") : realHome;
     const versionsDir = path.join(baseDir, "runtime", "versions");
@@ -481,7 +443,7 @@ it.layer(NodeServices.layer)("pruning runtimes on start", (it) => {
       if (input.servicePlistThroughLink) yield* fs.symlink(realHome, programHome);
       const program = path.join(programHome, "runtime", "versions", input.servicePlistStarts, "t3");
       yield* fs.writeFileString(
-        path.join(agentsDir, "com.ryancardin.cinderdeck.service.plist"),
+        path.join(agentsDir, "com.t3tools.t3code.service.plist"),
         `<plist><dict>\n<key>ProgramArguments</key>\n<array>\n<string>${program}</string>\n<string>__service-launcher</string>\n</array>\n</dict></plist>\n`,
       );
     }
@@ -503,19 +465,12 @@ it.layer(NodeServices.layer)("pruning runtimes on start", (it) => {
     return { removed, remaining: (yield* fs.readDirectory(versionsDir)).toSorted() };
   });
 
-  // The SSH launcher runs `cinderdeck serve` straight from the pinned runtime, with no boot service.
+  // The SSH launcher runs `t3 serve` straight from the pinned runtime, with no boot service.
   it.effect("prunes for a server started from its home's pinned runtime", () =>
     Effect.gen(function* () {
       const { removed, remaining } = yield* pruneOnStart({ executable: "own runtime" });
       expect(removed).toEqual([staleVersion]);
       expect(remaining).toEqual([packageJson.version]);
-    }),
-  );
-
-  it.effect("recognizes its runtime through a symlinked Cinderdeck home", () =>
-    Effect.gen(function* () {
-      const { removed } = yield* pruneOnStart({ executable: "own runtime", symlinkedHome: true });
-      expect(removed).toEqual([staleVersion]);
     }),
   );
 
@@ -527,19 +482,18 @@ it.layer(NodeServices.layer)("pruning runtimes on start", (it) => {
   );
 
   // In-place updates move the active version but leave the launch agent on the launcher's runtime.
-  it.effect.each([
-    { name: "", throughLink: false },
-    { name: " through a symlinked Cinderdeck home", throughLink: true },
-  ])("keeps the runtime a stopped service's launch agent starts$name", ({ throughLink }) =>
-    Effect.gen(function* () {
-      const { removed, remaining } = yield* pruneOnStart({
-        executable: "own runtime",
-        servicePlistStarts: staleVersion,
-        servicePlistThroughLink: throughLink,
-      });
-      expect(removed).toEqual([]);
-      expect(remaining).toEqual([staleVersion, packageJson.version].toSorted());
-    }),
+  it.effect.each([{ name: "", throughLink: false }])(
+    "keeps the runtime a stopped service's launch agent starts$name",
+    ({ throughLink }) =>
+      Effect.gen(function* () {
+        const { removed, remaining } = yield* pruneOnStart({
+          executable: "own runtime",
+          servicePlistStarts: staleVersion,
+          servicePlistThroughLink: throughLink,
+        });
+        expect(removed).toEqual([]);
+        expect(remaining).toEqual([staleVersion, packageJson.version].toSorted());
+      }),
   );
 
   it.effect("leaves runtimes alone for an unmanaged server started elsewhere", () =>

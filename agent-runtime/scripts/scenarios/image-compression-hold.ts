@@ -20,7 +20,7 @@ declare global {
   }
 }
 
-/** Installs the hold before the app loads; call before `cinderdeck.open`. */
+/** Installs the hold before the app loads; call before `t3.open`. */
 export const holdImageCompression = (browser: Browser) =>
   browser.addInitScript(() => {
     const hold: CompressionHold = {
@@ -62,6 +62,10 @@ export const holdImageCompression = (browser: Browser) =>
     const convertToBlob = OffscreenCanvas.prototype.convertToBlob;
     OffscreenCanvas.prototype.convertToBlob = function (options) {
       return track(() => convertToBlob.call(this, options));
+    };
+    const arrayBuffer = Blob.prototype.arrayBuffer;
+    Blob.prototype.arrayBuffer = function () {
+      return track(() => arrayBuffer.call(this));
     };
     const readAsDataURL = FileReader.prototype.readAsDataURL;
     FileReader.prototype.readAsDataURL = function (blob) {

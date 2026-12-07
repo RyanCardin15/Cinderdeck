@@ -1,6 +1,6 @@
 {
-  "name": "@cinderdeck/contracts",
-  "version": "0.1.9",
+  "name": "@t3tools/contracts",
+  "version": "0.1.14",
   "private": true,
   "files": [
     "dist"
@@ -18,14 +18,6 @@
     "./relay": {
       "types": "./src/relay.ts",
       "import": "./src/relay.ts"
-    },
-    "./deckhand/computerUse": {
-      "types": "./src/deckhand/computerUse.ts",
-      "import": "./src/deckhand/computerUse.ts"
-    },
-    "./deckhand/agenticGraph": {
-      "types": "./src/deckhand/agenticGraph.ts",
-      "import": "./src/deckhand/agenticGraph.ts"
     }
   },
   "scripts": {

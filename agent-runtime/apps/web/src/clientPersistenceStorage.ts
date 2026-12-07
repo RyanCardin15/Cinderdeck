@@ -1,4 +1,4 @@
-import { ClientSettingsSchema, type ClientSettings } from "@cinderdeck/contracts";
+import { ClientSettingsSchema, type ClientSettings } from "@t3tools/contracts";
 
 import { getLocalStorageItem, setLocalStorageItem } from "./hooks/useLocalStorage";
 

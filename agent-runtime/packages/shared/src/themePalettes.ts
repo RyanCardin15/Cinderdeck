@@ -94,12 +94,20 @@ export const THEME_COLOR_ROLES = [
 export type ThemeColorRole = (typeof THEME_COLOR_ROLES)[number];
 export type ThemeColors = Readonly<Record<ThemeColorRole, string>>;
 export type ThemeVariants = Readonly<Partial<Record<ThemeAppearance, ThemeColors>>>;
+/** Code colors by Highlights token type, such as `keyword`; `foreground` is unscoped code. */
+export type ThemeSyntax = Readonly<
+  Record<
+    string,
+    Readonly<{ color?: string; font_style?: "italic" | "normal"; font_weight?: 400 | 700 }>
+  >
+>;
 export type ThemeDefinition = Readonly<{
   id: string;
   label: string;
   appearance: ThemeAppearance;
   colors: ThemeColors;
   variants?: ThemeVariants;
+  syntax?: Readonly<Partial<Record<ThemeAppearance, ThemeSyntax>>>;
   collection?: Readonly<{ id: string; label: string }>;
   sidebarArtwork?: boolean;
   managed?: boolean;
@@ -107,7 +115,7 @@ export type ThemeDefinition = Readonly<{
   css?: string;
 }>;
 
-export const CINDERDECK_LIGHT_THEME_COLORS: ThemeColors = {
+export const T3_CODE_LIGHT_THEME_COLORS: ThemeColors = {
   searchMatchBackground: "#ffde8b",
   searchMatchForeground: "#21180a",
   searchMatchActiveBackground: "#eea52b",
@@ -171,7 +179,7 @@ export const CINDERDECK_LIGHT_THEME_COLORS: ThemeColors = {
   terminalScrollbarHover: "#bdbdbd",
 };
 
-export const CINDERDECK_DARK_THEME_COLORS: ThemeColors = {
+export const T3_CODE_DARK_THEME_COLORS: ThemeColors = {
   searchMatchBackground: "#8c6c1f",
   searchMatchForeground: "#f5f5f5",
   searchMatchActiveBackground: "#eea52b",
@@ -235,9 +243,9 @@ export const CINDERDECK_DARK_THEME_COLORS: ThemeColors = {
   terminalScrollbarHover: "#363636",
 };
 
-export const CINDERDECK_CHAT_THEME: ThemeDefinition = {
+export const T3_CHAT_THEME: ThemeDefinition = {
   id: "t3-chat",
-  label: "Cinderdeck Chat",
+  label: "T3 Chat",
   appearance: "light",
   colors: {
     canvas: "oklch(0.982446 0.010114 325.653)",
@@ -911,7 +919,7 @@ export const IRIS_THEME: ThemeDefinition = {
 };
 
 export const BUILT_IN_THEMES: ReadonlyArray<ThemeDefinition> = [
-  CINDERDECK_CHAT_THEME,
+  T3_CHAT_THEME,
   GROVE_THEME,
   OCEAN_THEME,
   EMBER_THEME,

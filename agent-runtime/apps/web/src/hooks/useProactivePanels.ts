@@ -1,11 +1,12 @@
-import type { RunId, ScopedThreadRef, ThreadLinkedPullRequest } from "@cinderdeck/contracts";
-import { scopedThreadKey } from "@cinderdeck/client-runtime/environment";
+import type { RunId, ScopedThreadRef, ThreadLinkedPullRequest } from "@t3tools/contracts";
+import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { useEffect, useRef } from "react";
 import { useDiffPanelStore } from "../diffPanelStore";
 import {
   selectActiveRightPanelSurface,
   pullRequestSurface,
   useRightPanelStore,
+  withPullRequestUrlHost,
 } from "../rightPanelStore";
 import type { TurnDiffSummary } from "../types";
 import {
@@ -69,7 +70,7 @@ export function useProactivePanels(input: {
   > | null>(null);
   const threadKey = threadRef ? scopedThreadKey(threadRef) : null;
 
-  // oxlint-disable-next-line cinderdeck/no-unreasoned-state-sync -- opens proactive surfaces in the right panel store as runs and linked PRs change
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- opens proactive surfaces in the right panel store as runs and linked PRs change
   useEffect(() => {
     if (threadKey === null || threadRef === null) {
       proactivePanelObservationRef.current = null;
@@ -103,7 +104,7 @@ export function useProactivePanels(input: {
     if (followSelectedPullRequest && linkedThreadPullRequest !== null) {
       panels.openProactive(
         threadRef,
-        pullRequestSurface(linkedThreadPullRequest),
+        pullRequestSurface(withPullRequestUrlHost(linkedThreadPullRequest)),
         userActionRevision,
         true,
       );
@@ -137,7 +138,7 @@ export function useProactivePanels(input: {
       ) {
         panels.openProactive(
           threadRef,
-          pullRequestSurface(linkedThreadPullRequest),
+          pullRequestSurface(withPullRequestUrlHost(linkedThreadPullRequest)),
           userActionRevision,
         );
       }

@@ -51,6 +51,3 @@ node_modules/
 .pnpm-store/
 
 /packages/ssh/.ssh-launcher-test-*/
-
-# Local native computer-use helper builds
-/.deckhand/

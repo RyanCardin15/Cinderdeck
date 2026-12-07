@@ -3,9 +3,9 @@ import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
-import { OrchestrationWorkflowFileError } from "@cinderdeck/contracts";
+import { OrchestrationWorkflowFileError } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
-import * as HostProcess from "@cinderdeck/shared/HostProcess";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 
 export interface WorkflowFileIdentity {
   readonly dev: number;
@@ -109,8 +109,13 @@ export const readContainedWorkflowFile = Effect.fn("orchestration.readContainedW
           const truncated = stat.size > buffer.length;
           const offset = input.tail ? stat.size - buffer.length : 0;
           const { bytesRead } = await handle.read(buffer, 0, buffer.length, offset);
+          const bytes = buffer.subarray(0, bytesRead);
           return {
-            contents: buffer.subarray(0, bytesRead).toString("utf8"),
+            // A streaming decode holds back a character the head cap split instead of emitting U+FFFD.
+            contents:
+              truncated && !input.tail
+                ? new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes, { stream: true })
+                : bytes.toString("utf8"),
             truncated,
             startOffset: offset,
             endOffset: offset + bytesRead,

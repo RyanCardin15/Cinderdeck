@@ -1,8 +1,8 @@
 import {
   requireSettingsSecretLiteral,
   type SettingsSecretUnresolvedError,
-} from "@cinderdeck/contracts";
-import { normalizeHost } from "@cinderdeck/source-control-core/server/pullRequestUtils";
+} from "@t3tools/contracts";
+import { normalizeHost } from "@t3tools/source-control-core/server/pullRequestUtils";
 import * as Cache from "effect/Cache";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -13,9 +13,9 @@ import * as Option from "effect/Option";
 import * as PlatformError from "effect/PlatformError";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
-import * as HostProcess from "@cinderdeck/shared/HostProcess";
-import * as SourceControlHost from "@cinderdeck/source-control-core/server/SourceControlHost";
-import { readSourceControlHostSettings } from "@cinderdeck/source-control-core/shared/definition";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
+import { readSourceControlHostSettings } from "@t3tools/source-control-core/shared/definition";
 
 import * as GitCafeClient from "../shared/definition.ts";
 
@@ -55,10 +55,20 @@ export class GitCafeCliFailedError extends Schema.TaggedError<GitCafeCliFailedEr
   }
 }
 
+export class GitCafeCliTimeoutError extends Schema.TaggedError<GitCafeCliTimeoutError>()(
+  "GitCafeCliTimeoutError",
+  { host: Schema.String, timeoutMs: Schema.Number, cause: Schema.Defect() },
+) {
+  override get message(): string {
+    return `The GitCafe CLI did not hand over a credential for ${this.host} within ${this.timeoutMs / 1000} seconds. The server may be overloaded; try again.`;
+  }
+}
+
 export type GitCafeCredentialUnavailableError =
   | GitCafeCliMissingError
   | GitCafeNotSignedInError
   | GitCafeCliFailedError
+  | GitCafeCliTimeoutError
   | SettingsSecretUnresolvedError;
 
 export class GitCafeCredentials extends Context.Service<
@@ -72,7 +82,7 @@ export class GitCafeCredentials extends Context.Service<
       host: string,
     ) => Effect.Effect<Readonly<Record<string, string>>, SettingsSecretUnresolvedError>;
   }
->()("@cinderdeck/source-control-gitcafe/server/GitCafeCredentials") {}
+>()("@t3tools/source-control-gitcafe/server/GitCafeCredentials") {}
 
 const DEFAULT_HOST = "git.cafe";
 
@@ -123,7 +133,9 @@ export const make = Effect.gen(function* () {
             ? new GitCafeCliMissingError({ host })
             : error._tag === "VcsProcessExitError"
               ? new GitCafeNotSignedInError({ host })
-              : new GitCafeCliFailedError({ host, cause: error }),
+              : error._tag === "VcsProcessTimeoutError"
+                ? new GitCafeCliTimeoutError({ host, timeoutMs: error.timeoutMs, cause: error })
+                : new GitCafeCliFailedError({ host, cause: error }),
         ),
         Effect.map((output) => credentialPassword(output.stdout)),
         Effect.filterOrFail(
@@ -164,7 +176,10 @@ export const make = Effect.gen(function* () {
       Exit.isSuccess(exit)
         ? TOKEN_TTL
         : Exit.findErrorOption(exit).pipe(
-              Option.exists((error) => error._tag === "GitCafeCliFailedError"),
+              Option.exists(
+                (error) =>
+                  error._tag === "GitCafeCliFailedError" || error._tag === "GitCafeCliTimeoutError",
+              ),
             )
           ? Duration.zero
           : MISSING_TTL,

@@ -1,8 +1,8 @@
 // @effect-diagnostics nodeBuiltinImport:off globalFetch:off - Tests exercise the real native loopback listener without an OpenAI account.
 import * as NodeHttp from "node:http";
 import { describe, expect, it } from "vite-plus/test";
-import { codexAuthDeliveryUrl, readCodexAuthDelivery } from "@cinderdeck/shared/codexAuthHandoff";
-import { EnvironmentId, ProviderInstanceId } from "@cinderdeck/contracts";
+import { codexAuthDeliveryUrl, readCodexAuthDelivery } from "@t3tools/shared/codexAuthHandoff";
+import { EnvironmentId, ProviderInstanceId } from "@t3tools/contracts";
 import { receiveCodexAuthCallback, cancelCodexAuthCallback } from "./CodexAuthCallback.ts";
 
 // Holds every probe socket until all ports are read, so one call never returns the same port twice.
@@ -77,7 +77,7 @@ describe("desktop Codex callback helper", () => {
     const expected = callback(authorizationUrl);
     const input = {
       authorizationUrl,
-      returnUrl: "https://app.cinderdeck.codes/settings/providers?environmentId=remote-one&instanceId=work",
+      returnUrl: "https://app.t3.codes/settings/providers?environmentId=remote-one&instanceId=work",
       environmentId: EnvironmentId.make("remote-one"),
       instanceId: ProviderInstanceId.make("work"),
       flowId: "flow-one",
@@ -128,25 +128,5 @@ describe("desktop Codex callback helper", () => {
         }),
       ).toBe(callback(authorizationUrl));
     }
-  });
-  it("allows two accounts to complete independently", async () => {
-    const [portA, portB] = await freePorts(2);
-    const a = request(portA!, "a".repeat(43));
-    const b = request(portB!, "c".repeat(43));
-    const openedA = Promise.withResolvers<void>();
-    const openedB = Promise.withResolvers<void>();
-    const receiveA = receiveCodexAuthCallback(a, async () => {
-      openedA.resolve();
-      await openedB.promise;
-      await fetch(callback(a));
-      return true;
-    });
-    const receiveB = receiveCodexAuthCallback(b, async () => {
-      openedB.resolve();
-      await openedA.promise;
-      await fetch(callback(b));
-      return true;
-    });
-    expect(await Promise.all([receiveA, receiveB])).toEqual([callback(a), callback(b)]);
   });
 });

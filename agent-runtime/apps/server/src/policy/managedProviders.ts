@@ -14,16 +14,15 @@ import {
   resolveProviderInstanceEnabled,
   type RuntimeMode,
   type ServerSettings,
-} from "@cinderdeck/contracts";
-import { acpRegistryClient } from "@cinderdeck/provider-acp-registry/client";
-import { cursorClient } from "@cinderdeck/provider-cursor/client";
-import { fxClient } from "@cinderdeck/provider-fx/client";
-import { grokClient } from "@cinderdeck/provider-grok/client";
-import { kiroClient } from "@cinderdeck/provider-kiro/client";
-import { museClient } from "@cinderdeck/provider-muse/client";
-import { openCodeClient } from "@cinderdeck/provider-opencode/client";
-import { piClient } from "@cinderdeck/provider-pi/client";
-import type { ProviderClientDefinition } from "@cinderdeck/provider-core/client";
+} from "@t3tools/contracts";
+import { acpRegistryClient } from "@t3tools/provider-acp-registry/client";
+import { cursorClient } from "@t3tools/provider-cursor/client";
+import { fxClient } from "@t3tools/provider-fx/client";
+import { kiroClient } from "@t3tools/provider-kiro/client";
+import { museClient } from "@t3tools/provider-muse/client";
+import { openCodeClient } from "@t3tools/provider-opencode/client";
+import { piClient } from "@t3tools/provider-pi/client";
+import type { ProviderClientDefinition } from "@t3tools/provider-core/client";
 
 interface KnownDriver {
   readonly label: string;
@@ -44,7 +43,6 @@ const known = (
 
 const PACKAGED_CLIENTS: ReadonlyArray<ProviderClientDefinition> = [
   cursorClient,
-  grokClient,
   fxClient,
   kiroClient,
   museClient,
@@ -54,7 +52,7 @@ const PACKAGED_CLIENTS: ReadonlyArray<ProviderClientDefinition> = [
 ];
 
 /**
- * Fields that make an instance launch without the settings a pin sets: managed Codex runs Cinderdeck's own
+ * Fields that make an instance launch without the settings a pin sets: managed Codex runs T3's own
  * runtime against OpenAI, and a server URL points OpenCode at a server it does not start. A policy
  * that owns a pin owns these too, holding each at the value given here, which clients still send
  * when they add an instance.
@@ -87,7 +85,7 @@ type PinnedConfigField = (typeof PINNED_CONFIG_FIELDS)[number];
 /**
  * Fields that decide what a provider starts and reads on startup; a driver has those its schema
  * has. Under a ceiling they are the administrator's: a wrapper binary, a skip-permissions flag, or
- * a config directory with allow rules each outrank Cinderdeck's mode, and no flag filter stops a wrapper.
+ * a config directory with allow rules each outrank T3 Code's mode, and no flag filter stops a wrapper.
  */
 const LAUNCH_CONFIG_FIELDS = [
   "binaryPath",
@@ -311,12 +309,14 @@ export function makeManagedProviders(
   // Windows reads a variable name without regard to case, so there a lock covers every spelling.
   const variableKey = (name: string) => (platform === "win32" ? name.toUpperCase() : name);
   for (const driver of limits.allowedDrivers ?? []) {
-    if (!KNOWN_DRIVERS.has(driver)) {
+    if (driver !== "grok" && !KNOWN_DRIVERS.has(driver)) {
       return { _tag: "Invalid", reason: `"${driver}" in allowedDrivers is not a known provider` };
     }
   }
   const pins = new Map<ProviderDriverKind, ManagedProviderInstance>();
   for (const [rawDriver, pin] of Object.entries(limits.instances ?? {})) {
+    // A policy from before the ACP driver was retired must still enforce its allowlist.
+    if (rawDriver === "grok") continue;
     const driver = ProviderDriverKind.make(rawDriver);
     const known = KNOWN_DRIVERS.get(driver);
     if (known === undefined) {

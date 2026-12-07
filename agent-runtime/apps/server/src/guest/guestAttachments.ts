@@ -2,10 +2,11 @@ import {
   GUEST_MESSAGE_MAX_ATTACHMENT_BYTES,
   GUEST_MESSAGE_MAX_ATTACHMENTS,
   isProviderSendTurnSupportedImageMimeType,
-} from "@cinderdeck/contracts";
-import { markdownDestinationHostPath } from "@cinderdeck/shared/markdownLinks";
-import { chatMarkdownImageSources } from "@cinderdeck/shared/markdownPipeline";
-import { isAbsolutePath, isNetworkPath } from "@cinderdeck/shared/path";
+} from "@t3tools/contracts";
+import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
+import { markdownDestinationHostPath } from "@t3tools/shared/markdownLinks";
+import { chatMarkdownImageSources } from "@t3tools/shared/markdownPipeline";
+import { isAbsolutePath, isNetworkPath } from "@t3tools/shared/path";
 
 /** A file from a guest's message request, saved by the multipart parser to a temporary path. */
 export interface GuestUpload {
@@ -91,11 +92,12 @@ export function repliesShowImage<Reply extends { readonly text: string }>(
  * Control characters and separators would break the name in headers and on disk, and direction
  * overrides would let `invoice\u202Efdp.exe` show as a PDF.
  */
-const safeName = (name: string, fallback: string) =>
-  name
+const safeName = (name: string, fallback: string) => {
+  const cleaned = name
     .replace(/[\p{Cc}\\/\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/gu, "_")
-    .trim()
-    .slice(0, 255) || fallback;
+    .trim();
+  return cleaned.slice(0, splitsSurrogatePair(cleaned, 255) ? 254 : 255) || fallback;
+};
 
 /**
  * The attachments a guest's files become, as the owner's composer takes them: supported images as

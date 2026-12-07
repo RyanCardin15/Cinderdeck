@@ -1,4 +1,4 @@
-import { ProviderInstanceId } from "@cinderdeck/contracts";
+import { ProviderInstanceId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { cursorSdkModelSelection } from "./sdkModel.ts";
@@ -63,6 +63,38 @@ describe("cursorSdkModelSelection", () => {
       id: "grok-4.5",
       params,
     });
+  });
+
+  it.each([
+    { context: undefined, maxMode: true },
+    { context: "300k", maxMode: undefined },
+  ])("sets Max Mode from the catalog for context $context", ({ context, maxMode }) => {
+    const sdkModels = [
+      {
+        id: "gemini-4-neon",
+        displayName: "Gemini 4 Neon",
+        parameters: [{ id: "context", values: [{ value: "300k" }, { value: "1m" }] }],
+        variants: [
+          { displayName: "300K", params: [{ id: "context", value: "300k" }] },
+          {
+            displayName: "1M",
+            isDefault: true,
+            isMaxMode: true,
+            params: [{ id: "context", value: "1m" }],
+          },
+        ],
+      },
+    ];
+    const selection = cursorSdkModelSelection(
+      {
+        instanceId,
+        model: "gemini-4-neon",
+        ...(context === undefined ? {} : { options: [{ id: "contextWindow", value: context }] }),
+      },
+      buildCursorDiscoveredModelsFromSdk(sdkModels),
+      sdkModels,
+    );
+    expect(selection.maxMode).toBe(maxMode);
   });
 
   it("sends no parameters for a model missing from the catalog", () => {

@@ -1,16 +1,18 @@
-import { createCanvasFrameSink } from "@cinderdeck/client-runtime/device/frame";
-import type { DuoControlState } from "@cinderdeck/client-runtime/device/duo-control";
+import { createCanvasFrameSink } from "@t3tools/client-runtime/device/frame";
+import type { DuoControlState } from "@t3tools/client-runtime/device/duo-control";
 import {
   createDeviceStreamClient,
   type DeviceScreenSize,
   type DeviceStreamClient,
   type DeviceStreamStatus,
-} from "@cinderdeck/client-runtime/device/stream";
-import type { DeviceHubAccess } from "@cinderdeck/client-runtime/state/deviceHubAccess";
-import type { DevicePlatform, EnvironmentId } from "@cinderdeck/contracts";
+} from "@t3tools/client-runtime/device/stream";
+import type { DeviceHubAccess } from "@t3tools/client-runtime/state/deviceHubAccess";
+import type { DevicePlatform, EnvironmentId } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 
+import { m } from "~/i18n/messages";
 import { refreshDeviceHubAccess } from "~/state/device";
+import { deviceStreamScreenAtom } from "./deviceStreamScreen";
 
 export interface DeviceStreamState {
   readonly status: DeviceStreamStatus;
@@ -61,18 +63,6 @@ export const IDLE_DEVICE_STREAM_STATE: DeviceStreamState = {
   phoneUnavailable: false,
 };
 
-export const deviceScreenKey = (environmentId: EnvironmentId, hostId: string, deviceId: string) =>
-  `${environmentId}\u0000${hostId}\u0000${deviceId}`;
-
-/**
- * The screen one view's stream last reported, null while that view streams nothing.
- * Keyed by view, not device: two views of one device stream independently, and one
- * ending must not clear the other's size. The mini player lays out its frame from it.
- */
-export const deviceStreamScreenAtom = Atom.family((viewId: string) =>
-  Atom.make<DeviceScreenSize | null>(null).pipe(Atom.withLabel(`device-stream-screen:${viewId}`)),
-);
-
 /** A device's video and input connection, live while a view reads it. */
 export const deviceStreamSessionAtom = Atom.family((key: DeviceStreamKey) =>
   Atom.make((get): DeviceStreamSession => {
@@ -118,6 +108,7 @@ export const deviceStreamSessionAtom = Atom.family((key: DeviceStreamKey) =>
         onInputConnected: (connected, detail) =>
           update({ input: { connected, ...(detail ? { detail } : {}) } }),
       },
+      m,
     );
     session = {
       stream: client,

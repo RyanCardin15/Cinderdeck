@@ -1,4 +1,4 @@
-import type { PullRequestFileViewedState, PullRequestFilesViewedResult } from "@cinderdeck/contracts";
+import type { PullRequestFileViewedState, PullRequestFilesViewedResult } from "@t3tools/contracts";
 
 export type FileViewedStates = ReadonlyMap<string, PullRequestFileViewedState>;
 
@@ -26,6 +26,20 @@ export function isFileViewed(
 ): boolean {
   const pressed = overlay.get(path);
   return pressed ?? isViewedState(states?.get(path));
+}
+
+export function countViewedFiles(
+  states: FileViewedStates | null,
+  overlay: FileViewedOverlay,
+): number {
+  let count = 0;
+  for (const [path, state] of states ?? []) {
+    if (overlay.get(path) ?? isViewedState(state)) count++;
+  }
+  for (const [path, viewed] of overlay) {
+    if (viewed && !states?.has(path)) count++;
+  }
+  return count;
 }
 
 /** Retain presses until a read could have observed the write. */

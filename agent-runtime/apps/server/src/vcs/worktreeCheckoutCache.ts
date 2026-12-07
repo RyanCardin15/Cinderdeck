@@ -2,8 +2,8 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 
-import { GitCommandError } from "@cinderdeck/contracts";
-import * as HostProcess from "@cinderdeck/shared/HostProcess";
+import { GitCommandError } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -49,6 +49,7 @@ const CACHE_INDEX_CONFIG = [
   // Private builds must not run the repository's hooks.
   "core.hooksPath=/dev/null",
   "checkout.workers=0",
+  "submodule.recurse=false",
 ].flatMap((setting) => ["-c", setting]);
 
 // How a case- and normalization-insensitive volume such as default APFS compares names.
@@ -492,14 +493,17 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
   );
 
   const gitDirOf = Effect.fn("WorktreeCheckoutCache.gitDirOf")(function* (worktreePath: string) {
-    const contents = yield* fileSystem.readFileString(path.join(worktreePath, ".git"));
-    const gitDir = contents.match(/^gitdir: (.+)$/m)?.[1];
-    if (gitDir === undefined) {
+    const contents = (yield* fileSystem.readFileString(path.join(worktreePath, ".git"))).replace(
+      /[\r\n]+$/u,
+      "",
+    );
+    const prefix = "gitdir: ";
+    if (!contents.startsWith(prefix) || contents.length === prefix.length) {
       return yield* new WorktreeCheckoutCacheError({
         detail: `${worktreePath} is not a linked worktree`,
       });
     }
-    return path.resolve(worktreePath, gitDir.trim());
+    return path.resolve(worktreePath, contents.slice(prefix.length));
   });
 
   /**
@@ -605,6 +609,8 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
         `checkout.workers=${input.checkoutWorkers}`,
         "-c",
         "core.hooksPath=/dev/null",
+        "-c",
+        "submodule.recurse=false",
         "read-tree",
         "-m",
         "-u",

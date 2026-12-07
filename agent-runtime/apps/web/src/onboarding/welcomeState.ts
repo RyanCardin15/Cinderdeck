@@ -1,4 +1,4 @@
-import type { EnvironmentId } from "@cinderdeck/contracts";
+import type { EnvironmentId } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
 /**

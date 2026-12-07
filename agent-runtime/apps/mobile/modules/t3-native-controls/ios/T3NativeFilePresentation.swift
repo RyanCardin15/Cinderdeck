@@ -35,7 +35,7 @@ final class T3NativeFilePresentation: NSObject, QLPreviewControllerDataSource,
   private var controller: FilePreviewController?
   private let completion: (Error?) -> Void
   private let onFinish: () -> Void
-  private weak var sources: CinderdeckPresentationSources?
+  private weak var sources: T3PresentationSources?
   private let sourceIdentifier: String
   private var file: URL?
   private var item: FilePreviewItem?
@@ -46,7 +46,7 @@ final class T3NativeFilePresentation: NSObject, QLPreviewControllerDataSource,
   private var dismissRequested = false
   private var finished = false
 
-  init(identifier: String, sources: CinderdeckPresentationSources, sourceIdentifier: String,
+  init(identifier: String, sources: T3PresentationSources, sourceIdentifier: String,
        onFinish: @escaping () -> Void, completion: @escaping (Error?) -> Void) {
     self.identifier = identifier
     self.sources = sources
@@ -213,7 +213,7 @@ final class T3NativeFilePresentation: NSObject, QLPreviewControllerDataSource,
       try FileManager.default.copyItem(at: url, to: destination)
       return nil
     }
-    if url.scheme == "data" {
+    if url.scheme?.lowercased() == "data" {
       try Data(contentsOf: url).write(to: destination, options: .atomic)
       return url.absoluteString.lowercased().hasPrefix("data:image/svg+xml") ? "image/svg+xml" : nil
     }

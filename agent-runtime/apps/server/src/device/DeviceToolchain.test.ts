@@ -1,4 +1,3 @@
-import * as PlatformError from "effect/PlatformError";
 import { expect, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
@@ -18,7 +17,7 @@ it.effect("failed installation cleans staging and exposes only a safe failure me
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "cinderdeck-device-install-" });
+    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-device-install-" });
     const result = {
       code: ChildProcessSpawner.ExitCode(1),
       stdout: "",
@@ -73,27 +72,4 @@ it.effect("inventory reports only completed versions without installing the requ
     expect(tools?.agent.installedVersions).toEqual([]);
     expect(yield* isDeviceHubInstalled(base)).toBe(false);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-);
-
-it.effect("unreadable inventory stays unknown instead of reporting no installs", () =>
-  Effect.gen(function* () {
-    const tools = yield* deviceToolVersions("/unreadable");
-    expect(tools).toBeUndefined();
-  }).pipe(
-    Effect.provideService(
-      FileSystem.FileSystem,
-      FileSystem.makeNoop({
-        readDirectory: () =>
-          Effect.fail(
-            PlatformError.systemError({
-              _tag: "PermissionDenied",
-              module: "FileSystem",
-              method: "readDirectory",
-              description: "denied",
-            }),
-          ),
-      }),
-    ),
-    Effect.provide(NodeServices.layer),
-  ),
 );

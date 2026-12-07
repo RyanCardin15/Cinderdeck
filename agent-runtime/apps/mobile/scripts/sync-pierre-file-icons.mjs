@@ -14,10 +14,10 @@ const webIconSource = NodeFS.readFileSync(
   NodePath.join(repositoryRoot, "apps/web/src/pierre-icons.ts"),
   "utf8",
 );
-const customSprite = webIconSource.match(/const CINDERDECK_FILE_ICON_SPRITE = `([\s\S]*?)`;/)?.[1];
+const customSprite = webIconSource.match(/const T3_FILE_ICON_SPRITE = `([\s\S]*?)`;/)?.[1];
 
 if (!customSprite) {
-  throw new Error("Could not read the Cinderdeck Pierre icon sprite from apps/web/src/pierre-icons.ts");
+  throw new Error("Could not read the T3 Pierre icon sprite from apps/web/src/pierre-icons.ts");
 }
 
 const colors = {
@@ -31,10 +31,12 @@ const colors = {
   c: "#1a85d4",
   claude: "#d47628",
   cpp: "#1a85d4",
+  csharp: "#a631be",
   css: "#693acf",
   database: "#a631be",
   default: "#84848a",
   docker: "#1a85d4",
+  elixir: "#a631be",
   eslint: "#693acf",
   font: "#84848a",
   git: "#ff8c5b",
@@ -43,16 +45,21 @@ const colors = {
   html: "#d47628",
   image: "#d32a61",
   javascript: "#d5a910",
+  javascript_test: "#d52c36",
   json: "#d47628",
+  kotlin: "#d32a61",
   markdown: "#199f43",
   mcp: "#17a5af",
   nextjs: "#84848a",
   npm: "#d52c36",
+  objc: "#d5512f",
   oxc: "#1ca1c7",
+  pnpm: "#d47628",
   postcss: "#d52c36",
   prettier: "#17a5af",
   python: "#1a85d4",
   react: "#1ca1c7",
+  rolldown: "#d5512f",
   ruby: "#d52c36",
   rust: "#d47628",
   sass: "#d32a61",
@@ -66,8 +73,10 @@ const colors = {
   terraform: "#693acf",
   text: "#84848a",
   typescript: "#1a85d4",
+  typescript_test: "#d52c36",
   video: "#a631be",
   vite: "#a631be",
+  vitest: "#199f43",
   vscode: "#1a85d4",
   vue: "#199f43",
   wasm: "#693acf",
@@ -79,8 +88,16 @@ const colors = {
 
 const customIcons = {
   agents: "t3-file-icon-agents",
+  csharp: "t3-file-icon-csharp",
+  elixir: "t3-file-icon-elixir",
+  javascript_test: "t3-file-icon-javascript-test",
+  kotlin: "t3-file-icon-kotlin",
+  objc: "t3-file-icon-objc",
   pnpm: "t3-file-icon-pnpm",
+  rolldown: "t3-file-icon-rolldown",
+  typescript_test: "t3-file-icon-typescript-test",
   video: "t3-file-icon-video",
+  vitest: "t3-file-icon-vitest",
 };
 
 function symbolFromSprite(sprite, id) {

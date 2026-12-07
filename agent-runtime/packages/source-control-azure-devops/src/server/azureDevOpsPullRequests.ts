@@ -1,15 +1,15 @@
 import {
   trimOptionalString,
   normalizeRefName,
-} from "@cinderdeck/source-control-core/server/pullRequestUtils";
+} from "@t3tools/source-control-core/server/pullRequestUtils";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
-import { PositiveInt, TrimmedNonEmptyString } from "@cinderdeck/contracts";
-import { decodeJsonResult } from "@cinderdeck/shared/schemaJson";
+import { GitRefName, PositiveInt, TrimmedNonEmptyString } from "@t3tools/contracts";
+import { decodeJsonResult } from "@t3tools/shared/schemaJson";
 
 export interface NormalizedAzureDevOpsPullRequestRecord {
   readonly number: number;
@@ -41,8 +41,8 @@ const AzureDevOpsPullRequestSchema = Schema.Struct({
       ),
     }),
   ),
-  sourceRefName: TrimmedNonEmptyString,
-  targetRefName: TrimmedNonEmptyString,
+  sourceRefName: GitRefName,
+  targetRefName: GitRefName,
   /** The source branch's tip as of Azure's last merge evaluation: the pull request's head. */
   lastMergeSourceCommit: Schema.optional(
     Schema.NullOr(Schema.Struct({ commitId: Schema.optional(Schema.NullOr(Schema.String)) })),

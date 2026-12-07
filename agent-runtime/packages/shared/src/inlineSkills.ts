@@ -1,4 +1,4 @@
-import type { ServerProviderSkill } from "@cinderdeck/contracts";
+import type { ServerProviderSkill } from "@t3tools/contracts";
 
 export type InlineSkill = Pick<ServerProviderSkill, "name" | "displayName">;
 

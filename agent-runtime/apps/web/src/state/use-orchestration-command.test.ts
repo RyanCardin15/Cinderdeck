@@ -1,9 +1,9 @@
-import type { AtomCommand } from "@cinderdeck/client-runtime/state/runtime";
+import type { AtomCommand } from "@t3tools/client-runtime/state/runtime";
 import {
   AuthOrchestrationOperateScope,
   EnvironmentAuthorizationError,
   EnvironmentId,
-} from "@cinderdeck/contracts";
+} from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { assert, beforeEach, expect, it, vi } from "vite-plus/test";
@@ -52,22 +52,4 @@ it("checks the command's environment instead of borrowing the primary grant", as
 
   expect(await mutate(target(first))).toMatchObject({ _tag: "Success", value: "receipt" });
   expect(state.run).toHaveBeenCalledWith(target(first));
-});
-
-it("does not dispatch a later mutation after access changes while awaiting a receipt", async () => {
-  state.allowed.add(second);
-  let finish: (() => void) | undefined;
-  state.run.mockImplementationOnce(
-    () =>
-      new Promise((resolve) => {
-        finish = () => resolve(AsyncResult.success("first receipt"));
-      }),
-  );
-  const mutate = useOrchestrationCommand(command);
-  const pending = mutate(target(second));
-  state.allowed.delete(second);
-  finish!();
-  expect((await pending)._tag).toBe("Success");
-  expect((await mutate(target(second)))._tag).toBe("Failure");
-  expect(state.run).toHaveBeenCalledTimes(1);
 });

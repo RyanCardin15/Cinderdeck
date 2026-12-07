@@ -1,4 +1,4 @@
-import type { ExecutionEnvironmentPlatformOs } from "@cinderdeck/contracts";
+import type { ExecutionEnvironmentPlatformOs } from "@t3tools/contracts";
 
 export type PendingModifier = "ctrl" | "meta";
 export type HostPlatform = "mac" | "linux" | "windows" | "unknown";
@@ -20,7 +20,7 @@ function applyCtrlModifier(input: string): string {
     return String.fromCharCode(lowerCharacter.charCodeAt(0) - 96);
   }
 
-  if (firstCharacter === "@") return "\u0000";
+  if (firstCharacter === "@" || firstCharacter === " ") return "\u0000";
   if (firstCharacter === "[") return "\u001b";
   if (firstCharacter === "\\") return "\u001c";
   if (firstCharacter === "]") return "\u001d";

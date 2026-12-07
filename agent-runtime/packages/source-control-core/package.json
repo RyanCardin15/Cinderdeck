@@ -1,5 +1,5 @@
 {
-  "name": "@cinderdeck/source-control-core",
+  "name": "@t3tools/source-control-core",
   "private": true,
   "type": "module",
   "exports": {
@@ -35,6 +35,14 @@
       "types": "./src/server/pullRequestChecks.ts",
       "import": "./src/server/pullRequestChecks.ts"
     },
+    "./server/IssueTracker": {
+      "types": "./src/server/IssueTracker.ts",
+      "import": "./src/server/IssueTracker.ts"
+    },
+    "./server/IssueTrackerHost": {
+      "types": "./src/server/IssueTrackerHost.ts",
+      "import": "./src/server/IssueTrackerHost.ts"
+    },
     "./server/PullRequestProvider": {
       "types": "./src/server/PullRequestProvider.ts",
       "import": "./src/server/PullRequestProvider.ts"
@@ -57,8 +65,8 @@
     "test": "vp test run --config ../../vite.config.ts --dir ."
   },
   "dependencies": {
-    "@cinderdeck/contracts": "workspace:*",
-    "@cinderdeck/shared": "workspace:*",
+    "@t3tools/contracts": "workspace:*",
+    "@t3tools/shared": "workspace:*",
     "effect": "catalog:"
   },
   "devDependencies": {

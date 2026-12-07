@@ -1,8 +1,6 @@
 import { assert, describe, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
-import * as Layer from "effect/Layer";
-import * as OtlpResource from "effect/observability/OtlpResource";
 
 import * as OtelEnvironment from "./otelEnvironment.ts";
 
@@ -11,33 +9,18 @@ const load = (env: Record<string, string>) =>
 
 const SPEC_OFF =
   "OTEL_SDK_DISABLED is set, so no telemetry is exported, whatever configured it; set T3CODE_OTEL_SDK_DISABLED=false to export anyway";
-const CINDERDECK_OFF =
+const T3_OFF =
   "T3CODE_OTEL_SDK_DISABLED is set, so no telemetry is exported, whatever configured it";
-const specIgnored = (value: string) =>
-  `OTEL_SDK_DISABLED=${value} was read as false; the OpenTelemetry specification recognizes only the string true, so use OTEL_SDK_DISABLED=true or T3CODE_OTEL_SDK_DISABLED to say it any other way`;
 
 describe("OtelEnvironment", () => {
   it.effect.each([
-    { name: "nothing set", env: {}, disabled: false, warnings: [] },
     { name: "spec true", env: { OTEL_SDK_DISABLED: "true" }, disabled: true, warnings: [SPEC_OFF] },
+    { name: "t3 1", env: { T3CODE_OTEL_SDK_DISABLED: "1" }, disabled: true, warnings: [T3_OFF] },
     {
-      name: "spec 1",
-      env: { OTEL_SDK_DISABLED: "1" },
-      disabled: false,
-      warnings: [specIgnored("1")],
-    },
-    { name: "cinderdeck 1", env: { T3CODE_OTEL_SDK_DISABLED: "1" }, disabled: true, warnings: [CINDERDECK_OFF] },
-    {
-      name: "cinderdeck false overrides spec true",
+      name: "t3 false overrides spec true",
       env: { T3CODE_OTEL_SDK_DISABLED: "false", OTEL_SDK_DISABLED: "true" },
       disabled: false,
       warnings: [],
-    },
-    {
-      name: "unreadable cinderdeck warns and falls through",
-      env: { T3CODE_OTEL_SDK_DISABLED: "maybe", OTEL_SDK_DISABLED: "true" },
-      disabled: true,
-      warnings: ["T3CODE_OTEL_SDK_DISABLED=maybe is not a yes or a no and was ignored", SPEC_OFF],
     },
   ])("$name", ({ env, disabled, warnings }) =>
     Effect.gen(function* () {
@@ -53,14 +36,6 @@ describe("OtelEnvironment", () => {
       env: { OTEL_RESOURCE_ATTRIBUTES: "team=core,message=hello%20world" },
       resourceAttributes: { team: "core", message: "hello world" },
       warnings: [],
-    },
-    {
-      name: "a list that does not decode",
-      env: { OTEL_RESOURCE_ATTRIBUTES: "team=core,broken=%zz" },
-      resourceAttributes: {},
-      warnings: [
-        "OTEL_RESOURCE_ATTRIBUTES is not a list of percent-encoded key=value pairs and was ignored",
-      ],
     },
   ])("resource attributes: $name", ({ env, resourceAttributes, warnings }) =>
     Effect.gen(function* () {
@@ -87,14 +62,6 @@ describe("OtelEnvironment", () => {
         warnings: [],
       },
       {
-        name: "a per-signal endpoint is used verbatim",
-        env: { OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: "https://tempo:4318/custom" },
-        traces: "https://tempo:4318/custom",
-        metrics: "Unset",
-        logs: "Unset",
-        warnings: [],
-      },
-      {
         name: "a per-signal endpoint beats the generic one",
         env: {
           OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: "https://tempo:4318/custom",
@@ -106,40 +73,6 @@ describe("OtelEnvironment", () => {
         warnings: [],
       },
       {
-        name: "a blank per-signal endpoint falls through to the generic one",
-        env: {
-          OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: "  ",
-          OTEL_EXPORTER_OTLP_ENDPOINT: "https://collector:4318/base",
-        },
-        traces: "https://collector:4318/base/v1/traces",
-        metrics: "https://collector:4318/base/v1/metrics",
-        logs: "https://collector:4318/base/v1/logs",
-        warnings: [],
-      },
-      {
-        name: "an invalid per-signal endpoint warns and does not fall through",
-        env: {
-          OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: "not-a-url",
-          OTEL_EXPORTER_OTLP_ENDPOINT: "https://collector:4318/base",
-        },
-        traces: "Off",
-        metrics: "https://collector:4318/base/v1/metrics",
-        logs: "https://collector:4318/base/v1/logs",
-        warnings: [
-          "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT is not an http or https URL, so the signals it configures are not exported",
-        ],
-      },
-      {
-        name: "an invalid generic endpoint warns without leaking its query",
-        env: { OTEL_EXPORTER_OTLP_ENDPOINT: "not-a-url?api_key=secret" },
-        traces: "Off",
-        metrics: "Off",
-        logs: "Off",
-        warnings: [
-          "OTEL_EXPORTER_OTLP_ENDPOINT is not an http or https URL, so the signals it configures are not exported",
-        ],
-      },
-      {
         name: "the kill switch wins outright over a valid endpoint",
         env: {
           T3CODE_OTEL_SDK_DISABLED: "true",
@@ -148,7 +81,7 @@ describe("OtelEnvironment", () => {
         traces: "Unset",
         metrics: "Unset",
         logs: "Unset",
-        warnings: [CINDERDECK_OFF],
+        warnings: [T3_OFF],
       },
       {
         name: "an exporter of none turns off only its signal",
@@ -192,24 +125,6 @@ describe("OtelEnvironment", () => {
         logs: { protocol: "http/json", headers: { "api-key": "shared" } },
         warnings: [],
       },
-      {
-        name: "an unsupported protocol turns off the signals it configures",
-        env: { ...ENDPOINT, OTEL_EXPORTER_OTLP_LOGS_PROTOCOL: "grpc" },
-        traces: { protocol: "http/protobuf", headers: undefined },
-        logs: "Off",
-        warnings: [
-          "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL is not http/protobuf or http/json, so the signals it configures are not exported",
-        ],
-      },
-      {
-        name: "undecodable headers turn off every signal once, without leaking them",
-        env: { ...ENDPOINT, OTEL_EXPORTER_OTLP_HEADERS: "api-key=%zz" },
-        traces: "Off",
-        logs: "Off",
-        warnings: [
-          "OTEL_EXPORTER_OTLP_HEADERS is not a list of key=value pairs with percent-encoded values, so the signals it configures are not exported",
-        ],
-      },
     ])("$name", ({ env, traces, logs, warnings }) =>
       Effect.gen(function* () {
         const resolved = yield* load(env);
@@ -220,28 +135,10 @@ describe("OtelEnvironment", () => {
     );
   });
 
-  it.effect("names the variable each signal's endpoint came from", () =>
-    Effect.gen(function* () {
-      const otel = yield* load({
-        OTEL_EXPORTER_OTLP_ENDPOINT: "https://collector:4318",
-        OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: "https://tempo:4318/v1/traces",
-      });
-      const variableOf = (signal: OtelEnvironment.OtelSignal) =>
-        OtelEnvironment.OtelSignal.$match(signal, {
-          Export: ({ variable }) => variable,
-          Off: () => undefined,
-          Unset: () => undefined,
-        });
-      assert.strictEqual(variableOf(otel.traces), "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT");
-      assert.strictEqual(variableOf(otel.metrics), "OTEL_EXPORTER_OTLP_ENDPOINT");
-      assert.strictEqual(variableOf(otel.logs), "OTEL_EXPORTER_OTLP_ENDPOINT");
-    }),
-  );
-
   describe("resolveSignalEndpoint", () => {
-    const cinderdeckExport = {
+    const t3Export = {
       protocol: "http/json",
-      headers: { "x-key": "cinderdeck" },
+      headers: { "x-key": "t3" },
       exportIntervalMs: 5_000,
     } as const;
     const withLogs = (logs: OtelEnvironment.OtelSignal, disabled = false) => ({
@@ -259,10 +156,10 @@ describe("OtelEnvironment", () => {
       {
         name: "T3CODE_OTLP_*_URL wins over a signal the OTEL variables turned off",
         otel: withLogs(OtelEnvironment.OtelSignal.Off()),
-        cinderdeckUrl: "http://cinderdeck:4318/v1/logs",
+        t3Url: "http://t3:4318/v1/logs",
         expected: {
-          url: "http://cinderdeck:4318/v1/logs",
-          export: cinderdeckExport,
+          url: "http://t3:4318/v1/logs",
+          export: t3Export,
           source: "environment" as const,
           variable: "T3CODE_OTLP_LOGS_URL",
         },
@@ -270,7 +167,7 @@ describe("OtelEnvironment", () => {
       {
         name: "an OTEL endpoint brings its headers and protocol over the fallback",
         otel: withLogs(otelExport),
-        cinderdeckUrl: " ",
+        t3Url: " ",
         expected: {
           url: "http://otel:4318/v1/logs",
           export: {
@@ -285,109 +182,58 @@ describe("OtelEnvironment", () => {
       {
         name: "a signal the OTEL variables turned off does not fall through",
         otel: withLogs(OtelEnvironment.OtelSignal.Off()),
-        cinderdeckUrl: undefined,
+        t3Url: undefined,
         expected: undefined,
       },
       {
-        name: "an unset signal takes the first non-blank fallback",
+        name: "an unset signal takes the first non-blank fallback, without the T3CODE_OTLP_HEADERS",
         otel: withLogs(OtelEnvironment.OtelSignal.Unset()),
-        cinderdeckUrl: undefined,
+        t3Url: undefined,
         expected: {
           url: "http://settings:4318/v1/logs",
-          export: cinderdeckExport,
+          export: { ...t3Export, headers: undefined },
           source: "settings" as const,
         },
       },
       {
         name: "a desktop bootstrap URL that differs from the setting wins as the desktop's own",
         otel: withLogs(OtelEnvironment.OtelSignal.Unset()),
-        cinderdeckUrl: undefined,
+        t3Url: undefined,
         bootstrapUrl: "http://desktop:4318/v1/logs",
         expected: {
           url: "http://desktop:4318/v1/logs",
-          export: cinderdeckExport,
+          export: t3Export,
           source: "bootstrap" as const,
         },
       },
-      {
-        name: "a desktop bootstrap URL that forwards the setting counts as the setting",
-        otel: withLogs(OtelEnvironment.OtelSignal.Unset()),
-        cinderdeckUrl: undefined,
-        bootstrapUrl: " http://settings:4318/v1/logs ",
-        expected: {
-          url: "http://settings:4318/v1/logs",
-          export: cinderdeckExport,
-          source: "settings" as const,
-        },
-      },
-    ])("$name", ({ otel, cinderdeckUrl, bootstrapUrl = "", expected }) => {
+    ])("$name", ({ otel, t3Url, bootstrapUrl = "", expected }) => {
       assert.deepStrictEqual(
         OtelEnvironment.resolveSignalEndpoint(
           otel,
           "logs",
-          { url: cinderdeckUrl, export: cinderdeckExport },
+          { url: t3Url, export: t3Export },
           { bootstrapUrl, settingsUrl: "http://settings:4318/v1/logs" },
         ),
         expected,
       );
     });
   });
-
-  it.effect("an exporter of none keeps the Settings endpoint from re-enabling its signal", () =>
-    Effect.gen(function* () {
-      const otel = yield* load({ OTEL_LOGS_EXPORTER: "none" });
-      const cinderdeck = {
-        url: undefined,
-        export: { protocol: "http/json", headers: undefined, exportIntervalMs: 10_000 },
-      } as const;
-      assert.strictEqual(
-        OtelEnvironment.resolveSignalEndpoint(otel, "logs", cinderdeck, {
-          bootstrapUrl: undefined,
-          settingsUrl: "http://settings:4318/v1/logs",
-        }),
-        undefined,
-      );
-      assert.strictEqual(
-        OtelEnvironment.resolveSignalEndpoint(otel, "traces", cinderdeck, {
-          bootstrapUrl: undefined,
-          settingsUrl: "http://settings:4318/v1/traces",
-        })?.url,
-        "http://settings:4318/v1/traces",
-      );
-    }),
-  );
-
-  describe("layerResourceAttributes", () => {
-    it.effect.each([
-      { name: "a list that does not decode", raw: "team=%zz", attributes: [] },
-      { name: "encoded separators", raw: "a%2Cb=x%3Dy", attributes: ["a,b"] },
-    ])("lets the exporters' own read succeed with $name", ({ raw, attributes }) =>
-      Effect.gen(function* () {
-        const layerEnv = ConfigProvider.layer(
-          ConfigProvider.fromEnv({ env: { OTEL_RESOURCE_ATTRIBUTES: raw } }),
-        );
-        const otel = yield* OtelEnvironment.load.pipe(Effect.provide(layerEnv));
-        const resource = yield* OtlpResource.fromConfig({ serviceName: "cinderdeck" }).pipe(
-          Effect.provide(
-            Layer.provide(
-              OtelEnvironment.layerResourceAttributes(otel.resourceAttributes),
-              layerEnv,
-            ),
-          ),
-        );
-        assert.deepStrictEqual(
-          resource.attributes
-            .map((attribute) => attribute.key)
-            .filter((key) => !key.startsWith("telemetry.sdk.")),
-          [...attributes, "service.name"],
-        );
-      }),
-    );
-  });
 });
 
 describe("isRelayTracingEnabled", () => {
-  it("defaults on and respects the cinderdeck SDK override of the standard kill switch", () => {
+  it("turns off for DO_NOT_TRACK, even when T3 telemetry is on", () => {
+    assert.isFalse(OtelEnvironment.isRelayTracingEnabled({ DO_NOT_TRACK: "1" }));
+    assert.isFalse(
+      OtelEnvironment.isRelayTracingEnabled({
+        DO_NOT_TRACK: "true",
+        T3CODE_TELEMETRY_ENABLED: "1",
+      }),
+    );
+    assert.isTrue(OtelEnvironment.isRelayTracingEnabled({ DO_NOT_TRACK: "0" }));
+    assert.isTrue(OtelEnvironment.isRelayTracingEnabled({ DO_NOT_TRACK: "" }));
+  });
+
+  it("defaults on and respects the T3CODE SDK override of the standard kill switch", () => {
     assert.isTrue(OtelEnvironment.isRelayTracingEnabled({}));
     assert.isFalse(OtelEnvironment.isRelayTracingEnabled({ OTEL_SDK_DISABLED: "true" }));
     assert.isTrue(

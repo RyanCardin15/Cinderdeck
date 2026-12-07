@@ -3,7 +3,7 @@ import type {
   OrchestrationV2WorkflowAgent,
   OrchestrationV2WorkflowPhase,
   OrchestrationV2WorkflowRunHandles,
-} from "@cinderdeck/contracts";
+} from "@t3tools/contracts";
 
 import { field, text } from "../unknownField.ts";
 

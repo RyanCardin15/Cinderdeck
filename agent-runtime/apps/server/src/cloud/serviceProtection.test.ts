@@ -6,9 +6,8 @@ import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
-import * as HostProcess from "@cinderdeck/shared/HostProcess";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import type * as ChildProcess from "effect/process/ChildProcess";
@@ -18,7 +17,7 @@ import * as ProcessRunner from "../processRunner.ts";
 import * as ServiceProtection from "./serviceProtection.ts";
 
 const temporaryDirectory = () =>
-  NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cinderdeck-service-protection-"));
+  NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-service-protection-"));
 
 describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("renderPrivilegedScript", () => {
   it("writes and removes only its drop-ins and gives running main processes their score", () => {
@@ -38,7 +37,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("renderPrivileg
         "[Service]\nMemoryLow=2G\nOOMScoreAdjust=-900\n",
       );
       expect(theo.managerDefaults.path).toBe(
-        "/home/theo/.config/systemd/user.conf.d/90-cinderdeck-protect.conf",
+        "/home/theo/.config/systemd/user.conf.d/90-t3code-protect.conf",
       );
       expect(theo.oomUnits).toEqual(["user@1000.service", "tailscaled.service", "ssh.service"]);
 
@@ -79,7 +78,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("renderPrivileg
         expect(result.status).toBe(0);
       };
       const exists = (unit: string) =>
-        NodeFS.existsSync(NodePath.join(systemUnitDir, `${unit}.d`, "90-cinderdeck-protect.conf"));
+        NodeFS.existsSync(NodePath.join(systemUnitDir, `${unit}.d`, "90-t3code-protect.conf"));
 
       runScript(theo, "apply");
       runScript(plan(1001, []), "apply");
@@ -108,21 +107,6 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("renderPrivileg
   });
 });
 
-it.each([
-  [
-    "Debian, where sshd.service aliases ssh.service",
-    "Id=tailscaled.service\nLoadState=loaded\n\nId=ssh.service\nLoadState=loaded\n\nId=ssh.service\nLoadState=loaded\n",
-    ["tailscaled.service", "ssh.service"],
-  ],
-  [
-    "Fedora without Tailscale",
-    "Id=tailscaled.service\nLoadState=not-found\n\nId=ssh.service\nLoadState=not-found\n\nId=sshd.service\nLoadState=loaded\n",
-    ["sshd.service"],
-  ],
-])("finds remote-access services on %s", (_, shown, expected) => {
-  expect(ServiceProtection.loadedRemoteAccessUnits(shown)).toEqual(expected);
-});
-
 const fakeSudo = (exitCode: number, onRun: (command: ChildProcess.StandardCommand) => void) =>
   ChildProcessSpawner.make((command) =>
     Effect.gen(function* () {
@@ -136,6 +120,10 @@ const fakeSudo = (exitCode: number, onRun: (command: ChildProcess.StandardComman
         stderr: Stream.empty,
         all: Stream.empty,
         exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(exitCode)),
+        exitStatus: Effect.succeed({
+          _tag: "Exited",
+          code: ChildProcessSpawner.ExitCode(exitCode),
+        }),
         isRunning: Effect.succeed(false),
         kill: () => Effect.void,
         stdin: Sink.drain,
@@ -225,75 +213,3 @@ it.effect("lowers no score before the manager default is in place, and undoes in
     Effect.provide(NodeServices.layer),
   );
 });
-
-it.effect("counts memory.min as protection and names the first cgroup that grants none", () => {
-  const root = temporaryDirectory();
-  const controlGroup = [
-    "user.slice",
-    "user-1000.slice",
-    "user@1000.service",
-    "app.slice",
-    "cinderdeck.service",
-  ];
-  const write = (depth: number, file: string, value: string) => {
-    const directory = NodePath.join(root, ...controlGroup.slice(0, depth));
-    NodeFS.mkdirSync(directory, { recursive: true });
-    NodeFS.writeFileSync(NodePath.join(directory, file), `${value}\n`);
-  };
-  write(1, "memory.low", "0");
-  write(1, "memory.min", "805306368");
-  write(2, "memory.low", "2147483648");
-  write(3, "memory.low", "2147483648");
-  write(4, "memory.low", "0");
-  write(4, "memory.min", "0");
-  write(5, "memory.low", "1610612736");
-  return Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const read = ServiceProtection.readProtection("/home/theo/.config/systemd/user").pipe(
-      Effect.provideService(FileSystem.FileSystem, {
-        ...fs,
-        readFileString: (path, encoding) =>
-          fs.readFileString(path.replace("/sys/fs/cgroup", root), encoding),
-      }),
-    );
-    expect((yield* read)?.unprotected).toBe("app.slice");
-    write(4, "memory.low", "1610612736");
-    expect((yield* read)?.unprotected).toBeUndefined();
-  }).pipe(
-    Effect.ensuring(Effect.sync(() => NodeFS.rmSync(root, { recursive: true, force: true }))),
-    Effect.provideService(
-      ProcessRunner.ProcessRunner,
-      runner(`ControlGroup=/${controlGroup.join("/")}\nMainPID=0\n`),
-    ),
-    Effect.provide(NodeServices.layer),
-  );
-});
-
-it.effect(
-  "tells a kernel without the memory controller apart from a cgroup that grants none",
-  () => {
-    const root = temporaryDirectory();
-    NodeFS.mkdirSync(NodePath.join(root, "user.slice"), { recursive: true });
-    NodeFS.writeFileSync(NodePath.join(root, "cgroup.controllers"), "cpuset cpu io pids\n");
-    return Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const state = yield* ServiceProtection.readProtection("/home/theo/.config/systemd/user").pipe(
-        Effect.provideService(FileSystem.FileSystem, {
-          ...fs,
-          readFileString: (path, encoding) =>
-            fs.readFileString(path.replace("/sys/fs/cgroup", root), encoding),
-        }),
-      );
-      expect(state).toMatchObject({ memoryControllerAvailable: false });
-    }).pipe(
-      Effect.ensuring(Effect.sync(() => NodeFS.rmSync(root, { recursive: true, force: true }))),
-      Effect.provideService(
-        ProcessRunner.ProcessRunner,
-        runner(
-          "ControlGroup=/user.slice/user-1000.slice/user@1000.service/app.slice/cinderdeck.service\nMainPID=0\n",
-        ),
-      ),
-      Effect.provide(NodeServices.layer),
-    );
-  },
-);

@@ -4,7 +4,7 @@ import {
   type DesktopAppActivationFailure,
   type DesktopAppActivationRequest,
   type DesktopAppActivationResponse,
-} from "@cinderdeck/contracts";
+} from "@t3tools/contracts";
 
 interface PendingActivation {
   readonly request: DesktopAppActivationRequest;

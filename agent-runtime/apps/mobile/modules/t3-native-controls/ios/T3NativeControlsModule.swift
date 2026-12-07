@@ -4,10 +4,11 @@ import Photos
 import Security
 import UIKit
 import UniformTypeIdentifiers
+import WidgetKit
 
 @ExpoModule("T3NativeControls")
 public final class T3NativeControlsModule: Module {
-  private let presentationSources = CinderdeckPresentationSources()
+  private let presentationSources = T3PresentationSources()
   private var videoPresentation: T3NativeVideoPresentation?
   private var filePresentation: T3NativeFilePresentation?
   private var imageViewer: T3NativeImageViewer?
@@ -128,9 +129,9 @@ public final class T3NativeControlsModule: Module {
       }
     }
 
-    View(CinderdeckPresentationSourceView.self) {
+    View(T3PresentationSourceView.self) {
       ViewName("PresentationSource")
-      Prop("identifier") { (view: CinderdeckPresentationSourceView, identifier: String) in
+      Prop("identifier") { (view: T3PresentationSourceView, identifier: String) in
         view.sources = self.presentationSources
         view.identifier = identifier
       }
@@ -145,9 +146,9 @@ public final class T3NativeControlsModule: Module {
       Prop("appearance") { (view: T3FrostedCutoutView, value: String) in view.appearance = value }
     }
 
-    View(CinderdeckContextSheetSizeView.self) {
+    View(T3ContextSheetSizeView.self) {
       ViewName("ContextSheetSize")
-      Prop("contentHeight") { (view: CinderdeckContextSheetSizeView, height: Double) in
+      Prop("contentHeight") { (view: T3ContextSheetSizeView, height: Double) in
         view.contentHeight = CGFloat(height)
       }
     }
@@ -157,8 +158,19 @@ public final class T3NativeControlsModule: Module {
     }.runOnQueue(.main)
 
     // Photos names the asset itself, so iOS ignores the Android display name.
-    AsyncFunction("saveImageToLibrary") { (url: URL, mimeType: String, name: String, promise: Promise) in
-      Self.saveImageToLibrary(url: url, mimeType: mimeType, name: name, promise: promise)
+    AsyncFunction("saveToMediaLibrary") { (url: URL, mimeType: String, name: String, promise: Promise) in
+      Self.saveToMediaLibrary(url: url, mimeType: mimeType, name: name, promise: promise)
+    }
+
+    AsyncFunction("hasInstalledWidget") { (kind: String, promise: Promise) in
+      WidgetCenter.shared.getCurrentConfigurations { result in
+        switch result {
+        case .success(let infos):
+          promise.resolve(infos.contains { $0.kind == kind || $0.kind.hasSuffix(".\(kind)") })
+        case .failure:
+          promise.resolve(true)
+        }
+      }
     }
   }
 
@@ -286,7 +298,7 @@ public final class T3NativeControlsModule: Module {
       isPlayableURL
     else {
       throw NSError(
-        domain: "CinderdeckNativeVideo",
+        domain: "T3NativeVideo",
         code: 2,
         userInfo: [NSLocalizedDescriptionKey: "The video preview is no longer available."]
       )
@@ -342,13 +354,14 @@ public final class T3NativeControlsModule: Module {
     if imageViewer?.identifier == identifier { imageViewer?.dismiss() }
   }
 
-  private static func saveImageToLibrary(url: URL, mimeType: String, name: String, promise: Promise) {
+  private static func saveToMediaLibrary(url: URL, mimeType: String, name: String, promise: Promise) {
+    let isVideo = mimeType.hasPrefix("video/")
     PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
       guard status == .authorized || status == .limited else {
         promise.reject(NSError(
-          domain: "CinderdeckNativePhotos",
+          domain: "T3NativePhotos",
           code: 1,
-          userInfo: [NSLocalizedDescriptionKey: "Allow Cinderdeck to add photos in Settings."]
+          userInfo: [NSLocalizedDescriptionKey: "Allow T3 Code to add photos in Settings."]
         ))
         return
       }
@@ -356,15 +369,16 @@ public final class T3NativeControlsModule: Module {
         let options = PHAssetResourceCreationOptions()
         options.uniformTypeIdentifier = UTType(mimeType: mimeType)?.identifier
         options.originalFilename = name
-        PHAssetCreationRequest.forAsset().addResource(with: .photo, fileURL: url, options: options)
+        PHAssetCreationRequest.forAsset().addResource(
+          with: isVideo ? .video : .photo, fileURL: url, options: options)
       }, completionHandler: { saved, error in
         if saved {
           promise.resolve(nil)
         } else {
           promise.reject(error ?? NSError(
-            domain: "CinderdeckNativePhotos",
+            domain: "T3NativePhotos",
             code: 2,
-            userInfo: [NSLocalizedDescriptionKey: "Photos could not save this image."]
+            userInfo: [NSLocalizedDescriptionKey: isVideo ? "Photos could not save this video." : "Photos could not save this image."]
           ))
         }
       })

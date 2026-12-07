@@ -1,4 +1,4 @@
-import { UsageProviderKind } from "@cinderdeck/contracts";
+import { UsageProviderKind } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
 import { getLocalStorageItem, setLocalStorageItem } from "../../hooks/useLocalStorage";

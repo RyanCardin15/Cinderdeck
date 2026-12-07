@@ -15,13 +15,16 @@ it("removes URL credentials, query parameters, and fragments from error transpor
 });
 
 it.each([
-  ["git@github.com:CinderdeckTools/cinderdeck.git", "CinderdeckTools/cinderdeck"],
-  ["github.com:CinderdeckTools/cinderdeck.git", "CinderdeckTools/cinderdeck"],
-  ["gitlab.com:CinderdeckTools/platform/cinderdeck", "CinderdeckTools/platform/cinderdeck"],
-  ["https://github.com/CinderdeckTools/cinderdeck.git", "CinderdeckTools/cinderdeck"],
-  ["https://github.com/CinderdeckTools/cinderdeck.git?view=compact", "CinderdeckTools/cinderdeck"],
-  ["https://github.com/CinderdeckTools/cinderdeck.git#section", "CinderdeckTools/cinderdeck"],
-  ["C:/repos/cinderdeck", null],
+  ["git@github.com:T3Tools/t3code.git", "T3Tools/t3code"],
+  ["gitlab.com:T3Tools/platform/t3code", "T3Tools/platform/t3code"],
+  ["https://github.com/T3Tools/t3code.git", "T3Tools/t3code"],
+  ["https://dev.azure.com/Acme/My Project/_git/My Repo", "Acme/My Project/_git/My Repo"],
+  ["ssh://git@git.example.test/Team Repos/My App.git", "Team Repos/My App"],
+  ["https://dev azure.com/Acme/Repo", null],
+  ["https://dev.azure.com/Acme/My\tProject/_git/My Repo", null],
+  ["https://dev.azure.com/Acme/ /My Repo", null],
+  ["C:/repos/t3code", null],
+  ["file:///tmp/T3Tools/t3code.git", null],
 ])("reads the repository path of %s", (remoteUrl, expected) => {
   assert.strictEqual(repositoryPathFromRemoteUrl(remoteUrl), expected);
 });

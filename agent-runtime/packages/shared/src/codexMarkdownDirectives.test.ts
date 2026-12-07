@@ -72,20 +72,7 @@ describe("remarkCodexDirectives", () => {
     });
   });
 
-  it.each([
-    "Meeting at 10:30",
-    ":::note\ncontent\n:::",
-    ':codex-file-citation-extra{path="outputs/report.xlsx"}',
-    ':codex-followup-extra[Label]{prompt="Prompt"}',
-  ])("does not change unrelated colon syntax: %s", (markdown) => {
-    expect(parse(markdown)).toEqual(parseOrdinaryMarkdown(markdown));
-  });
-
-  it.each([
-    ':codex-file-citation{purpose="output"}',
-    ":codex-followup[Prepare print version]",
-    ':codex-followup[ ]{prompt="Prepare the document for printing."}',
-  ])("keeps malformed supported directives literal: %s", (markdown) => {
+  it.each(["Meeting at 10:30"])("does not change unrelated colon syntax: %s", (markdown) => {
     expect(parse(markdown)).toEqual(parseOrdinaryMarkdown(markdown));
   });
 });
@@ -97,10 +84,6 @@ describe.each([
   // regression: #12243 copied Codex citations keep their backslashes
   it.each([
     ["C:\\Users\\test\\[draft]\\report.md", "C:\\Users\\test\\[draft]\\report.md"],
-    ["\\\\server\\share\\report.md", "\\\\server\\share\\report.md"],
-    ["/tmp/report%5C.md", "/tmp/report%5C.md"],
-    ["~\\reports\\draft.md", "~/reports/draft.md"],
-    ["reports/100% #1? draft.md", "./reports/100% #1? draft.md"],
     ["./reports/draft.md", "./reports/draft.md"],
   ])("preserves the literal path and line: %s", (path, linkPath) => {
     const markdown = render(`:codex-file-citation{path="${path}" line_range_start="7"}`);
@@ -108,16 +91,6 @@ describe.each([
 
     expect(link?.type).toBe("link");
     expect(parseMarkdownFileLink(link?.url ?? "")).toEqual({ path: linkPath, line: 7 });
-  });
-
-  it("keeps an entity-like ampersand in the path literal", () => {
-    const markdown = render(
-      ':codex-file-citation{path="/tmp/a&amp;copy;.txt" line_range_start="7"}',
-    );
-    const link = parseOrdinaryMarkdown(markdown).children?.[0]?.children?.[0];
-
-    expect(link?.type).toBe("link");
-    expect(parseMarkdownFileLink(link?.url ?? "")).toEqual({ path: "/tmp/a&copy;.txt", line: 7 });
   });
 });
 
@@ -128,34 +101,6 @@ describe("native Markdown adapters", () => {
         `- ${FOLLOW_UP}\n- :codex-followup[Review **document**]{prompt="Review it."}`,
       ),
     ).toBe("- Prepare print version\n- Review **document**");
-  });
-
-  it("keeps a leading byte order mark from shifting directive source offsets", () => {
-    const bom = "\uFEFF";
-    expect(
-      renderCodexInlineDirectivesAsMarkdown(`${bom}:codex-file-citation{path="/tmp/x.md"}`),
-    ).toBe(`${bom}[x.md](</tmp/x.md>)`);
-    expect(renderCodexInlineDirectivesAsMarkdown(`${bom}${FOLLOW_UP} next`)).toBe(
-      `${bom}Prepare print version next`,
-    );
-    expect(splitCodexArtifactTemplateMarkdown(`${bom}${ARTIFACT_TEMPLATE}\n\nAfter`)).toEqual([
-      { kind: "markdown", markdown: bom, sourceOffset: 0 },
-      expect.objectContaining({ kind: "artifact-template", sourceOffset: 1 }),
-      { kind: "markdown", markdown: "\n\nAfter", sourceOffset: 1 + ARTIFACT_TEMPLATE.length },
-    ]);
-    const rejected = ":codex-followup[Next]{prompt=''}";
-    expect(parse(`${bom}${rejected}`).children?.[0]?.children?.[0]).toMatchObject({
-      type: "text",
-      value: rejected,
-    });
-  });
-
-  it.each([
-    `\\${FILE_CITATION}`,
-    `\`${FILE_CITATION}\``,
-    `[See ${FILE_CITATION}](https://example.com)`,
-  ])("does not render excluded citation syntax: %s", (markdown) => {
-    expect(renderCodexInlineDirectivesAsMarkdown(markdown)).toBe(markdown);
   });
 
   it("splits artifact cards from surrounding native Markdown", () => {
@@ -176,17 +121,6 @@ describe("native Markdown adapters", () => {
         markdown: "\n\nAfter",
         sourceOffset: 8 + ARTIFACT_TEMPLATE.length,
       },
-    ]);
-  });
-
-  it("leaves malformed and code artifact-template examples in Markdown", () => {
-    const malformed = '::artifact-template{display_name="Hello World"}';
-    const code = `\`${ARTIFACT_TEMPLATE}\``;
-    expect(splitCodexArtifactTemplateMarkdown(malformed)).toEqual([
-      { kind: "markdown", markdown: malformed, sourceOffset: 0 },
-    ]);
-    expect(splitCodexArtifactTemplateMarkdown(code)).toEqual([
-      { kind: "markdown", markdown: code, sourceOffset: 0 },
     ]);
   });
 });

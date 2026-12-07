@@ -1,5 +1,5 @@
 {
-  "name": "@cinderdeck/provider-testing",
+  "name": "@t3tools/provider-testing",
   "private": true,
   "type": "module",
   "exports": {
@@ -25,16 +25,19 @@
     }
   },
   "scripts": {
+    "test": "vp test run --config ../../vite.config.ts --dir .",
     "typecheck": "effect-tsgo tsrs --noEmit"
   },
   "dependencies": {
     "@effect/platform-node": "catalog:",
-    "@cinderdeck/contracts": "workspace:*",
-    "@cinderdeck/provider-core": "workspace:*",
-    "@cinderdeck/shared": "workspace:*",
+    "@t3tools/contracts": "workspace:*",
+    "@t3tools/provider-core": "workspace:*",
+    "@t3tools/shared": "workspace:*",
     "effect": "catalog:"
   },
   "devDependencies": {
-    "@types/node": "catalog:"
+    "@effect/vitest": "catalog:",
+    "@types/node": "catalog:",
+    "vite-plus": "catalog:"
   }
 }

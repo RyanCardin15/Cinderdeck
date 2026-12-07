@@ -1,7 +1,10 @@
+import { msg } from "gt-react-native";
+
+import { m } from "../../i18n/messages";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
-} from "@cinderdeck/client-runtime/state/shell";
+} from "@t3tools/client-runtime/state/shell";
 
 import type {
   AgentActivityPhase,
@@ -67,8 +70,8 @@ export function buildShowcaseAgentActivity(
     });
   }
   return {
-    title: "Cinderdeck",
-    subtitle: "Agent work in progress",
+    title: "T3 Code",
+    subtitle: m(msg("Agent work in progress")),
     activeCount: rows.filter((row) => ACTIVE_PHASES.has(row.phase)).length,
     updatedAt: new Date(now).toISOString(),
     activities: rows,

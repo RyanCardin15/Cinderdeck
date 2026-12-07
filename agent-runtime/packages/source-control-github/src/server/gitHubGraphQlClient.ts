@@ -1,4 +1,4 @@
-import { normalizeHost } from "@cinderdeck/source-control-core/server/pullRequestUtils";
+import { normalizeHost } from "@t3tools/source-control-core/server/pullRequestUtils";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import { dual } from "effect/Function";
@@ -9,15 +9,18 @@ import * as Stream from "effect/Stream";
 import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
 import * as Headers from "effect/http/Headers";
 import { GraphQLClientError, GraphQLMiddleware, GraphQLProtocol } from "effect/graphql";
-import * as SourceControlRateLimit from "@cinderdeck/source-control-core/server/SourceControlRateLimit";
-import { collectUint8StreamText } from "@cinderdeck/provider-core/server/collectStreamText";
+import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
+import {
+  collectUint8StreamChunks,
+  decodeUtf8,
+} from "@t3tools/provider-core/server/collectStreamText";
 
 import * as GitHubCredentials from "./GitHubCredentials.ts";
 import * as GitHubRequestPolicy from "./GitHubRequestPolicy.ts";
 
 const DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 /** Added to the answer, never sent: names the credential an errored answer was given to. */
-const CREDENTIAL_SOURCE_HEADER = "x-cinderdeck-credential-source";
+const CREDENTIAL_SOURCE_HEADER = "x-t3code-credential-source";
 const isCredentialSource = Schema.is(GitHubCredentials.GitHubCredentialSource);
 
 /** One client serves all hosts; each call must supply its target. */
@@ -31,7 +34,7 @@ export class GitHubGraphQlTarget extends Context.Service<
     /** A longer answer fails as a `GitHubApiResponseError`. Defaults to 8 MB. */
     readonly maxResponseBytes?: number | undefined;
   }
->()("@cinderdeck/source-control-github/server/gitHubGraphQlClient/GitHubGraphQlTarget") {}
+>()("@t3tools/source-control-github/server/gitHubGraphQlClient/GitHubGraphQlTarget") {}
 
 // Group traces by query without exposing query text.
 function queryHash(query: string): string {
@@ -45,8 +48,8 @@ function queryHash(query: string): string {
 
 /**
  * Whether every error is a NOT_FOUND on a lookup: a root field (with its list items),
- * `repository.pullRequest` or `repository.issueOrPullRequest`. A NOT_FOUND deeper down is one
- * field GitHub could not resolve.
+ * `repository.issue`, `repository.pullRequest` or `repository.issueOrPullRequest`. A NOT_FOUND
+ * deeper down is one field GitHub could not resolve.
  */
 export const isNotFoundOnly = (error: unknown): boolean =>
   GraphQLClientError.isGraphQLClientError(error) &&
@@ -58,7 +61,7 @@ export const isNotFoundOnly = (error: unknown): boolean =>
         path.slice(1).every((segment) => typeof segment === "number") ||
         (path.length === 2 &&
           path[0] === "repository" &&
-          (path[1] === "pullRequest" || path[1] === "issueOrPullRequest"))),
+          (path[1] === "issue" || path[1] === "pullRequest" || path[1] === "issueOrPullRequest"))),
   );
 
 /** GitHub's message for each error in an answer, with the field it names. */
@@ -73,7 +76,7 @@ export const describeErrors = (error: GraphQLClientError.GraphQLClientError) =>
 export class GitHubGraphQlAuth extends GraphQLMiddleware.Service<
   GitHubGraphQlAuth,
   { requires: GitHubGraphQlTarget; error: GitHubRequestPolicy.GitHubApiError }
->()("@cinderdeck/source-control-github/server/gitHubGraphQlClient/GitHubGraphQlAuth") {
+>()("@t3tools/source-control-github/server/gitHubGraphQlClient/GitHubGraphQlAuth") {
   static readonly layer = Layer.effect(
     GitHubGraphQlAuth,
     Effect.gen(function* () {
@@ -189,10 +192,10 @@ const capResponse = Effect.fn("gitHubGraphQlClient.capResponse")(function* (
     onNone: () => DEFAULT_MAX_RESPONSE_BYTES,
     onSome: (target) => target.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES,
   });
-  const collected = yield* collectUint8StreamText({ stream: response.stream, maxBytes }).pipe(
+  const collected = yield* collectUint8StreamChunks({ stream: response.stream, maxBytes }).pipe(
     Effect.catchIf(
       (error) => error.reason._tag === "EmptyBodyError",
-      () => Effect.succeed({ text: "", truncated: false }),
+      () => Effect.succeed({ chunks: [], bytes: 0, truncated: false }),
     ),
   );
   if (collected.truncated) {
@@ -204,12 +207,10 @@ const capResponse = Effect.fn("gitHubGraphQlClient.capResponse")(function* (
       }),
     });
   }
+  const { text } = decodeUtf8(Buffer.concat(collected.chunks, collected.bytes));
   return HttpClientResponse.fromWeb(
     response.request,
-    new Response(collected.text === "" ? null : collected.text, {
-      status: response.status,
-      headers: response.headers,
-    }),
+    new Response(text === "" ? null : text, { status: response.status, headers: response.headers }),
   );
 });
 

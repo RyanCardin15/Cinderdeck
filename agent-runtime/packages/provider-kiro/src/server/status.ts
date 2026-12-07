@@ -1,15 +1,15 @@
-import { resolveProviderProbeTimeoutMs } from "@cinderdeck/provider-core/server/snapshotProbe";
+import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 import {
   type ModelCapabilities,
   ProviderDriverKind,
   type ProviderOptionDescriptor,
   type ServerProviderAuth,
   type ServerProviderModel,
-} from "@cinderdeck/contracts";
+} from "@t3tools/contracts";
 import type { KiroSettings } from "../settings.ts";
-import * as HostProcess from "@cinderdeck/shared/HostProcess";
-import { createModelCapabilities } from "@cinderdeck/shared/model";
-import { resolveSpawnCommand } from "@cinderdeck/shared/shell";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { createModelCapabilities } from "@t3tools/shared/model";
+import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import type * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -35,7 +35,7 @@ import {
   type ServerProviderDraft,
   providerProbeEnvironment,
   spawnAndCollect,
-} from "@cinderdeck/provider-core/server/snapshotProbe";
+} from "@t3tools/provider-core/server/snapshotProbe";
 
 const KIRO_DRIVER_KIND = ProviderDriverKind.make("kiro");
 const KIRO_PRESENTATION = {
@@ -106,7 +106,7 @@ export const buildInitialKiroProviderSnapshot = Effect.fn(
     auth: { status: "unknown" },
     message: settings.enabled
       ? "Checking Kiro CLI availability..."
-      : "Kiro is disabled in Cinderdeck settings.",
+      : "Kiro is disabled in T3 Code settings.",
   });
 });
 
@@ -303,7 +303,7 @@ const decodeKiroConfigTemplate = Schema.decodeUnknownOption(KiroConfigTemplate);
  * opening a session. The template reads no workspace, so a project's
  * `.kiro/agents` are not offered.
  */
-export function kiroAgentDescriptor(template: unknown): ProviderOptionDescriptor | undefined {
+function kiroAgentDescriptor(template: unknown): ProviderOptionDescriptor | undefined {
   const decoded = Option.getOrUndefined(decodeKiroConfigTemplate(template));
   const mode = decoded?.configOptions.find(
     (option) => option.id === KIRO_AGENT_CONFIG_ID && option.type === "select",
@@ -371,7 +371,7 @@ export const checkKiroProviderStatus = Effect.fn("checkKiroProviderStatus")(func
       version: null,
       status: "warning",
       auth: { status: "unknown" },
-      message: "Kiro is disabled in Cinderdeck settings.",
+      message: "Kiro is disabled in T3 Code settings.",
     });
   }
 

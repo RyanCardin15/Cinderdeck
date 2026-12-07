@@ -5,7 +5,7 @@ import {
   ProjectId,
   ProviderInstanceId,
   ThreadId,
-} from "@cinderdeck/contracts";
+} from "@t3tools/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { appAtomRegistry } from "./atom-registry";
@@ -19,7 +19,7 @@ const loads = vi.hoisted(() => [] as string[]);
 vi.mock("../connection/runtime", () => ({ connectionAtomRuntime: {} }));
 vi.mock("../connection/catalog", () => ({ environmentCatalog: {} }));
 vi.mock("./shell", () => ({ environmentShell: {} }));
-vi.mock("@cinderdeck/client-runtime/state/threads", async (importOriginal) => {
+vi.mock("@t3tools/client-runtime/state/threads", async (importOriginal) => {
   const { Atom } = await import("effect/reactivity");
   const stateAtom = Atom.family((key: string) =>
     Atom.make(() => {
@@ -87,14 +87,6 @@ describe("startOpeningEnvironmentThread", () => {
     });
     startOpeningEnvironmentThread(environmentId, threadId);
     expect(loads).toEqual([threadKey]);
-  });
-
-  it("does not load a thread whose creation failed", () => {
-    appAtomRegistry.set(pendingThreadCreationOutcomesAtom, {
-      [threadKey]: { kind: "failed", message: creation, reason: "Checkout failed" },
-    });
-    startOpeningEnvironmentThread(environmentId, threadId);
-    expect(loads).toEqual([]);
   });
 
   it("loads threads without a pending creation", () => {

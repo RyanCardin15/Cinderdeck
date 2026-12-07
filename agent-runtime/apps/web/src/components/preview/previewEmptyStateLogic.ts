@@ -1,4 +1,4 @@
-import type { ProjectScript } from "@cinderdeck/contracts";
+import type { ProjectScript } from "@t3tools/contracts";
 
 export function getConfiguredPreviewUrls(
   scripts: ReadonlyArray<ProjectScript> | undefined,

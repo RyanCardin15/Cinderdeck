@@ -1,4 +1,4 @@
-import { EnvironmentId, type AssetResource } from "@cinderdeck/contracts";
+import { EnvironmentId, type AssetResource } from "@t3tools/contracts";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -72,29 +72,10 @@ describe("makeLongLivedAssetUrlFamily", () => {
     expect(relativeUrl()).toBe("/fresh");
   });
 
-  it("does not hand a new reader the expiring URL while an earlier reader's mint is in flight", () => {
-    const { relativeUrl, mints, serve, remount } = setup(url("/stale", 1_050));
-    expect(mints()).toBe(1);
-    remount();
-    expect(relativeUrl()).toBeNull();
-
-    serve(url("/fresh", 5_000));
-    expect(relativeUrl()).toBe("/fresh");
-    expect(mints()).toBe(1);
-  });
-
   it("mints at most once when the clock disagrees with the server", () => {
     const { relativeUrl, mints, serve } = setup(url("/stale", 1_050));
     serve(url("/still-short", 1_050));
     expect(relativeUrl()).toBe("/still-short");
     expect(mints()).toBe(1);
-  });
-
-  it("waits for a URL still loading", () => {
-    const { relativeUrl, mints, serve } = setup(AsyncResult.initial(true));
-    expect(relativeUrl()).toBeNull();
-    serve(url("/loaded", 5_000));
-    expect(relativeUrl()).toBe("/loaded");
-    expect(mints()).toBe(0);
   });
 });

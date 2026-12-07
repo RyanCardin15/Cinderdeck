@@ -1,9 +1,9 @@
-import type { ResolvedKeybindingsConfig } from "@cinderdeck/contracts";
+import type { ResolvedKeybindingsConfig } from "@t3tools/contracts";
 import {
   parseScopedThreadKey,
   scopedThreadKey,
   scopeThreadRef,
-} from "@cinderdeck/client-runtime/environment";
+} from "@t3tools/client-runtime/environment";
 import { useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { useComposerDraftStore } from "../../composerDraftStore";

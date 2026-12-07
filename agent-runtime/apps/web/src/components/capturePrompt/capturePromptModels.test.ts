@@ -3,8 +3,8 @@ import {
   ProviderInstanceId,
   type ModelSelection,
   type ServerProvider,
-} from "@cinderdeck/contracts";
-import { DEFAULT_UNIFIED_SETTINGS } from "@cinderdeck/contracts/settings";
+} from "@t3tools/contracts";
+import { DEFAULT_UNIFIED_SETTINGS } from "@t3tools/contracts/settings";
 import { describe, expect, it } from "vite-plus/test";
 import { deriveProviderInstanceEntries } from "../../providerInstances";
 import { resolveCapturePromptModels } from "./capturePromptModels";

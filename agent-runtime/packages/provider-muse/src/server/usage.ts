@@ -3,16 +3,17 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
-import { mergeProviderInstanceEnvironment } from "@cinderdeck/provider-core/server/instanceEnvironment";
-import { expandHomePath } from "@cinderdeck/provider-core/server/pathExpansion";
+import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
+import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
+import { providerProbeEnvironment } from "@t3tools/provider-core/server/snapshotProbe";
 import {
   tokenCount,
   totalTokens,
   type ProviderUsageReader,
   type TranscriptUsageFormat,
   type UsageRecord,
-} from "@cinderdeck/provider-core/server/usage";
-import * as HostProcess from "@cinderdeck/shared/HostProcess";
+} from "@t3tools/provider-core/server/usage";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import type { MuseSettings } from "../settings.ts";
 import { makeMuseEnvironment } from "./sdk.ts";
 import * as MuseUsageHome from "./MuseUsageHome.ts";
@@ -137,7 +138,7 @@ export const museUsageReader: ProviderUsageReader<
     const binaryPath = expandHomePath(config?.binaryPath ?? "muse", home);
     const museHome = yield* usageHome.resolve({
       binaryPath,
-      environment: makeMuseEnvironment(processEnvironment),
+      environment: providerProbeEnvironment(makeMuseEnvironment(processEnvironment)),
       awaitRefresh,
     });
     if (Option.isNone(museHome)) return [{ dir: binaryPath, refreshing: true }];

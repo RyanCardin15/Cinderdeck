@@ -1,4 +1,4 @@
-import type { ClientSettings, VoiceMicrophoneEntry } from "@cinderdeck/contracts";
+import type { ClientSettings, VoiceMicrophoneEntry } from "@t3tools/contracts";
 
 import type { BrowserMicrophone } from "./browserMicrophones";
 

@@ -107,7 +107,7 @@ function begin(animate = true) {
 function target(pid = 42) {
   return {
     get_pid: () => pid,
-    get_title: () => "Cinderdeck",
+    get_title: () => "T3",
     get_window_type: () => 0,
     get_frame_rect: () => bounds,
     frame_rect_to_client_rect: (rect) => rect,
@@ -119,7 +119,7 @@ it("activates the caller, flies its frozen capture, and retains the landed image
   shell.windows = [target(99), window];
   const { feedback, started } = begin();
   expect(started).toBe(true);
-  await feedback.activate(":1.23", "Cinderdeck");
+  await feedback.activate(":1.23", "T3");
   expect(shell.activate).toHaveBeenCalledWith(window, 123);
   const flight = feedback.animate(":1.23", { x: 0.1, y: 0.8, width: 0.2, height: 0.1 });
   const actor = shell.actors[0];
@@ -132,44 +132,4 @@ it("activates the caller, flies its frozen capture, and retains the landed image
   expect(actor.destroyed).toBe(true);
   expect(shell.watchers.size).toBe(0);
   expect(shell.timers.size).toBe(0);
-});
-
-it("waits for Cinderdeck to remap and cancels that wait when disabled", async () => {
-  const { feedback } = begin();
-  const activation = feedback.activate(":1.23", "Cinderdeck");
-  expect(shell.activate).not.toHaveBeenCalled();
-  shell.windows = [target()];
-  for (const mapped of shell.mapped.values()) mapped();
-  await activation;
-  expect(shell.activate).toHaveBeenCalledOnce();
-  feedback.dispose();
-  shell.windows = [];
-  const next = begin().feedback;
-  const cancelled = next.activate(":1.23", "Cinderdeck");
-  next.dispose();
-  await expect(cancelled).rejects.toThrow("No active capture");
-  expect(shell.mapped.size).toBe(0);
-});
-
-it("rejects another sender and locked-session activation", async () => {
-  shell.windows = [target()];
-  const { feedback } = begin();
-  await expect(feedback.activate(":1.99", "Cinderdeck")).rejects.toThrow("No active capture");
-  shell.locked = true;
-  await expect(feedback.activate(":1.23", "Cinderdeck")).rejects.toThrow("No active capture");
-  expect(shell.activate).not.toHaveBeenCalled();
-  feedback.dispose();
-});
-
-it("disposes an abandoned flight and resolves its pending response", async () => {
-  shell.windows = [target()];
-  const { feedback } = begin();
-  await feedback.activate(":1.23", "Cinderdeck");
-  const flight = feedback.animate(":1.23", { x: 0.1, y: 0.8, width: 0.2, height: 0.1 });
-  const callbacks = [...shell.timers.values()];
-  shell.timers.clear();
-  for (const timeout of callbacks) timeout();
-  await flight;
-  expect(shell.actors.every((actor) => actor.destroyed)).toBe(true);
-  expect(shell.watchers.size).toBe(0);
 });

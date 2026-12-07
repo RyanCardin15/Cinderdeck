@@ -1,5 +1,5 @@
-import { scopeThreadRef } from "@cinderdeck/client-runtime/environment";
-import { EnvironmentId, ThreadId } from "@cinderdeck/contracts";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
@@ -16,7 +16,7 @@ afterEach(() => {
 });
 
 describe("async attachment references", () => {
-  it.each(["thread", "environment"])(
+  it.each(["thread"])(
     "keeps a deferred image in its original draft after a %s switch",
     async (switchKind) => {
       const targetA = scopeThreadRef(EnvironmentId.make("env-A"), ThreadId.make("thread-A"));

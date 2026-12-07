@@ -1,8 +1,8 @@
 import {
-  cinderdeckConnectTroubleshootingUrl,
-  type CinderdeckConnectTroubleshootingSection,
-} from "@cinderdeck/contracts";
-import type { RelayEnvironmentStatusResponse } from "@cinderdeck/contracts/relay";
+  t3ConnectTroubleshootingUrl,
+  type T3ConnectTroubleshootingSection,
+} from "@t3tools/contracts";
+import type { RelayEnvironmentStatusResponse } from "@t3tools/contracts/relay";
 import * as DateTime from "effect/DateTime";
 
 import type {
@@ -11,6 +11,8 @@ import type {
   ConnectionHop,
   SupervisorConnectionState,
 } from "./model.ts";
+import { mFallback, msg } from "gt-i18n";
+import type { M } from "gt-i18n";
 
 export type ConnectionHopResult = "ok" | "failed" | "unchecked";
 
@@ -26,7 +28,7 @@ export interface ConnectionDiagnosis {
   readonly hops: ReadonlyArray<ConnectionDiagnosisHop>;
   readonly steps: ReadonlyArray<string>;
   readonly facts: ReadonlyArray<readonly [label: string, value: string]>;
-  /** The troubleshooting guide section for this failure. Null for direct routes, except a pending Cinderdeck Connect sign-in. */
+  /** The troubleshooting guide section for this failure. Null for direct routes, except a pending T3 Connect sign-in. */
   readonly moreInfoUrl: string | null;
 }
 
@@ -95,162 +97,197 @@ function locate(input: ConnectionDiagnosisInput): Located | null {
   return { hop: cause !== null && NOT_ANSWERING.has(cause) ? "server" : "tunnel", cause };
 }
 
-function headline(host: string, located: Located, failure: ConnectionAttemptError | null): string {
+function headline(
+  host: string,
+  located: Located,
+  failure: ConnectionAttemptError | null,
+  resolve: M,
+): string {
   switch (located.cause) {
     case "offline":
-      return "This device is offline";
+      return resolve(msg("This device is offline"));
     case "session_pending":
-      return "This device is still loading its Cinderdeck Connect sign-in";
+      return resolve(msg("This device is still loading its T3 Connect sign-in"));
     case "approval_pending":
-      return `${host} is waiting for someone to approve this device`;
+      return resolve(msg`${{ host }} is waiting for someone to approve this device`);
     case "outdated":
-      return `${host} runs an older Cinderdeck`;
+      return resolve(msg`${{ host }} runs an older T3 Code`);
     case "clock_skew":
-      return "This device's clock is off";
+      return resolve(msg("This device's clock is off"));
     case "not_linked":
-      return `${host} is not linked to your Cinderdeck Connect account`;
+      return resolve(msg`${{ host }} is not linked to your T3 Connect account`);
     case "relay_error":
-      return "Cinderdeck Connect returned an error";
+      return resolve(msg("T3 Connect returned an error"));
     case "tunnel_pending":
-      return `${host}'s tunnel is still being set up`;
+      return resolve(msg`${{ host }}'s tunnel is still being set up`);
     case "tunnel_not_enabled":
-      return `Cinderdeck Connect is not turned on for ${host}`;
+      return resolve(msg`T3 Connect is not turned on for ${{ host }}`);
     case "released":
     case "tunnel_down":
-      return `${host}'s tunnel is offline`;
+      return resolve(msg`${{ host }}'s tunnel is offline`);
     case "origin_unreachable":
-      return `Tunnel works, but Cinderdeck on ${host} did not answer`;
+      return resolve(msg`Tunnel works, but T3 Code on ${{ host }} did not answer`);
     case "invalid_response":
-      return `Cinderdeck on ${host} sent an unexpected answer`;
+      return resolve(msg`T3 Code on ${{ host }} sent an unexpected answer`);
     case "dns":
-      return `${host}'s tunnel address did not resolve`;
+      return resolve(msg`${{ host }}'s tunnel address did not resolve`);
     case "tls":
-      return `Secure connection to ${host}'s tunnel failed`;
+      return resolve(msg`Secure connection to ${{ host }}'s tunnel failed`);
     case "refused":
-      return `${host}'s tunnel refused the connection`;
+      return resolve(msg`${{ host }}'s tunnel refused the connection`);
     case "timeout":
-      return `${host} did not answer in time`;
+      return resolve(msg`${{ host }} did not answer in time`);
     case "unknown":
     case null:
       break;
   }
   switch (located.hop) {
     case "device":
-      return "This device could not prepare the connection";
+      return resolve(msg("This device could not prepare the connection"));
     case "relay":
       return failure?.reason === "authentication"
-        ? "Cinderdeck Connect did not accept this device's sign-in"
-        : "This device can't reach Cinderdeck Connect";
+        ? resolve(msg("T3 Connect did not accept this device's sign-in"))
+        : resolve(msg("This device can't reach T3 Connect"));
     case "tunnel":
       // The relay already reached the host when this device fails on its own.
       return failure?.reason === "network" ||
         failure?.reason === "transport" ||
         failure?.reason === "timeout"
-        ? `This device can't reach ${host}'s tunnel`
-        : `Cinderdeck Connect could not reach ${host}'s tunnel`;
+        ? resolve(msg`This device can't reach ${{ host }}'s tunnel`)
+        : resolve(msg`T3 Connect could not reach ${{ host }}'s tunnel`);
     case "server":
       return failure?.reason === "authentication" || failure?.reason === "permission"
-        ? `Cinderdeck on ${host} did not accept this device`
-        : `Cinderdeck on ${host} did not answer`;
+        ? resolve(msg`T3 Code on ${{ host }} did not accept this device`)
+        : resolve(msg`T3 Code on ${{ host }} did not answer`);
   }
 }
 
-function steps(host: string, located: Located, failure: ConnectionAttemptError | null): string[] {
-  const checkHost = `On ${host}, check Settings > Sharing & access or run \`cinderdeck connect status\`.`;
+function steps(
+  host: string,
+  located: Located,
+  failure: ConnectionAttemptError | null,
+  resolve: M,
+): string[] {
+  const checkHost = resolve(
+    msg`On ${{ host }}, check Settings > Sharing & access or run \`t3 connect status\`.`,
+  );
   switch (located.cause) {
     case "offline":
-      return ["Connect this device to the internet. Cinderdeck reconnects on its own."];
+      return [resolve(msg("Connect this device to the internet. T3 Code reconnects on its own."))];
     case "session_pending":
       return [
-        "Wait a moment. Cinderdeck retries on its own.",
-        "If it keeps waiting, reload or restart Cinderdeck on this device.",
+        resolve(msg("Wait a moment. T3 Code retries on its own.")),
+        resolve(msg("If it keeps waiting, reload or restart T3 Code on this device.")),
       ];
     case "approval_pending": {
       const code =
         failure?._tag === "ConnectionTransientError" ? failure.verificationCode : undefined;
-      const approve = code ? `approve the device showing ${code}` : "approve this device";
       return [
-        `On a device already connected to ${host}, open Settings > Sharing & access and ${approve}.`,
-        `Or run \`cinderdeck auth connect-device approve ${code ?? "<code>"}\` on ${host}.`,
+        code
+          ? resolve(
+              msg`On a device already connected to ${{ host }}, open Settings > Sharing & access and approve the device showing ${{ code }}.`,
+            )
+          : resolve(
+              msg`On a device already connected to ${{ host }}, open Settings > Sharing & access and approve this device.`,
+            ),
+        resolve(
+          msg`Or run \`t3 auth connect-device approve ${{ code: code ?? "<code>" }}\` on ${{ host }}.`,
+        ),
       ];
     }
     case "outdated":
-      return [`Update Cinderdeck on ${host}.`];
+      return [resolve(msg`Update T3 Code on ${{ host }}.`)];
     case "clock_skew":
-      return [`Turn on automatic date and time on this device and on ${host}, then retry.`];
+      return [
+        resolve(
+          msg`Turn on automatic date and time on this device and on ${{ host }}, then retry.`,
+        ),
+      ];
     case "not_linked":
       return [
-        "Check that this device is signed in to the same Cinderdeck Connect account as the host.",
-        `On ${host}, open Settings > Sharing & access and turn Cinderdeck Connect on.`,
+        resolve(
+          msg("Check that this device is signed in to the same T3 Connect account as the host."),
+        ),
+        resolve(msg`On ${{ host }}, open Settings > Sharing & access and turn T3 Connect on.`),
       ];
     case "tunnel_pending":
-      return ["Wait a minute. Cinderdeck retries on its own.", checkHost];
+      return [resolve(msg("Wait a minute. T3 Code retries on its own.")), checkHost];
     case "relay_error":
       return [
-        "Wait a few minutes. Cinderdeck retries on its own.",
-        "If it keeps failing, copy the diagnostics and report it.",
+        resolve(msg("Wait a few minutes. T3 Code retries on its own.")),
+        resolve(msg("If it keeps failing, copy the diagnostics and report it.")),
       ];
     case "tunnel_not_enabled":
-      return [`On ${host}, open Settings > Sharing & access and turn Cinderdeck Connect on.`];
+      return [
+        resolve(msg`On ${{ host }}, open Settings > Sharing & access and turn T3 Connect on.`),
+      ];
     case "released":
     case "tunnel_down":
       return [
-        `Make sure ${host} is awake and Cinderdeck is running on it.`,
+        resolve(msg`Make sure ${{ host }} is awake and T3 Code is running on it.`),
         checkHost,
-        `A VPN or Tailscale exit node on ${host} can block the tunnel (port 7844). Turn it off or allow the tunnel.`,
+        resolve(
+          msg`A VPN or Tailscale exit node on ${{ host }} can block the tunnel (port 7844). Turn it off or allow the tunnel.`,
+        ),
       ];
     case "origin_unreachable":
     case "invalid_response":
-      return [`Open or restart Cinderdeck on ${host}.`, checkHost];
+      return [resolve(msg`Open or restart T3 Code on ${{ host }}.`), checkHost];
     // The relay saw these on its way to the host, so the fix is on the host.
     case "dns":
     case "tls":
     case "refused":
     case "timeout":
     case "unknown":
-      return [`Make sure ${host} is awake and online.`, checkHost];
+      return [resolve(msg`Make sure ${{ host }} is awake and online.`), checkHost];
     case null:
       break;
   }
   switch (located.hop) {
     case "device":
       return [
-        "Restart Cinderdeck on this device.",
-        `If it keeps failing, remove ${host} from this device and add it again.`,
+        resolve(msg("Restart T3 Code on this device.")),
+        resolve(msg`If it keeps failing, remove ${{ host }} from this device and add it again.`),
       ];
     case "relay":
       return failure?.reason === "authentication"
-        ? ["Sign out of Cinderdeck Connect and sign in again."]
+        ? [resolve(msg("Sign out of T3 Connect and sign in again."))]
         : [
-            "Check this device's internet connection.",
-            "A VPN, firewall, or ad blocker on this device can block Cinderdeck Connect.",
+            resolve(msg("Check this device's internet connection.")),
+            resolve(msg("A VPN, firewall, or ad blocker on this device can block T3 Connect.")),
           ];
     case "tunnel":
       return failure?.reason === "network" ||
         failure?.reason === "transport" ||
         failure?.reason === "timeout"
         ? [
-            "A VPN, firewall, or DNS filter on this device can block the tunnel.",
-            "Try another network, or add a direct route such as a Tailscale address.",
+            resolve(msg("A VPN, firewall, or DNS filter on this device can block the tunnel.")),
+            resolve(msg("Try another network, or add a direct route such as a Tailscale address.")),
           ]
-        : [`Make sure ${host} is awake and online.`, checkHost];
+        : [resolve(msg`Make sure ${{ host }} is awake and online.`), checkHost];
     case "server":
-      return [
-        `Make sure Cinderdeck is running on ${host}.`,
-        "Retry. If it keeps failing, copy the diagnostics.",
-      ];
+      return failure?.reason === "authentication"
+        ? [
+            resolve(
+              msg`This device's sign-in to ${{ host }} expired or was revoked. Pair it again with a new pairing link from ${{ host }}.`,
+            ),
+          ]
+        : [
+            resolve(msg`Make sure T3 Code is running on ${{ host }}.`),
+            resolve(msg("Retry. If it keeps failing, copy the diagnostics.")),
+          ];
   }
 }
 
 function helpSection(
   located: Located,
   failure: ConnectionAttemptError | null,
-): CinderdeckConnectTroubleshootingSection {
+): T3ConnectTroubleshootingSection {
   switch (located.cause) {
     case "offline":
-      return "this-device-cant-reach-cinderdeck-connect";
+      return "this-device-cant-reach-t3-connect";
     case "outdated":
-      return "the-host-runs-an-older-cinderdeck";
+      return "the-host-runs-an-older-t3-code";
     case "clock_skew":
       return "the-clock-is-off";
     case "session_pending":
@@ -259,20 +296,20 @@ function helpSection(
     case "tunnel_not_enabled":
       return "sign-in-account-or-link-problems";
     case "relay_error":
-      return "cinderdeck-connect-returned-an-error";
+      return "t3-connect-returned-an-error";
     case "released":
     case "tunnel_down":
     case "tunnel_pending":
       return "the-hosts-tunnel-is-offline";
     case "origin_unreachable":
     case "invalid_response":
-      return "the-tunnel-works-but-cinderdeck-does-not-answer";
+      return "the-tunnel-works-but-t3-code-does-not-answer";
     case "dns":
     case "tls":
     case "refused":
     case "timeout":
     case "unknown":
-      return "the-cinderdeck-connect-address-does-not-resolve-or-answer";
+      return "the-t3-connect-address-does-not-resolve-or-answer";
     case null:
       break;
   }
@@ -282,35 +319,37 @@ function helpSection(
     failure?.reason === "timeout";
   switch (located.hop) {
     case "device":
-      return "this-device-cant-reach-cinderdeck-connect";
+      return "this-device-cant-reach-t3-connect";
     case "relay":
       return failure?.reason === "authentication"
         ? "sign-in-account-or-link-problems"
-        : "this-device-cant-reach-cinderdeck-connect";
+        : "this-device-cant-reach-t3-connect";
     case "tunnel":
-      return onThisDevice ? "this-device-cant-reach-cinderdeck-connect" : "the-hosts-tunnel-is-offline";
+      return onThisDevice ? "this-device-cant-reach-t3-connect" : "the-hosts-tunnel-is-offline";
     case "server":
       return failure?.reason === "authentication" || failure?.reason === "permission"
         ? "sign-in-account-or-link-problems"
-        : "the-tunnel-works-but-cinderdeck-does-not-answer";
+        : "the-tunnel-works-but-t3-code-does-not-answer";
   }
 }
+
+const T3_CONNECT_NAME = "T3 Connect";
 
 const HOP_ORDER = {
   relay: ["device", "relay", "tunnel", "server"],
   direct: ["device", "server"],
 } as const;
 
-function hopLabel(hop: ConnectionHop, host: string): string {
+function hopLabel(hop: ConnectionHop, host: string, resolve: M): string {
   switch (hop) {
     case "device":
-      return "This device";
+      return resolve(msg("This device"));
     case "relay":
-      return "Cinderdeck Connect";
+      return T3_CONNECT_NAME;
     case "tunnel":
-      return `${host} tunnel`;
+      return resolve(msg`${{ host }} tunnel`);
     case "server":
-      return `Cinderdeck on ${host}`;
+      return resolve(msg`T3 Code on ${{ host }}`);
   }
 }
 
@@ -320,6 +359,7 @@ function hopLabel(hop: ConnectionHop, host: string): string {
  */
 export function presentConnectionDiagnosis(
   input: ConnectionDiagnosisInput,
+  resolve: M = mFallback,
 ): ConnectionDiagnosis | null {
   const located = locate(input);
   if (located === null) return null;
@@ -334,7 +374,7 @@ export function presentConnectionDiagnosis(
   const failedIndex = order.indexOf(located.hop);
   const hops = order.map((hop, index): ConnectionDiagnosisHop => ({
     hop,
-    label: hopLabel(hop, host),
+    label: hopLabel(hop, host, resolve),
     result:
       index === failedIndex
         ? "failed"
@@ -349,29 +389,38 @@ export function presentConnectionDiagnosis(
   const add = (label: string, value: string | number | null | undefined) => {
     if (value !== null && value !== undefined && value !== "") facts.push([label, String(value)]);
   };
-  add("Cause", located.cause ?? failure?.reason);
-  add("HTTP status", httpStatus);
-  add("Attempts", input.state.attempt > 0 ? input.state.attempt : null);
   add(
-    "Next retry",
+    resolve(msg({ context: "diagnostics field label" })`Cause`),
+    located.cause ?? failure?.reason,
+  );
+  add(resolve(msg("HTTP status")), httpStatus);
+  add(
+    resolve(msg({ context: "diagnostics field label" })`Attempts`),
+    input.state.attempt > 0 ? input.state.attempt : null,
+  );
+  add(
+    resolve(msg("Next retry")),
     input.state.retryAt === null
       ? null
       : DateTime.formatIso(DateTime.makeUnsafe(input.state.retryAt)),
   );
-  add("Route", relayPath ? "Cinderdeck Connect" : "Direct");
-  add("App version", input.clientVersion);
-  add("Host version", input.serverVersion);
-  add("Error", failure?.detail);
-  add("Trace ID", failure?.traceId);
+  add(
+    resolve(msg({ context: "diagnostics field label" })`Route`),
+    relayPath ? "T3 Connect" : resolve(msg({ context: "connection route" })`Direct`),
+  );
+  add(resolve(msg("App version")), input.clientVersion);
+  add(resolve(msg("Host version")), input.serverVersion);
+  add(resolve(msg({ context: "diagnostics field label" })`Error`), failure?.detail);
+  add(resolve(msg("Trace ID")), failure?.traceId);
 
   return {
-    headline: headline(host, located, failure),
+    headline: headline(host, located, failure, resolve),
     hops,
-    steps: steps(host, located, failure),
+    steps: steps(host, located, failure, resolve),
     facts,
     moreInfoUrl:
       relayPath || located.cause === "session_pending"
-        ? cinderdeckConnectTroubleshootingUrl(helpSection(located, failure))
+        ? t3ConnectTroubleshootingUrl(helpSection(located, failure))
         : null,
   };
 }
@@ -381,7 +430,7 @@ const HOP_MARK = { ok: "ok", failed: "FAILED", unchecked: "not checked" } as con
 /** One plain-text block for bug reports. */
 export function connectionDiagnosisText(hostLabel: string, diagnosis: ConnectionDiagnosis): string {
   return [
-    `Cinderdeck connection to ${hostLabel}: ${diagnosis.headline}`,
+    `T3 Code connection to ${hostLabel}: ${diagnosis.headline}`,
     "",
     ...diagnosis.hops.map((hop) => `${hop.label}: ${HOP_MARK[hop.result]}`),
     "",
