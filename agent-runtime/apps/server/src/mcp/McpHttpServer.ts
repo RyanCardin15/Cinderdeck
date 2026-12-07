@@ -22,6 +22,7 @@ import { HttpBody, HttpRouter, HttpServerRequest, HttpServerResponse } from "eff
 import {
   AuthSessionId,
   DeviceToolError,
+  ExternalDebugError,
   OrchestratorMcpFailure,
   PreviewAutomationError,
   ProviderInteractionMode,
@@ -38,6 +39,8 @@ import * as SessionStore from "../auth/SessionStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as DeviceService from "../device/DeviceService.ts";
+import * as ExternalDebug from "../excel/ExternalDebug.ts";
+import { externalDebugMcpResult } from "../excel/ExternalDebugMcpResult.ts";
 import * as HtmlRender from "../htmlRender/HtmlRender.ts";
 import * as MilestoneEvents from "../milestones/MilestoneEvents.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
@@ -119,6 +122,12 @@ import {
   DeviceScreenshotToolkit,
   DeviceStandardToolkit,
 } from "./toolkits/device/tools.ts";
+import * as ExcelHandlers from "./toolkits/excel/handlers.ts";
+import {
+  ExcelReadTool,
+  ExcelReadToolkit,
+  ExcelStandardToolkit,
+} from "./toolkits/excel/tools.ts";
 import * as HtmlHandlers from "./toolkits/html/handlers.ts";
 import { MessageToolkit } from "./toolkits/message/tools.ts";
 import * as MessageHandlers from "./toolkits/message/handlers.ts";
@@ -1050,6 +1059,56 @@ const registerDeviceScreenshot = Effect.fn("McpHttpServer.registerDeviceScreensh
 
 const isOrchestratorMcpFailure = Schema.is(OrchestratorMcpFailure);
 const isDeviceToolError = Schema.is(DeviceToolError);
+const isExternalDebugError = Schema.is(ExternalDebugError);
+
+const registerExcelRead = Effect.fn("McpHttpServer.registerExcelRead")(function* () {
+  const server = yield* McpServer.McpServer;
+  const externalDebug = yield* ExternalDebug.ExternalDebug;
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const built = yield* decodeAsAdvertised(ExcelReadToolkit);
+  const tool = ExcelReadTool;
+  yield* server.addTool({
+    tool: new McpSchema.Tool({
+      name: tool.name,
+      description: Tool.getDescription(tool),
+      inputSchema: advertisedJsonSchema(tool),
+      annotations: {
+        ...Context.getOption(tool.annotations, Tool.Title).pipe(
+          Option.map((title) => ({ title })),
+          Option.getOrUndefined,
+        ),
+        readOnlyHint: Context.get(tool.annotations, Tool.Readonly),
+        destructiveHint: Context.get(tool.annotations, Tool.Destructive),
+        idempotentHint: Context.get(tool.annotations, Tool.Idempotent),
+        openWorldHint: Context.get(tool.annotations, Tool.OpenWorld),
+      },
+    }),
+    annotations: tool.annotations,
+    handle: (payload) =>
+      Effect.withFiber((fiber) => {
+        const invocation = Context.getUnsafe(
+          fiber.context,
+          McpInvocationContext.McpInvocationContext,
+        );
+        return built.handle("cinderdeck_excel_read", payload).pipe(
+          Stream.unwrap,
+          Stream.run(Sink.last()),
+          Effect.flatMap(Effect.fromOption),
+          Effect.provideService(ExternalDebug.ExternalDebug, externalDebug),
+          Effect.provideService(ThreadManagementService.ThreadManagementService, threads),
+          Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
+          Effect.matchCauseEffect({
+            onFailure: imageToolFailure(tool.name, "read", (error) =>
+              isExternalDebugError(error) || isOrchestratorMcpFailure(error)
+                ? error.message
+                : (parameterValidationMessage(error) ?? "Excel window read failed."),
+            ),
+            onSuccess: ({ encodedResult }) => Effect.succeed(externalDebugMcpResult(encodedResult)),
+          }),
+        );
+      }),
+  });
+});
 
 const registerHtmlPreview = Effect.fn("McpHttpServer.registerHtmlPreview")(function* () {
   const htmlRender = yield* HtmlRender.HtmlRender;
@@ -1311,6 +1370,7 @@ const SCREENSHOT_TOOLS: ReadonlySet<string> = new Set([
   "preview_snapshot",
   "device_screenshot",
   "html_preview",
+  "cinderdeck_excel_read",
 ]);
 
 /** A screenshot tool's images and details, in the shape an MCP result takes on a tool item. */
@@ -1635,6 +1695,21 @@ export const layerDeviceToolkit = Layer.mergeAll(
   layerDeviceScreenshotRegistration,
 );
 
+const layerExcelStandardToolkitRegistration = toolkitRegistration(
+  ExcelStandardToolkit,
+  ExcelHandlers.layerStandard,
+);
+
+const layerExcelReadRegistration = imageToolRegistration(
+  registerExcelRead(),
+  ExcelHandlers.layerRead,
+);
+
+export const layerExcelToolkit = Layer.mergeAll(
+  layerExcelStandardToolkitRegistration,
+  layerExcelReadRegistration,
+);
+
 /**
  * `McpServer` for in-process calls, which provide `McpInvocationContext`
  * around `callTool` as the auth middleware does for each /mcp request.
@@ -1949,7 +2024,7 @@ export const layerMilestoneEvents = Layer.effectDiscard(
 );
 
 export const layer = layerMcpTransport(
-  Layer.mergeAll(layerTools, layerToolSearch, layerMilestoneEvents).pipe(
+  Layer.mergeAll(layerTools, layerExcelToolkit, layerToolSearch, layerMilestoneEvents).pipe(
     Layer.provide(ToolFailures.layer),
   ),
 );

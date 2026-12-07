@@ -131,6 +131,7 @@ import {
   PersistChatAttachmentsError,
   RpcClientId,
   EnvironmentAuthorizationError,
+  ExternalDebugError,
   ThreadId,
   type TerminalMetadataStreamEvent,
   type PullRequestRef,
@@ -248,6 +249,7 @@ import { terminalOutputStream, withOutputWindow } from "./terminal/OutputProtoco
 import { withSocketHeartbeat } from "./socketHeartbeat.ts";
 import * as ServerBrowser from "./preview/ServerBrowser.ts";
 import * as DeviceService from "./device/DeviceService.ts";
+import * as ExternalDebug from "./excel/ExternalDebug.ts";
 import { remoteSshDeviceHosts } from "./device/localSshDeviceHost.ts";
 import * as PreviewManager from "./preview/Manager.ts";
 import { issueAssetUrl } from "./assets/AssetAccess.ts";
@@ -2057,6 +2059,18 @@ export const layerWsRpc = (
       const reviewGuides = yield* PullRequestReviewGuideService.PullRequestReviewGuideService;
       const pullRequestSync = yield* PullRequestSyncReactor.PullRequestSyncReactor;
       const deviceService = yield* DeviceService.DeviceService;
+      const externalDebugOption = yield* Effect.serviceOption(ExternalDebug.ExternalDebug);
+      const requireExternalDebug = Effect.fromOption(externalDebugOption).pipe(
+        Effect.mapError(
+          () =>
+            new ExternalDebugError({
+              reason: "unavailable",
+              detail: "Excel integration service is not available.",
+            }),
+        ),
+      );
+      const excelActor = (threadId?: string) =>
+        threadId ? ExternalDebug.externalDebugThreadOwner(threadId) : "external-debug:workspace";
       const deviceHostContext =
         yield* Effect.context<Effect.Services<ReturnType<typeof remoteSshDeviceHosts>>>();
       const orchestrationEngine = yield* Orchestrator.OrchestratorV2;
@@ -4679,6 +4693,56 @@ export const layerWsRpc = (
               Stream.concat(Stream.make(latest), changes),
             ),
           ),
+        [WS_METHODS.excelDiscover]: (input) =>
+          Effect.flatMap(requireExternalDebug, (service) => service.discover(input)),
+        [WS_METHODS.excelOpen]: (input) =>
+          Effect.flatMap(requireExternalDebug, (service) =>
+            service.open(excelActor(input.threadId), input),
+          ),
+        [WS_METHODS.excelAttach]: (input) =>
+          Effect.flatMap(requireExternalDebug, (service) =>
+            service.attach(excelActor(input.threadId), input),
+          ),
+        [WS_METHODS.excelSessions]: (input) =>
+          Effect.flatMap(requireExternalDebug, (service) =>
+            service.sessions(excelActor(input.threadId)),
+          ),
+        [WS_METHODS.excelConflicts]: (input) =>
+          Effect.flatMap(requireExternalDebug, (service) =>
+            service.conflicts(excelActor(input.threadId), input),
+          ),
+        [WS_METHODS.excelRead]: (input) =>
+          Effect.flatMap(requireExternalDebug, (service) =>
+            service.read(excelActor(input.threadId), input),
+          ),
+        [WS_METHODS.excelCommand]: (input) =>
+          Effect.flatMap(requireExternalDebug, (service) =>
+            service.command(excelActor(input.threadId), input),
+          ),
+        [WS_METHODS.excelDetach]: (input) =>
+          Effect.flatMap(requireExternalDebug, (service) =>
+            service.detach(excelActor(input.threadId), input).pipe(Effect.as({})),
+          ),
+        [WS_METHODS.excelProbe]: (input) =>
+          Effect.flatMap(requireExternalDebug, (service) =>
+            service.probe(excelActor(input.threadId), input),
+          ),
+        [WS_METHODS.excelBenchmark]: (input) =>
+          Effect.flatMap(requireExternalDebug, (service) =>
+            service.benchmark(excelActor(input.threadId), input),
+          ),
+        [WS_METHODS.excelPermissions]: (_input) =>
+          Effect.flatMap(requireExternalDebug, (service) => service.permissions()),
+        [WS_METHODS.subscribeExcelSessions]: (input) =>
+          Option.match(externalDebugOption, {
+            onNone: () => Stream.empty,
+            onSome: (service) => service.subscribeSessions(excelActor(input.threadId)),
+          }),
+        [WS_METHODS.subscribeExcelProbe]: (input) =>
+          Option.match(externalDebugOption, {
+            onNone: () => Stream.empty,
+            onSome: (service) => service.subscribeProbe(excelActor(input.threadId), input.after),
+          }),
       });
       const splitHandlers: Pick<typeof handlers, SplitWsRpc["_tag"]> = handlers;
       const otherHandlers: Pick<typeof handlers, Exclude<ServerWsRpc, SplitWsRpc>["_tag"]> =

@@ -1,4 +1,5 @@
 import { ReadAloudPreference, ReadAloudSettings } from "./readAloud.ts";
+import { EXCEL_EXTERNAL_APP, ExternalAppProfiles } from "./excel.ts";
 import { EasDeviceHostConfigs, SimlockDeviceHostConfigs, SshDeviceHostConfigs } from "./device.ts";
 import {
   AuthOrchestrationOperateScope,
@@ -647,6 +648,10 @@ export const ClientSettingsSchema = Schema.Struct({
   // Opt-in TeX typesetting in rendered Markdown. Off keeps math parsing and
   // KaTeX out of the render path entirely.
   mathRenderingEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  // Cinderdeck Excel & external app window profiles.
+  externalAppProfiles: ExternalAppProfiles.pipe(
+    Schema.withDecodingDefault(Effect.succeed([EXCEL_EXTERNAL_APP])),
+  ),
 });
 export type ClientSettings = typeof ClientSettingsSchema.Type;
 
@@ -2527,5 +2532,6 @@ export const ClientSettingsPatch = Schema.Struct({
   snapShotAnimations: Schema.optionalKey(Schema.Boolean),
   wordWrap: Schema.optionalKey(Schema.Boolean),
   mathRenderingEnabled: Schema.optionalKey(Schema.Boolean),
+  externalAppProfiles: Schema.optionalKey(ExternalAppProfiles),
 });
 export type ClientSettingsPatch = typeof ClientSettingsPatch.Type;

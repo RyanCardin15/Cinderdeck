@@ -45,6 +45,9 @@ const DiffPanel = lazy(() => import("../DiffPanel"));
 const DevicePanel = lazy(() =>
   import("../device/DevicePanel").then((module) => ({ default: module.DevicePanel })),
 );
+const ExcelPanel = lazy(() =>
+  import("../excel/ExcelPanel").then((module) => ({ default: module.ExcelPanel })),
+);
 const FilePreviewPanel = lazy(() => import("../files/FilePreviewPanel"));
 const PullRequestDetailPanel = lazy(() => trackRequiredChunkLoad(loadPullRequestDetailPanel));
 const IssueDetailPanel = lazy(() => trackRequiredChunkLoad(loadIssueDetailPanel));
@@ -288,6 +291,18 @@ export function RightPanelSurfaceContent(props: {
               props.onCloseSurface(surface);
               useRightPanelStore.getState().show(threadRef);
             }}
+          />
+        </Suspense>
+      );
+    case "excel":
+      return (
+        <Suspense fallback={null}>
+          <ExcelPanel
+            key={`${scopedThreadKey(threadRef)}:excel`}
+            threadRef={threadRef}
+            composerDraftTarget={props.composerDraftTarget}
+            workspaceRoot={props.files.workspaceRoot}
+            visible={visible}
           />
         </Suspense>
       );

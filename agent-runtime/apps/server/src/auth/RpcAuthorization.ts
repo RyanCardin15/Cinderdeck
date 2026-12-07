@@ -265,6 +265,13 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.subscribeServerConfig]: AuthOrchestrationReadScope,
   [WS_METHODS.subscribeServerLifecycle]: AuthOrchestrationReadScope,
   [WS_METHODS.subscribeAuthAccess]: AuthAccessReadScope,
+  [WS_METHODS.excelDiscover]: AuthOrchestrationReadScope,
+  [WS_METHODS.excelSessions]: AuthOrchestrationReadScope,
+  [WS_METHODS.excelConflicts]: AuthOrchestrationReadScope,
+  [WS_METHODS.excelRead]: AuthOrchestrationReadScope,
+  [WS_METHODS.excelPermissions]: AuthOrchestrationReadScope,
+  [WS_METHODS.subscribeExcelSessions]: AuthOrchestrationReadScope,
+  [WS_METHODS.subscribeExcelProbe]: AuthOrchestrationReadScope,
 } as const satisfies Readonly<Record<WsRpcMethod, AuthEnvironmentScope>>;
 
 export function requiredScopeForRpcMethod(method: string): AuthEnvironmentScope {

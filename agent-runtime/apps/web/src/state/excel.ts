@@ -1,0 +1,82 @@
+import {
+  createExcelEnvironmentAtoms,
+  type ExcelProbeStreamState,
+} from "@t3tools/client-runtime/state/excel";
+import type {
+  DebugSession,
+  EnvironmentId,
+  MacPermissionsStatus,
+  ProbeEvent,
+  ProbeStatus,
+  ThreadId,
+} from "@t3tools/contracts";
+import { useMessages } from "gt-react";
+
+import { connectionAtomRuntime } from "../connection/runtime";
+import { useEnvironmentQuery } from "./query";
+
+export const excelEnvironment = createExcelEnvironmentAtoms(connectionAtomRuntime);
+
+const EMPTY_SESSIONS: ReadonlyArray<DebugSession> = [];
+const EMPTY_PROBE_EVENTS: ReadonlyArray<ProbeEvent> = [];
+
+export function useExcelSessionsStream(
+  environmentId: EnvironmentId | null,
+  threadId: ThreadId | null = null,
+): {
+  readonly sessions: ReadonlyArray<DebugSession>;
+  readonly permissions: MacPermissionsStatus | null;
+  readonly loaded: boolean;
+  readonly error: string | null;
+  readonly refresh: () => void;
+} {
+  const resolve = useMessages();
+  const query = useEnvironmentQuery(
+    environmentId === null
+      ? null
+      : excelEnvironment.sessionsStream({
+          environmentId,
+          input: threadId === null ? {} : { threadId },
+        }),
+    resolve,
+  );
+  return {
+    sessions: query.data?.sessions ?? EMPTY_SESSIONS,
+    permissions: query.data?.permissions ?? null,
+    loaded: query.data !== null,
+    error: query.error,
+    refresh: query.refresh,
+  };
+}
+
+export function useExcelProbeStream(
+  environmentId: EnvironmentId | null,
+  threadId: ThreadId | null = null,
+  enabled = true,
+): {
+  readonly state: ExcelProbeStreamState | null;
+  readonly status: ProbeStatus | null;
+  readonly events: ReadonlyArray<ProbeEvent>;
+  readonly loaded: boolean;
+  readonly error: string | null;
+  readonly refresh: () => void;
+} {
+  const resolve = useMessages();
+  const query = useEnvironmentQuery(
+    environmentId === null || !enabled
+      ? null
+      : excelEnvironment.probeStream({
+          environmentId,
+          input: threadId === null ? {} : { threadId },
+        }),
+    resolve,
+  );
+  return {
+    state: query.data,
+    status: query.data?.status ?? null,
+    events: query.data?.events ?? EMPTY_PROBE_EVENTS,
+    loaded: query.data !== null,
+    error: query.error,
+    refresh: query.refresh,
+  };
+}
