@@ -111,10 +111,14 @@ function applyCoreBranding() {
     }
   }
 
-  // 2. DesktopEnvironment APP_BASE_NAME
+  // 2. DesktopEnvironment APP_BASE_NAME & clean release displayName
   if (
     replaceInFile(path.join(RUNTIME, "apps/desktop/src/app/DesktopEnvironment.ts"), [
       [/const APP_BASE_NAME = "T3 Code";/g, 'const APP_BASE_NAME = "Cinderdeck";'],
+      [
+        /displayName: `\$\{APP_BASE_NAME\} \(\$\{stageLabel\}\)`,/g,
+        "displayName: input.isDevelopment ? `${APP_BASE_NAME} (${stageLabel})` : APP_BASE_NAME,",
+      ],
     ])
   ) {
     touched.push("apps/desktop/src/app/DesktopEnvironment.ts");
@@ -185,6 +189,33 @@ export function T3Wordmark(props: SVGProps<SVGSVGElement>) {
 `;
   if (writeIfChanged(wordmarkPath, cinderdeckWordmark)) {
     touched.push("apps/web/src/components/T3Wordmark.tsx");
+  }
+
+  // 6b. Sidebar & standalone page brand marks ("T3 Code" wordmark -> Cinderdeck ember + "Cinderdeck")
+  if (
+    replaceInFile(path.join(RUNTIME, "apps/web/src/components/sidebar/SidebarChrome.tsx"), [
+      [
+        /<span className="inline-flex min-w-0 items-baseline gap-1 text-sm font-medium tracking-tight">\s*<T3Wordmark aria-label="T3" className="h-\[1cap\] w-auto shrink-0" \/>/g,
+        '<span className="inline-flex min-w-0 items-center gap-1.5 text-sm font-semibold tracking-tight">\n      <T3Wordmark aria-hidden className="size-4 shrink-0" />',
+      ],
+      [/\{"Code"\}/g, '{"Cinderdeck"}'],
+    ])
+  ) {
+    touched.push("apps/web/src/components/sidebar/SidebarChrome.tsx");
+  }
+  if (
+    replaceInFile(path.join(RUNTIME, "apps/web/src/components/ui/standalone-page.tsx"), [
+      [
+        /<T3Wordmark className="h-3 w-auto shrink-0 text-foreground" aria-hidden \/>/g,
+        '<T3Wordmark className="size-5 shrink-0 text-foreground" aria-hidden />',
+      ],
+      [
+        /<span className="text-lg font-medium tracking-tight">Code<\/span>/g,
+        '<span className="text-lg font-semibold tracking-tight">Cinderdeck</span>',
+      ],
+    ])
+  ) {
+    touched.push("apps/web/src/components/ui/standalone-page.tsx");
   }
 
   // 7. build-desktop-artifact.ts identity & product name

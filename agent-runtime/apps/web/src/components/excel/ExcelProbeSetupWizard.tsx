@@ -185,7 +185,8 @@ export function ExcelProbeSetupWizard(props: ExcelProbeSetupWizardProps) {
   const noWorkspaceSelectedLabel = gt`No workspace selected`;
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-3.5 text-sm">
+    <div className="min-h-0 flex-1 overflow-y-auto p-3.5 text-sm">
+      <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0 space-y-1">
           <div className="flex items-center gap-2">
@@ -413,6 +414,7 @@ export function ExcelProbeSetupWizard(props: ExcelProbeSetupWizardProps) {
           </Button>
         </div>
       ) : null}
+      </div>
     </div>
   );
 }

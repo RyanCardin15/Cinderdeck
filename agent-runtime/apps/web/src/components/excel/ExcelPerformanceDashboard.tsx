@@ -313,7 +313,8 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
   }
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto p-3.5 text-sm">
+    <div className="min-h-0 flex-1 overflow-y-auto p-3.5 text-sm">
+      <div className="flex flex-col gap-3.5">
       {/* Top status & action bar */}
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card px-3 py-2.5">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -393,14 +394,14 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
       ) : null}
 
       {/* 5 KPI Tiles */}
-      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
+      <div className="grid grid-cols-[repeat(auto-fit,minmax(148px,1fr))] gap-2.5">
         {/* 1. Office Syncs */}
-        <div className="rounded-xl border border-border bg-card p-3">
-          <div className="flex items-center justify-between gap-1 text-2xs font-medium text-muted-foreground">
-            <span>
+        <div className="min-w-0 rounded-xl border border-border bg-card p-3">
+          <div className="flex items-center justify-between gap-1.5 text-2xs font-medium text-muted-foreground">
+            <span className="truncate">
               <T>Office Syncs</T>
             </span>
-            <Activity className="size-3.5" />
+            <Activity className="size-3.5 shrink-0" />
           </div>
           <div className="mt-1.5 flex items-baseline justify-between gap-2">
             <span className="font-mono text-lg font-semibold text-foreground tabular-nums">
@@ -426,12 +427,12 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
         </div>
 
         {/* 2. Sync Latency */}
-        <div className="rounded-xl border border-border bg-card p-3">
-          <div className="flex items-center justify-between gap-1 text-2xs font-medium text-muted-foreground">
-            <span>
+        <div className="min-w-0 rounded-xl border border-border bg-card p-3">
+          <div className="flex items-center justify-between gap-1.5 text-2xs font-medium text-muted-foreground">
+            <span className="truncate">
               <T>Sync Latency</T>
             </span>
-            <Timer className="size-3.5" />
+            <Timer className="size-3.5 shrink-0" />
           </div>
           <div className="mt-1.5 font-mono text-lg font-semibold text-foreground tabular-nums">
             {summary && summary.syncs.count > 0 ? formatDurationMs(summary.syncs.p50) : "-"}
@@ -447,12 +448,12 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
         </div>
 
         {/* 3. Network Calls */}
-        <div className="rounded-xl border border-border bg-card p-3">
-          <div className="flex items-center justify-between gap-1 text-2xs font-medium text-muted-foreground">
-            <span>
+        <div className="min-w-0 rounded-xl border border-border bg-card p-3">
+          <div className="flex items-center justify-between gap-1.5 text-2xs font-medium text-muted-foreground">
+            <span className="truncate">
               <T>Network Calls</T>
             </span>
-            <Globe className="size-3.5" />
+            <Globe className="size-3.5 shrink-0" />
           </div>
           <div className="mt-1.5 flex items-baseline justify-between gap-2">
             <span className="font-mono text-lg font-semibold text-foreground tabular-nums">
@@ -466,7 +467,7 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
               </Badge>
             ) : null}
           </div>
-          <div className="mt-1 font-mono text-2xs text-muted-foreground tabular-nums">
+          <div className="mt-1 truncate font-mono text-2xs text-muted-foreground tabular-nums">
             <T>
               <Var>{formatBytes(summary?.transferBytes ?? 0)}</Var> transferred
             </T>
@@ -474,12 +475,12 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
         </div>
 
         {/* 4. Long Tasks / Jank */}
-        <div className="rounded-xl border border-border bg-card p-3">
-          <div className="flex items-center justify-between gap-1 text-2xs font-medium text-muted-foreground">
-            <span>
+        <div className="min-w-0 rounded-xl border border-border bg-card p-3">
+          <div className="flex items-center justify-between gap-1.5 text-2xs font-medium text-muted-foreground">
+            <span className="truncate">
               <T>Long Tasks / Jank</T>
             </span>
-            <Gauge className="size-3.5" />
+            <Gauge className="size-3.5 shrink-0" />
           </div>
           <div className="mt-1.5 flex items-baseline justify-between gap-2">
             <span className="font-mono text-lg font-semibold text-foreground tabular-nums">
@@ -491,7 +492,7 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
               </Badge>
             ) : null}
           </div>
-          <div className="mt-1 font-mono text-2xs text-muted-foreground tabular-nums">
+          <div className="mt-1 truncate font-mono text-2xs text-muted-foreground tabular-nums">
             <T>
               Max stall{" "}
               <Var>
@@ -502,12 +503,12 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
         </div>
 
         {/* 5. Excel & WebKit Process */}
-        <div className="rounded-xl border border-border bg-card p-3">
-          <div className="flex items-center justify-between gap-1 text-2xs font-medium text-muted-foreground">
-            <span>
+        <div className="min-w-0 rounded-xl border border-border bg-card p-3">
+          <div className="flex items-center justify-between gap-1.5 text-2xs font-medium text-muted-foreground">
+            <span className="truncate">
               <T>Excel &amp; WebKit</T>
             </span>
-            <Cpu className="size-3.5" />
+            <Cpu className="size-3.5 shrink-0" />
           </div>
           <div className="mt-1.5 font-mono text-lg font-semibold text-foreground tabular-nums">
             {summary?.process ? formatPercent(summary.process.cpuPercent) : "-"}
@@ -983,6 +984,7 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
           </div>
         ) : null}
       </section>
+      </div>
     </div>
   );
 }

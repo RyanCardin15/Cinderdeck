@@ -75,6 +75,7 @@ final class CinderdeckRuntimeController: ObservableObject {
       try FileManager.default.createDirectory(at: profileDirectory, withIntermediateDirectories: true,
         attributes: [.posixPermissions: 0o700])
       environment.removeValue(forKey: "VITE_DEV_SERVER_URL")
+      environment.removeValue(forKey: "ELECTRON_RUN_AS_NODE")
       environment["T3CODE_DISABLE_AUTO_UPDATE"] = "true"
       environment["T3CODE_TELEMETRY_ENABLED"] = "false"
       environment["T3CODE_HOME"] = runtimeDirectory.path
