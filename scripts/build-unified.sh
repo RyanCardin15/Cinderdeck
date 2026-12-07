@@ -205,6 +205,7 @@ if [[ -z "$RUNTIME_APP" ]]; then
   command -v cargo >/dev/null 2>&1 || fail "Rust and Cargo are required to build the runtime helpers. Install Rust (for example: brew install rust), then retry."
   source "$ROOT_DIR/scripts/runtime-build-env.sh"
   ensure_runtime_node
+  ensure_runtime_pnpm
   # Release builds always rebuild the runtime from source.
   if [[ "$RUNTIME_CACHE" != 0 && "$CONFIGURATION" == Debug ]]; then
     RUNTIME_CACHE_KEY=$(runtime_cache_key) || RUNTIME_CACHE_KEY=""
@@ -237,7 +238,7 @@ if [[ -z "$RUNTIME_APP" ]]; then
   RUNTIME_OUTPUT="$STAGING_DIR/runtime"
   printf 'Building Cinderdeck runtime. Log: %s\n' "$STAGING_DIR/runtime-build.log"
   (cd "$RUNTIME_SOURCE" && \
-    export PATH="$(dirname "$NODE_BINARY"):$RUNTIME_SOURCE/node_modules/.bin:$PATH" \
+    export PATH="${PNPM_BIN_DIR:+$PNPM_BIN_DIR:}$(dirname "$NODE_BINARY"):$RUNTIME_SOURCE/node_modules/.bin:$PATH" \
       CINDERDECK_NATIVE_SHELL_BUILD=1 T3CODE_DESKTOP_SIGNED=false && \
     exec "$NODE_BINARY" scripts/build-desktop-artifact.ts --platform mac --target dir --arch "$ARCH" --output-dir "$RUNTIME_OUTPUT") \
     > "$STAGING_DIR/runtime-build.log" 2>&1 &
@@ -293,6 +294,15 @@ ditto "$NATIVE_APP" "$STAGED_APP"
 SHELL_DEST="$STAGED_APP/Contents/Resources/Cinderdeck.app"
 rm -rf "$SHELL_DEST"
 ditto "$RUNTIME_APP" "$SHELL_DEST"
+# Build and bundle the native macOS Excel window/Inspector helper beside the internal runtime.
+if [[ -f "$RUNTIME_SOURCE/scripts/cinderdeck/build-mac-external-debug.mjs" ]]; then
+  HELPER_ARCH="$ARCH"
+  [[ "$HELPER_ARCH" != x64 ]] || HELPER_ARCH=x86_64
+  mkdir -p "$SHELL_DEST/Contents/Resources/native"
+  "${NODE_BINARY:-node}" "$RUNTIME_SOURCE/scripts/cinderdeck/build-mac-external-debug.mjs" \
+    --arch "$HELPER_ARCH" \
+    --output "$SHELL_DEST/Contents/Resources/native/cinderdeck-mac-external-debug"
+fi
 # The executable stays an internal implementation detail; macOS presents its
 # running window using the child bundle's name and icon, not the outer app's.
 python3 - "$STAGED_APP" "$SHELL_DEST" <<'PY'

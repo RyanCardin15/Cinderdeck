@@ -35,21 +35,26 @@ ensure_runtime_node() {
   fi
 }
 
-install_runtime_dependencies() {
-  local pnpm_version npm_binary pnpm_binary lockfile_flags
+ensure_runtime_pnpm() {
+  local pnpm_version npm_binary pnpm_dir
   pnpm_version=$("$NODE_BINARY" -p 'JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).packageManager.split("@")[1]' "$RUNTIME_SOURCE/package.json")
-  npm_binary="$(dirname "$NODE_BINARY")/npm"
-  pnpm_binary="$(PATH="$(dirname "$NODE_BINARY"):$PATH" command -v pnpm || true)"
-  lockfile_flags=("--frozen-lockfile")
+  pnpm_dir="$ROOT_DIR/.build/toolchains/pnpm-${pnpm_version}"
+  PNPM_BIN_DIR="$pnpm_dir/node_modules/.bin"
+  if [[ ! -x "$PNPM_BIN_DIR/pnpm" ]]; then
+    npm_binary="$(dirname "$NODE_BINARY")/npm"
+    [[ -x "$npm_binary" ]] || fail "Node installation lacks npm to bootstrap pnpm@$pnpm_version."
+    mkdir -p "$pnpm_dir"
+    printf 'Installing pinned pnpm %s into this checkout.\n' "$pnpm_version"
+    PATH="$(dirname "$NODE_BINARY"):$PATH" "$npm_binary" install --prefix "$pnpm_dir" --no-save --silent "pnpm@$pnpm_version"
+  fi
+}
+
+install_runtime_dependencies() {
+  ensure_runtime_pnpm
+  local lockfile_flags=("--frozen-lockfile")
   if [[ "${CINDERDECK_UPDATE_LOCKFILE:-0}" == "1" ]]; then
     lockfile_flags=("--no-frozen-lockfile")
   fi
-  printf 'Installing agent runtime dependencies (pnpm %s).\n' "$pnpm_version"
-  if [[ -n "$pnpm_binary" && "$(PATH="$(dirname "$NODE_BINARY"):$PATH" "$pnpm_binary" --version)" == "$pnpm_version" ]]; then
-    (cd "$RUNTIME_SOURCE" && CI=true VP_GIT_HOOKS=0 PATH="$(dirname "$NODE_BINARY"):$PATH" "$pnpm_binary" install "${lockfile_flags[@]}")
-  elif [[ -x "$npm_binary" ]]; then
-    (cd "$RUNTIME_SOURCE" && CI=true VP_GIT_HOOKS=0 PATH="$(dirname "$NODE_BINARY"):$PATH" "$npm_binary" exec --yes --package="pnpm@$pnpm_version" -- pnpm install "${lockfile_flags[@]}")
-  else
-    fail "Node installation lacks npm. Use a full Node installation or install pnpm@$pnpm_version."
-  fi
+  printf 'Installing agent runtime dependencies (pnpm %s).\n' "$("$PNPM_BIN_DIR/pnpm" --version)"
+  (cd "$RUNTIME_SOURCE" && CI=true VP_GIT_HOOKS=0 PATH="$PNPM_BIN_DIR:$(dirname "$NODE_BINARY"):$PATH" "$PNPM_BIN_DIR/pnpm" install "${lockfile_flags[@]}")
 }

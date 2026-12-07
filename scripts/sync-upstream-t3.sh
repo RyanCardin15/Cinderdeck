@@ -146,10 +146,16 @@ if [[ "$RUN_TESTS" == "1" ]]; then
   export PATH="$(dirname "$NODE_BINARY"):$RUNTIME_SOURCE/node_modules/.bin:$PATH"
   (
     cd "$RUNTIME_SOURCE"
-    vp run --filter @t3tools/contracts --filter @t3tools/desktop --filter @t3tools/web typecheck
+    vp run --filter @t3tools/contracts --filter @t3tools/shared --filter @t3tools/client-runtime --filter t3 --filter @t3tools/desktop --filter @t3tools/web typecheck
     vp test run apps/desktop/src/cinderdeck/CinderdeckHost.test.ts \
       apps/desktop/src/cinderdeck/capturePrompt.test.ts \
-      apps/web/src/components/capturePrompt/capturePromptModels.test.ts
+      apps/web/src/components/capturePrompt/capturePromptModels.test.ts \
+      apps/server/src/excel/ExcelProbe.test.ts \
+      apps/server/src/excel/ExcelBenchmark.test.ts \
+      apps/server/src/excel/ExternalDebugCDP.test.ts \
+      apps/server/src/excel/ExternalDebug.test.ts \
+      apps/server/src/mcp/toolkits/excel/excel.test.ts \
+      apps/web/src/components/excel/ExcelPanel.test.tsx
   )
 fi
 

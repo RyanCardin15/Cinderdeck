@@ -79,6 +79,12 @@ final class CinderdeckRuntimeController: ObservableObject {
       environment["T3CODE_TELEMETRY_ENABLED"] = "false"
       environment["T3CODE_HOME"] = runtimeDirectory.path
       environment["CINDERDECK_PROFILE_ROOT"] = profileDirectory.path
+      let excelHelper = executable.deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent("Resources/native/cinderdeck-mac-external-debug")
+      if FileManager.default.isExecutableFile(atPath: excelHelper.path) {
+        environment["CINDERDECK_MAC_EXTERNAL_DEBUG_PATH"] = excelHelper.path
+      }
       child.environment = environment
       child.standardInput = stdin
       child.standardOutput = stdout
