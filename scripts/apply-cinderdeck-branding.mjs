@@ -207,6 +207,24 @@ export function T3Wordmark(props: SVGProps<SVGSVGElement>) {
       [/"T3 Code /g, '"Cinderdeck '],
       [/in T3 Code /g, "in Cinderdeck "],
       [/for T3 Code\./g, "for Cinderdeck."],
+      [
+        /      protocols: \[\n        \{\n          name: "Cinderdeck",\n          schemes: \["t3code", "t3code-dev"\],\n        \},\n        \{\n          name: "Web site URL",\n          schemes: \["http", "https"\],\n          role: "Viewer",\n        \},\n      \],/g,
+        `      ...(process.env.CINDERDECK_NATIVE_SHELL_BUILD === "1"
+        ? {}
+        : {
+            protocols: [
+              {
+                name: "Cinderdeck",
+                schemes: ["t3code", "t3code-dev"],
+              },
+              {
+                name: "Web site URL",
+                schemes: ["http", "https"],
+                role: "Viewer",
+              },
+            ],
+          }),`,
+      ],
     ])
   ) {
     touched.push("scripts/build-desktop-artifact.ts");

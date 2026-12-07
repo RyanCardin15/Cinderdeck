@@ -25,7 +25,6 @@ final class ReproRecordingController: ObservableObject {
     var systemAudio = false
     var note: String?
     var browser: BrowserReproOptions?
-    var buildProof: WorkspaceBuildCaptureProof?
   }
 
   static let maximumSeconds: Double = 3600
@@ -63,7 +62,7 @@ final class ReproRecordingController: ObservableObject {
     let store = repros.store
     do { try store.prepare(id) } catch { throw StackControlError(code: "failed", message: "Could not create the repro folder: \(error.localizedDescription)") }
     let request = ReproRequest(id: id, title: options.title?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
-      origin: origin, actor: actor, workspaces: options.workspaces, capture: target.description, note: options.note, buildProof: options.buildProof)
+      origin: origin, actor: actor, workspaces: options.workspaces, capture: target.description, note: options.note)
     repros.expect(request)
     var fps = UserDefaults.standard.integer(forKey: PreferencesKeys.recordingFPS)
     if fps <= 0 { fps = 30 }
@@ -216,50 +215,6 @@ final class ReproRecordingController: ObservableObject {
       }
       throw error
     }
-  }
-
-  /// Records while a task or workflow runs, then stops a moment after it finishes.
-  func startRun(_ options: Options, workspace: String, kind: WorkspaceRunKind, definitionID: String, actor: StackActor,
-    runner: WorkspaceRunner, origin: ReproOrigin = .agent) async throws -> (ReproSession, WorkspaceRun) {
-    var options = options
-    // The run's own workspace is always captured, alongside any others asked for.
-    options.workspaces = (options.workspaces ?? []).union([workspace])
-    if options.title == nil {
-      let definition = runner.supervisor.definition(workspace)
-      let name = kind == .task ? definition?.task(definitionID)?.name : definition?.workflow(definitionID)?.name
-      options.title = "\(name ?? definitionID) · \(definition?.name ?? workspace)"
-    }
-    options.maxSeconds = max(options.maxSeconds, 60)
-    let session = try await start(options, origin: origin, actor: actor)
-    // Let the first frames land so the run's first output is visible in the video.
-    try? await Task.sleep(nanoseconds: 700_000_000)
-    await runner.recover()
-    guard activeID == session.id, !stopping else {
-      throw StackControlError(code: "recording_stopped", message: "The recording stopped before the task could start. The task was not launched.")
-    }
-    let run: WorkspaceRun
-    var environment: [String: String] = [:]
-    if let browserInfo {
-      environment = ["CINDERDECK_BROWSER_ENDPOINT": browserInfo.endpoint.absoluteString,
-        "CINDERDECK_BROWSER_PAGE_ID": browserInfo.pageID, "CINDERDECK_REPRO": session.id.uuidString]
-    }
-    do { run = try runner.submit(workspace: workspace, kind: kind, definitionID: definitionID, actor: actor, environment: environment) }
-    catch {
-      await cancel()
-      throw StackControlError(code: "run_failed", message: error.localizedDescription)
-    }
-    linkedRun = run.id
-    runWatch = runner.$runs.sink { [weak self] runs in
-      guard let self, let current = runs.first(where: { $0.id == run.id }), !current.status.isActive else { return }
-      self.runWatch = nil
-      Task { @MainActor [weak self] in
-        // Keep the result on screen briefly before stopping.
-        try? await Task.sleep(nanoseconds: 1_500_000_000)
-        guard let self, self.activeID == session.id else { return }
-        _ = try? await self.stop()
-      }
-    }
-    return (session, run)
   }
 
   // MARK: Stop

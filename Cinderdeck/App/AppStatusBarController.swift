@@ -438,10 +438,17 @@ final class AppStatusBarController: ObservableObject {
       menu?.addItem(NSMenuItem.separator())
     }
 
+    // Open Cinderdeck main window entry at the top of the status bar menu.
+    let openAppItem = NSMenuItem(title: "Open Cinderdeck", action: #selector(openCinderdeckAction), keyEquivalent: "")
+    openAppItem.target = self
+    openAppItem.image = NSImage(systemSymbolName: "macwindow", accessibilityDescription: nil)
+    menu?.addItem(openAppItem)
+    menu?.addItem(NSMenuItem.separator())
+
     // Customizable groups (Capture → Recording → Tools): user-ordered, hidden
     // items filtered out, separators only between non-empty groups.
     for group in MenuBarItemGroup.allCases {
-      let groupItems = menuBarCustomizationStore.orderedVisibleItems(for: group).filter { [.captureArea, .captureFullscreen, .recordScreen, .openHistory, .openWorkspaces].contains($0) }.map {
+      let groupItems = menuBarCustomizationStore.orderedVisibleItems(for: group).map {
         makeMenuItem(for: $0, viewModel: viewModel, shortcutManager: shortcutManager)
       }
       guard !groupItems.isEmpty else { continue }
@@ -706,18 +713,6 @@ final class AppStatusBarController: ObservableObject {
       item.isEnabled = CloudManager.shared.isAvailable
       return item
 
-    case .pullRequests:
-      let item = NSMenuItem(title: "Pull requests…", action: #selector(openPullRequestsAction), keyEquivalent: "")
-      applyConfiguredShortcut(item, for: .pullRequests, using: shortcutManager)
-      item.target = self
-      item.image = NSImage(systemSymbolName: "arrow.triangle.pull", accessibilityDescription: nil)
-      return item
-
-    case .openWorkspaces:
-      let item = NSMenuItem(title: "Workspaces…", action: #selector(openWorkspacesAction), keyEquivalent: "")
-      item.target = self
-      item.image = NSImage(systemSymbolName: "square.stack.3d.up", accessibilityDescription: nil)
-      return item
     case .openHistory:
       let item = NSMenuItem(
         title: L10n.Actions.openHistory,
@@ -876,9 +871,10 @@ final class AppStatusBarController: ObservableObject {
     }
   }
 
-  @objc private func openWorkspacesAction() { WorkspaceWindowController.shared.show() }
-
-  @objc private func openPullRequestsAction() { PullRequestsWindowController.shared.show() }
+  @objc private func openCinderdeckAction() {
+    logMenuAction("openCinderdeck")
+    _ = CinderdeckRuntimeController.shared.show()
+  }
 
   @objc private func openHistoryAction() {
     logMenuAction("openHistory")

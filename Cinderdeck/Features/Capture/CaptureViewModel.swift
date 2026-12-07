@@ -337,7 +337,7 @@ final class ScreenCaptureViewModel: ObservableObject, KeyboardShortcutDelegate {
     case .openShortcutList:
       ShortcutOverlayManager.shared.toggle()
     case .openPullRequests:
-      PullRequestsWindowController.shared.show()
+      _ = CinderdeckRuntimeController.shared.show()
     case .openHistory:
       HistoryFloatingManager.shared.toggle()
     }

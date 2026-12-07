@@ -2929,17 +2929,21 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
           },
         ],
       },
-      protocols: [
-        {
-          name: "Cinderdeck",
-          schemes: ["t3code", "t3code-dev"],
-        },
-        {
-          name: "Web site URL",
-          schemes: ["http", "https"],
-          role: "Viewer",
-        },
-      ],
+      ...(process.env.CINDERDECK_NATIVE_SHELL_BUILD === "1"
+        ? {}
+        : {
+            protocols: [
+              {
+                name: "Cinderdeck",
+                schemes: ["t3code", "t3code-dev"],
+              },
+              {
+                name: "Web site URL",
+                schemes: ["http", "https"],
+                role: "Viewer",
+              },
+            ],
+          }),
       ...(signed ? { sign: path.join(repoRoot, "scripts/sign-macos.ts") } : {}),
       ...(macPasskeySigning
         ? {

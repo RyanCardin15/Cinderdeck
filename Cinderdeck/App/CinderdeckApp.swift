@@ -111,21 +111,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     NSApp.setActivationPolicy(.regular)
 
-    #if DEBUG
-    if CommandLine.arguments.contains("--github-preferences-preview") {
-      PreferencesWindowController.shared.show(tab: .github)
-      didFinishLaunching = true
-      return
-    }
-    if CommandLine.arguments.contains("--pull-requests-preview") {
-      NSApp.setActivationPolicy(.regular)
-      PullRequestsWindowController.shared.show()
-      didFinishLaunching = true
-      return
-    }
-    if StackPreviewHarness.startIfRequested() { didFinishLaunching = true; return }
-    #endif
-
     AppIdentityManager.shared.refresh()
 
     guard ensureSandboxOffDataMigrationReadyForLaunch() else {
@@ -148,7 +133,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
   }
 
   func applicationWillTerminate(_ notification: Notification) {
-    GitHubAccountViewModel.shared.cancel()
     NSAppleEventManager.shared().removeEventHandler(
       forEventClass: AEEventClass(kInternetEventClass),
       andEventID: AEEventID(kAEGetURL)
@@ -174,15 +158,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
       blockingWindow.makeKeyAndOrderFront(nil)
       return false
     }
-    if CinderdeckRuntimeController.shared.configured {
-      if CinderdeckRuntimeController.shared.running {
-        CinderdeckRuntimeController.shared.activateOwnedWindow()
-      } else {
-        WorkspaceWindowController.shared.show()
-      }
-      return false
+    if CinderdeckRuntimeController.shared.running {
+      CinderdeckRuntimeController.shared.activateOwnedWindow()
+    } else {
+      _ = CinderdeckRuntimeController.shared.show()
     }
-    WorkspaceWindowController.shared.show()
     return false
   }
 
@@ -201,7 +181,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     if CinderdeckRuntimeController.shared.running {
       CinderdeckRuntimeController.shared.activateOwnedWindow()
     } else {
-      WorkspaceWindowController.shared.show()
+      _ = CinderdeckRuntimeController.shared.show()
     }
   }
 
@@ -456,10 +436,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
       DiagnosticLogger.shared.log(.warning, .action, "Received invalid URL event")
       return
     }
-
-    #if DEBUG
-    if StackPreviewHarness.handleDeepLink(url) { return }
-    #endif
 
     guard let coordinator else {
       pendingDeepLinkURLs.append(url)

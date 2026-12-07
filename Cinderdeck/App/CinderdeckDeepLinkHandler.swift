@@ -27,25 +27,6 @@ struct CinderdeckDeepLinkHandler {
       return
     }
 
-    if url.host == "linked-work" {
-      guard let target = IntegrationLinkedWorkNavigation(url: url) else { return }
-      Task {
-        do {
-          let control = StackControlService.shared
-          let journal = try control.integrationStore()
-          guard target.installationID == journal.installationID else { throw StackControlError.invalid("This link belongs to a different Cinderdeck installation") }
-          control.integrationProjectionRevision += 1
-          try await journal.reconcile(control.snapshot().workspaces, sourceRevision: control.integrationProjectionRevision)
-          let snapshot = try await journal.snapshot(workspaceID: target.workspaceID, offset: 0, limit: 1)
-          guard let resource = snapshot.resources.first, resource.available, resource.generation == target.generation else { throw StackControlError.invalid("This workspace is missing or has been replaced. Select its current context in Workspaces") }
-          WorkspaceWindowController.shared.show(workspace: target.workspaceID, section: .linkedWork)
-        } catch {
-          WorkspaceWindowController.shared.show(section: .linkedWork)
-          let alert = NSAlert(); alert.messageText = "Linked workspace is unavailable"; alert.informativeText = error.localizedDescription; alert.runModal()
-        }
-      }
-      return
-    }
     guard let action = CinderdeckDeepLinkAction(url: url) else {
       DiagnosticLogger.shared.log(
         .warning,
@@ -109,10 +90,6 @@ struct CinderdeckDeepLinkHandler {
       if CloudUploadHistoryWindowController.shared.toggleWindow() {
         NSApp.activate(ignoringOtherApps: true)
       }
-    case .workspaces:
-      WorkspaceWindowController.shared.show()
-    case .pullRequests:
-      PullRequestsWindowController.shared.show()
     case .openHistory:
       HistoryFloatingManager.shared.toggle()
     case .showShortcuts:
@@ -141,8 +118,6 @@ enum CinderdeckDeepLinkAction: Equatable {
   case openVideoEditor
   case openCloudUploads
   case openHistory
-  case pullRequests
-  case workspaces
   case showShortcuts
   case openSettings(PreferencesTab?)
 
@@ -157,10 +132,6 @@ enum CinderdeckDeepLinkAction: Equatable {
     let command = parts.joined(separator: "/")
 
     switch command {
-    case "workspaces", "workspace", "open/workspaces":
-      self = .workspaces
-    case "prs", "pull-requests":
-      self = .pullRequests
     case "capture/fullscreen", "capture-screen", "capture-fullscreen", "fullscreen", "screenshot/fullscreen":
       self = .captureFullscreen
     case "capture/area", "capture-area", "area", "screenshot/area":
@@ -227,8 +198,6 @@ enum CinderdeckDeepLinkAction: Equatable {
     case .openCombine(let fileURLs): return "openCombine(\(fileURLs.count))"
     case .openVideoEditor: return "openVideoEditor"
     case .openCloudUploads: return "openCloudUploads"
-    case .workspaces: return "workspaces"
-    case .pullRequests: return "pullRequests"
     case .openHistory: return "openHistory"
     case .showShortcuts: return "showShortcuts"
     case .openSettings(let tab): return "openSettings(\(String(describing: tab)))"
@@ -275,8 +244,6 @@ enum CinderdeckDeepLinkAction: Equatable {
       return .shortcuts
     case "permissions", "privacy":
       return .permissions
-    case "github", "git":
-      return .github
     case "cloud", "uploads":
       return .cloud
     case "advanced", "configuration", "config", "toml":

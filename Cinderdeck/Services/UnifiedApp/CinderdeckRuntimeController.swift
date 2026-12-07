@@ -23,6 +23,7 @@ final class CinderdeckRuntimeController: ObservableObject {
   private var quitRequested = false
   private var pendingRoute: CinderdeckRuntimeMessage?
   private var pendingCapture: CinderdeckRuntimeMessage?
+  private var reproLogStreamingActive = false
 
   var running: Bool { process?.isRunning == true }
   var available: Bool { (try? executableURL()) != nil }
@@ -210,13 +211,10 @@ final class CinderdeckRuntimeController: ObservableObject {
     try input.write(contentsOf: data)
   }
 
-  @discardableResult
-  func sendDictation(requestID: String, state: String, text: String? = nil, error: String? = nil) -> Bool {
-    guard ready, !stopping else { return false }
-    do {
-      try send(CinderdeckRuntimeMessage(type: "dictation", requestID: requestID, state: state, text: text, error: error))
-      return true
-    } catch { return false }
+  func setReproLogStreaming(active: Bool) {
+    reproLogStreamingActive = active
+    guard ready, !stopping else { return }
+    try? send(CinderdeckRuntimeMessage(type: "repro-log-control", active: active))
   }
 
   private func flushRoute() throws {
@@ -225,6 +223,9 @@ final class CinderdeckRuntimeController: ObservableObject {
     }
     if let pendingCapture {
       try send(pendingCapture); self.pendingCapture = nil
+    }
+    if reproLogStreamingActive {
+      try send(CinderdeckRuntimeMessage(type: "repro-log-control", active: true))
     }
     try send(CinderdeckRuntimeMessage(type: "activate"))
   }
@@ -256,6 +257,15 @@ final class CinderdeckRuntimeController: ObservableObject {
       }
       return
     }
+    let reproLogPrefix = Data("CINDERDECK_REPRO_LOG ".utf8)
+    if !stopping, ready, line.starts(with: reproLogPrefix) {
+      let data = Data(line.dropFirst(reproLogPrefix.count))
+      if data.count <= 16_384,
+        let payload = try? JSONDecoder().decode(CinderdeckRuntimeReproLogPayload.self, from: data) {
+        ReproRecorder.shared.appendRuntimeLog(payload)
+      }
+      return
+    }
     if line == Data("CINDERDECK_RUNTIME_QUIT_REQUEST".utf8) {
       guard !stopping, !quitRequested else { return }
       quitRequested = true
@@ -281,12 +291,11 @@ final class CinderdeckRuntimeController: ObservableObject {
     cleanup()
     phase = expected || child.terminationStatus == 0 ? .exited : .failed
     if relaunch { _ = startIfAvailable(); return }
-    if !expected && child.terminationStatus != 0 { lastError = "The agent window exited. Reopen Workspaces to reconnect to its saved conversations." }
+    if !expected && child.terminationStatus != 0 { lastError = "The agent window exited. Reopen Cinderdeck to reconnect to your saved conversations." }
     DiagnosticLogger.shared.log(.info, .lifecycle, "Unified agent window exited", context: ["status": String(child.terminationStatus)])
   }
 
   private func cleanup() {
-    DictationController.shared.cancelChat()
     output?.readabilityHandler = nil
     try? input?.close(); try? output?.close()
     input = nil; output = nil; process = nil; ready = false; uiToken = nil

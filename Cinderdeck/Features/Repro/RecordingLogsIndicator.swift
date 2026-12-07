@@ -46,7 +46,7 @@ struct RecordingLogsIndicator: View {
   }
 
   private func tooltip(_ live: ReproRecorder.Live) -> String {
-    let from = live.workspaces.isEmpty ? "Waiting for workspace output" : "Saving logs from \(ReproFormat.list(live.workspaces))"
+    let from = live.workspaces.isEmpty ? "Listening for terminal & preview logs" : "Saving logs from \(ReproFormat.list(live.workspaces))"
     var counts = "\(live.lines.formatted()) line\(live.lines == 1 ? "" : "s")"
     if live.errors > 0 { counts += ", \(live.errors) error\(live.errors == 1 ? "" : "s")" }
     return "\(from) · \(counts). Click to mark this moment in the log."

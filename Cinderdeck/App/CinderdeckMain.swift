@@ -1,13 +1,11 @@
+import AppKit
 import Foundation
 import SwiftUI
 
-/// Process entry point. `cinderdeck services …` and `cinderdeck mcp` run as command-line
-/// tools from the same binary and exit before any UI starts; everything else
-/// launches the Cinderdeck application.
+/// Process entry point for the Cinderdeck macOS application.
 @main
 enum CinderdeckMain {
   static func main() {
-    if let status = StackCLI.runIfRequested(CommandLine.arguments) { exit(status) }
     do {
       #if DEBUG
       try CinderdeckMigration.repairIdentity()

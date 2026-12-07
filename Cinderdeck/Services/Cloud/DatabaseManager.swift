@@ -251,7 +251,8 @@ final class DatabaseManager: @unchecked Sendable {
       }
     }
 
-    StackRunStore.registerMigrations(&migrator)
+    // Preserve migration identifier compatibility for databases created before Stacks removal.
+    migrator.registerMigration("custom_v1_createStackRunRecords") { _ in }
     HistoryCollectionItem.registerMigrations(&migrator)
     return migrator
   }

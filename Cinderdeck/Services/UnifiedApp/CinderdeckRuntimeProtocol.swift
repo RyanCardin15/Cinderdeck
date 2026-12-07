@@ -1,42 +1,43 @@
 import Foundation
 
-/// The native process owns this pipe. Only validated UI messages and scoped dictation results cross it.
+/// Messages sent from the native Cinderdeck host over stdin to the embedded Electron runtime.
 nonisolated struct CinderdeckRuntimeMessage: Encodable, Sendable {
   let type: String
-  var workspaceID: String?
-  var section: String?
   var requestID: String?
-  var state: String?
-  var text: String?
-  var error: String?
-  var settings: JSONValue?
-  var appContext: JSONValue?
   var capturePath: String?
+  var active: Bool?
+  var settings: JSONValue?
+  var error: String?
+}
+
+/// Incoming live log entry streamed from the embedded T3 runtime (terminals & preview browser)
+/// while a Cinderdeck screen recording is active.
+nonisolated struct CinderdeckRuntimeReproLogPayload: Decodable, Sendable {
+  let source: String
+  let sourceKind: String
+  let level: String
+  let text: String
+  let timestampMs: Double
+  let project: String?
 }
 
 nonisolated struct CinderdeckRuntimeUIRequest: Decodable, Equatable, Sendable {
   let surface: String
   let mode: String?
-  let workspaceID: String?
 
-  static let surfaces: Set<String> = ["workspace", "lane-map", "history", "preferences", "capture", "recording", "annotate", "updates", "workspace-setup", "workspace-editor", "workspace-terminal", "workspace-branches", "workspace-lane-create", "execution-map", "agent-access"]
-  static let workspaceEditorModes: Set<String> = ["services", "tasks", "workflows", "delete"]
+  static let surfaces: Set<String> = ["history", "preferences", "capture", "recording", "annotate", "updates"]
   static let captureModes: Set<String> = ["region", "window", "fullscreen", "scrolling", "ocr"]
 
   static func decode(_ data: Data) throws -> CinderdeckRuntimeUIRequest {
     guard data.count <= 16_384,
       let value = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-      Set(value.keys).isSubset(of: ["surface", "mode", "workspaceID"]) else {
-      throw StackControlError.invalid("Invalid native UI request")
+      Set(value.keys).isSubset(of: ["surface", "mode"]) else {
+      throw CinderdeckRuntimeError.invalid("Invalid native UI request")
     }
     let request = try JSONDecoder().decode(Self.self, from: data)
     guard surfaces.contains(request.surface),
-      request.surface != "workspace-editor" || (request.workspaceID != nil && (request.mode.map(workspaceEditorModes.contains) ?? true)),
-      !["workspace-terminal", "workspace-branches", "workspace-lane-create"].contains(request.surface) || (request.workspaceID != nil && request.mode == nil),
-      request.surface != "agent-access" || (request.mode == nil && request.workspaceID == nil),
-      request.mode.map({ !$0.isEmpty && $0.utf8.count <= 80 && !$0.contains(where: { $0.isNewline || $0.isASCII && $0.asciiValue! < 32 }) }) ?? true,
-      request.workspaceID.map({ !$0.isEmpty && $0.utf8.count <= 512 && !$0.contains(where: { $0.isNewline || $0.isASCII && $0.asciiValue! < 32 }) }) ?? true else {
-      throw StackControlError.invalid("Unsupported native UI request")
+      request.mode.map({ !$0.isEmpty && $0.utf8.count <= 80 && !$0.contains(where: { $0.isNewline || ($0.isASCII && $0.asciiValue! < 32) }) }) ?? true else {
+      throw CinderdeckRuntimeError.invalid("Unsupported native UI request")
     }
     return request
   }
@@ -50,7 +51,10 @@ nonisolated final class CinderdeckRuntimeOutputFramer: @unchecked Sendable {
   private let onLine: @Sendable (Data) -> Void
   private let limit: Int
 
-  init(limit: Int = 16_384, onLine: @escaping @Sendable (Data) -> Void) { self.limit = limit; self.onLine = onLine }
+  init(limit: Int = 16_384, onLine: @escaping @Sendable (Data) -> Void) {
+    self.limit = limit
+    self.onLine = onLine
+  }
 
   func consume(_ data: Data) {
     lock.lock()

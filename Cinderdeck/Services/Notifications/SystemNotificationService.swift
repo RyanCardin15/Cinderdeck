@@ -163,16 +163,6 @@ final class SystemNotificationService {
 /// Keeps banners visible while Cinderdeck is the frontmost app, which happens whenever a
 /// capture is triggered from the menu bar or an open Cinderdeck window.
 private final class ForegroundPresentationDelegate: NSObject, UNUserNotificationCenterDelegate {
-  func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
-    guard response.notification.request.content.categoryIdentifier == "cinderdeck.stacks.crash",
-      let stack = response.notification.request.content.userInfo["stackID"] as? String,
-      let service = response.notification.request.content.userInfo["serviceID"] as? String else { return }
-    await MainActor.run { WorkspaceWindowController.shared.show() }
-    if response.actionIdentifier == "cinderdeck.stacks.restart" {
-      await StackSupervisor.shared.restart(stack: stack, service: service)
-    }
-  }
-
   func userNotificationCenter(
     _ center: UNUserNotificationCenter,
     willPresent notification: UNNotification

@@ -119,13 +119,11 @@ final class PreferencesCoreTests: XCTestCase {
       .shortcuts,
       .permissions,
       .cloud,
-      .github,
-      .dictation,
       .advanced,
       .about,
     ]
 
-    XCTAssertEqual(tabs.count, 13)
+    XCTAssertEqual(tabs.count, 11)
     XCTAssertEqual(Set(PreferencesTab.allCases), tabs)
     XCTAssertEqual(PreferencesTab.allCases.count, tabs.count)
   }

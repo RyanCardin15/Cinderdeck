@@ -76,18 +76,8 @@ struct SplashOnboardingRootView: View {
             .transition(.opacity)
 
         case .project:
-          VStack(spacing: 12) {
-            HStack {
-              Text("Welcome to Cinderdeck").font(.headline)
-              Spacer()
-              CinderdeckOnboardingLanguagePicker()
-            }
-            WorkspaceSetupView(onCancel: handleComplete, onSaved: projectCreated, isOnboarding: true)
-          }
-          .padding(32)
-          .padding(.bottom, VSDesignSystem.Metrics.pageIndicatorArea)
-          .frame(maxWidth: 900, maxHeight: .infinity)
-          .transition(stepTransition)
+          CompletionView(onBack: { navigateBackward(to: .splash) }, onComplete: handleComplete)
+            .transition(stepTransition)
 
         case .language:
           OnboardingLanguageSelectionView(
@@ -235,15 +225,6 @@ struct SplashOnboardingRootView: View {
     navigationDirection = .backward
     withAnimation(.easeInOut(duration: 0.4)) {
       currentScreen = screen
-    }
-  }
-
-  private func projectCreated(_ id: String, start: Bool) {
-    handleComplete()
-    Task { @MainActor in
-      await StackSupervisor.shared.reloadDefinitions()
-      WorkspaceWindowController.shared.show(workspace: id, section: StackSupervisor.shared.definition(id).map(WorkspaceSection.initialSection) ?? .services)
-      if start { await StackSupervisor.shared.start(stack: id, actor: .user) }
     }
   }
 
