@@ -33,6 +33,7 @@ export type SettingsPath =
   | "/settings/threads"
   | "/settings/browser"
   | "/settings/devices"
+  | "/settings/excel"
   | "/settings/scheduled-tasks"
   | "/settings/source-control"
   | "/settings/worktrees"
@@ -115,6 +116,7 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
   "/settings/threads": msg("Threads"),
   "/settings/browser": msg("Browser"),
   "/settings/devices": msg("Devices"),
+  "/settings/excel": msg("Excel"),
   "/settings/scheduled-tasks": msg("Scheduled tasks"),
   "/settings/tools": msg("Tools"),
   "/settings/source-control": msg("Source control & issues"),
@@ -166,6 +168,7 @@ const ALL_SETTINGS_NAV_GROUPS: ReadonlyArray<SettingsNavGroup> = [
       "/settings/threads",
       "/settings/browser",
       "/settings/devices",
+      "/settings/excel",
       "/settings/scheduled-tasks",
     ],
   },
@@ -1261,6 +1264,33 @@ const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("simulator support xcode android studio sdk avd runtime")],
   },
   {
+    id: "excel-enabled",
+    title: msg("Excel integration"),
+    to: "/settings/excel",
+    targetId: "excel-integration",
+    searchTerms: [
+      msg("microsoft excel workbook add-in office.js web inspector probe telemetry benchmark"),
+    ],
+  },
+  {
+    id: "excel-web-inspector-extras",
+    title: msg("Excel Web Inspector developer extras"),
+    to: "/settings/excel",
+    searchTerms: [msg("OfficeWebAddinDeveloperExtras defaults write inspect element macos")],
+  },
+  {
+    id: "excel-macos-permissions",
+    title: msg("Excel macOS permissions"),
+    to: "/settings/excel",
+    searchTerms: [msg("screen recording accessibility privacy mac helper capture")],
+  },
+  {
+    id: "excel-external-app-profiles",
+    title: msg("External app profiles"),
+    to: "/settings/excel",
+    searchTerms: [msg("mac window profiles bundle id custom apps word powerpoint")],
+  },
+  {
     id: "browser-profiles",
     title: msg("Browser profiles"),
     to: "/settings/browser",
@@ -1651,6 +1681,7 @@ const SETTINGS_CATEGORY_SCOPES: Readonly<Record<SettingsPath, SettingsSearchScop
   "/settings/threads": null,
   "/settings/browser": null,
   "/settings/devices": null,
+  "/settings/excel": null,
   "/settings/source-control": "environment-defaults",
   "/settings/worktrees": "project-defaults",
   "/settings/connections": "connections",

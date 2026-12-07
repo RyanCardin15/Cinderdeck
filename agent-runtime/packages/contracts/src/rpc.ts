@@ -1,4 +1,28 @@
 import {
+  BenchmarkRequest,
+  BenchmarkResult,
+  DebugAttach,
+  DebugCommand,
+  DebugCommandResult,
+  DebugConflict,
+  DebugEndpoint,
+  DebugIdentity,
+  DebugOpen,
+  DebugOpenResult,
+  DebugRead,
+  DebugSession,
+  DebugSnapshot,
+  DebugTarget,
+  ExcelProbeStreamEvent,
+  ExcelProbeSubscribeInput,
+  ExcelSessionsQuery,
+  ExcelSessionStreamEvent,
+  ExternalDebugError,
+  MacPermissionsStatus,
+  ProbeRequest,
+  ProbeResult,
+} from "./excel.ts";
+import {
   OrchestrationV2SearchThreadError,
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
@@ -787,6 +811,21 @@ export const WS_METHODS = {
   subscribeServerLifecycle: "subscribeServerLifecycle",
   subscribeAuthAccess: "subscribeAuthAccess",
   subscribeResourceTelemetry: "subscribeResourceTelemetry",
+
+  // Cinderdeck Excel & External App Debug methods
+  excelDiscover: "excel.discover",
+  excelOpen: "excel.open",
+  excelAttach: "excel.attach",
+  excelSessions: "excel.sessions",
+  excelConflicts: "excel.conflicts",
+  excelRead: "excel.read",
+  excelCommand: "excel.command",
+  excelDetach: "excel.detach",
+  excelProbe: "excel.probe",
+  excelBenchmark: "excel.benchmark",
+  excelPermissions: "excel.permissions",
+  subscribeExcelSessions: "subscribeExcelSessions",
+  subscribeExcelProbe: "subscribeExcelProbe",
 } as const;
 
 const WsServerUpsertKeybindingRpc = Rpc.make(WS_METHODS.serverUpsertKeybinding, {
@@ -2687,6 +2726,86 @@ export class RpcScopeAuthorization extends RpcMiddleware.Service<RpcScopeAuthori
   { error: EnvironmentAuthorizationError },
 ) {}
 
+const WsExcelDiscoverRpc = Rpc.make(WS_METHODS.excelDiscover, {
+  payload: DebugEndpoint,
+  success: Schema.Array(DebugTarget),
+  error: Schema.Union([ExternalDebugError, EnvironmentAuthorizationError]),
+});
+
+const WsExcelOpenRpc = Rpc.make(WS_METHODS.excelOpen, {
+  payload: DebugOpen,
+  success: DebugOpenResult,
+  error: Schema.Union([ExternalDebugError, EnvironmentAuthorizationError]),
+});
+
+const WsExcelAttachRpc = Rpc.make(WS_METHODS.excelAttach, {
+  payload: DebugAttach,
+  success: DebugSession,
+  error: Schema.Union([ExternalDebugError, EnvironmentAuthorizationError]),
+});
+
+const WsExcelSessionsRpc = Rpc.make(WS_METHODS.excelSessions, {
+  payload: ExcelSessionsQuery,
+  success: Schema.Array(DebugSession),
+  error: Schema.Union([ExternalDebugError, EnvironmentAuthorizationError]),
+});
+
+const WsExcelConflictsRpc = Rpc.make(WS_METHODS.excelConflicts, {
+  payload: DebugAttach,
+  success: Schema.Array(DebugConflict),
+  error: Schema.Union([ExternalDebugError, EnvironmentAuthorizationError]),
+});
+
+const WsExcelReadRpc = Rpc.make(WS_METHODS.excelRead, {
+  payload: DebugRead,
+  success: DebugSnapshot,
+  error: Schema.Union([ExternalDebugError, EnvironmentAuthorizationError]),
+});
+
+const WsExcelCommandRpc = Rpc.make(WS_METHODS.excelCommand, {
+  payload: DebugCommand,
+  success: DebugCommandResult,
+  error: Schema.Union([ExternalDebugError, EnvironmentAuthorizationError]),
+});
+
+const WsExcelDetachRpc = Rpc.make(WS_METHODS.excelDetach, {
+  payload: DebugIdentity,
+  success: Schema.Struct({}),
+  error: Schema.Union([ExternalDebugError, EnvironmentAuthorizationError]),
+});
+
+const WsExcelProbeRpc = Rpc.make(WS_METHODS.excelProbe, {
+  payload: ProbeRequest,
+  success: ProbeResult,
+  error: Schema.Union([ExternalDebugError, EnvironmentAuthorizationError]),
+});
+
+const WsExcelBenchmarkRpc = Rpc.make(WS_METHODS.excelBenchmark, {
+  payload: BenchmarkRequest,
+  success: BenchmarkResult,
+  error: Schema.Union([ExternalDebugError, EnvironmentAuthorizationError]),
+});
+
+const WsExcelPermissionsRpc = Rpc.make(WS_METHODS.excelPermissions, {
+  payload: Schema.Struct({}),
+  success: MacPermissionsStatus,
+  error: Schema.Union([ExternalDebugError, EnvironmentAuthorizationError]),
+});
+
+const WsSubscribeExcelSessionsRpc = Rpc.make(WS_METHODS.subscribeExcelSessions, {
+  payload: ExcelSessionsQuery,
+  success: ExcelSessionStreamEvent,
+  error: EnvironmentAuthorizationError,
+  stream: true,
+});
+
+const WsSubscribeExcelProbeRpc = Rpc.make(WS_METHODS.subscribeExcelProbe, {
+  payload: ExcelProbeSubscribeInput,
+  success: ExcelProbeStreamEvent,
+  error: EnvironmentAuthorizationError,
+  stream: true,
+});
+
 export const WsRpcGroup = RpcGroup.make(
   WsIssuesListRpc,
   WsIssuesDetailRpc,
@@ -2962,4 +3081,17 @@ export const WsRpcGroup = RpcGroup.make(
   WsOrchestrationV2SubscribeThreadRpc,
   WsOrchestrationV2SubscribeCommandOutputRpc,
   WsOrchestrationV2SubscribePromptSuggestionRpc,
+  WsExcelDiscoverRpc,
+  WsExcelOpenRpc,
+  WsExcelAttachRpc,
+  WsExcelSessionsRpc,
+  WsExcelConflictsRpc,
+  WsExcelReadRpc,
+  WsExcelCommandRpc,
+  WsExcelDetachRpc,
+  WsExcelProbeRpc,
+  WsExcelBenchmarkRpc,
+  WsExcelPermissionsRpc,
+  WsSubscribeExcelSessionsRpc,
+  WsSubscribeExcelProbeRpc,
 ).middleware(RpcScopeAuthorization);

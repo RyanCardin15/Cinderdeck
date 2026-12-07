@@ -1,0 +1,988 @@
+import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import type {
+  BenchmarkComparison,
+  BenchmarkListing,
+  BenchmarkReport,
+  BenchmarkVerdict,
+  ProbeEventLevel,
+  ProbeStatus,
+  ScopedThreadRef,
+} from "@t3tools/contracts";
+import { msg, T, useGT, useMessages, Var } from "gt-react";
+import {
+  Activity,
+  AlertTriangle,
+  Cpu,
+  Gauge,
+  Globe,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Square,
+  Timer,
+  Trash2,
+  Wrench,
+  XCircle,
+} from "lucide-react";
+import { useEffect, useEffectEvent, useState } from "react";
+
+import { Alert, AlertDescription, AlertTitle } from "~/components/ui/alert";
+import { Badge } from "~/components/ui/badge";
+import { Button } from "~/components/ui/button";
+import {
+  Select,
+  SelectItem,
+  SelectPopup,
+  SelectTrigger,
+  SelectValue,
+} from "~/components/ui/select";
+import { m } from "~/i18n/messages";
+import { cn } from "~/lib/utils";
+import { excelEnvironment, useExcelProbeStream } from "~/state/excel";
+import { useAtomCommand } from "~/state/use-atom-command";
+
+import {
+  computeBenchmarkBaselineComparison,
+  filterProbeEvents,
+  formatBytes,
+  formatDeltaPercent,
+  formatDurationMs,
+  formatPercent,
+  type ProbeEventCategory,
+} from "./excelHelpers";
+
+const LEVEL_FILTERS: ReadonlyArray<{ readonly id: "all" | ProbeEventLevel; readonly label: string }> = [
+  { id: "all", label: msg("All") },
+  { id: "info", label: msg("Info") },
+  { id: "warning", label: msg("Warning") },
+  { id: "error", label: msg("Error") },
+];
+
+const CATEGORY_FILTERS: ReadonlyArray<{ readonly id: ProbeEventCategory; readonly label: string }> = [
+  { id: "all", label: msg("All") },
+  { id: "office", label: msg("Office") },
+  { id: "network", label: msg("Network") },
+  { id: "measures", label: msg("Measures") },
+  { id: "console", label: msg("Console") },
+  { id: "jank", label: msg("Jank") },
+];
+
+const MAX_DISPLAY_EVENTS = 160;
+
+function resolveProbeStateLabel(status: ProbeStatus | null): {
+  readonly label: string;
+  readonly variant: "secondary" | "info" | "warning" | "success" | "error";
+} {
+  if (!status || status.unavailable) {
+    return { label: msg("Disconnected"), variant: "secondary" };
+  }
+  const hasConnectedClient = status.clients.some((client) => client.connected);
+  if (status.armed && hasConnectedClient) {
+    return { label: msg("Collecting"), variant: "success" };
+  }
+  if (status.armed) {
+    return { label: msg("Armed"), variant: "info" };
+  }
+  if (status.listening) {
+    return { label: msg("Listening"), variant: "warning" };
+  }
+  return { label: msg("Disconnected"), variant: "secondary" };
+}
+
+function verdictBadgeVariant(verdict: BenchmarkVerdict): "error" | "success" | "secondary" {
+  if (verdict === "regression") return "error";
+  if (verdict === "improvement") return "success";
+  return "secondary";
+}
+
+function verdictMessage(verdict: BenchmarkVerdict): string {
+  if (verdict === "regression") return msg("Regression");
+  if (verdict === "improvement") return msg("Improvement");
+  return msg("Unchanged");
+}
+
+function formatRunDate(timestamp: number): string {
+  return new Date(timestamp).toLocaleString([], {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function formatEventTimestamp(ms: number): string {
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime()) || ms < 1_000_000_000_000) {
+    return `${ms.toFixed(0)} ms`;
+  }
+  return date.toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
+export interface ExcelPerformanceDashboardProps {
+  readonly threadRef: ScopedThreadRef;
+  readonly visible: boolean;
+  readonly onOpenSetup: () => void;
+}
+
+export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps) {
+  const { threadRef, visible, onOpenSetup } = props;
+  const gt = useGT();
+  const resolve = useMessages();
+  const { status, events, error: streamError } = useExcelProbeStream(
+    threadRef.environmentId,
+    threadRef.threadId,
+    visible,
+  );
+  const probeCommand = useAtomCommand(excelEnvironment.probe, { reportFailure: false });
+  const benchmarkCommand = useAtomCommand(excelEnvironment.benchmark, { reportFailure: false });
+
+  const [probeBusy, setProbeBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [levelFilter, setLevelFilter] = useState<"all" | ProbeEventLevel>("all");
+  const [categoryFilter, setCategoryFilter] = useState<ProbeEventCategory>("all");
+
+  const [benchmarks, setBenchmarks] = useState<ReadonlyArray<BenchmarkListing>>([]);
+  const [benchmarksLoading, setBenchmarksLoading] = useState(false);
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const [selectedReport, setSelectedReport] = useState<BenchmarkReport | null>(null);
+  const [baselineRunId, setBaselineRunId] = useState<string>("");
+  const [reportLoading, setReportLoading] = useState(false);
+
+  const invokeListBenchmarks = useEffectEvent(
+    (
+      environmentId: ScopedThreadRef["environmentId"],
+      threadId: ScopedThreadRef["threadId"],
+      signal?: AbortSignal,
+    ) =>
+      benchmarkCommand(
+        {
+          environmentId,
+          input: {
+            action: "list",
+            threadId,
+          },
+        },
+        signal ? { signal } : undefined,
+      ),
+  );
+
+  const loadBenchmarkReport = useEffectEvent(async (runId: string, baselineId?: string) => {
+    setReportLoading(true);
+    const result = await benchmarkCommand({
+      environmentId: threadRef.environmentId,
+      input: {
+        action: "get",
+        runId,
+        ...(baselineId ? { baselineId } : {}),
+        threadId: threadRef.threadId,
+      },
+    });
+    setReportLoading(false);
+    if (result._tag === "Success") {
+      setSelectedReport(result.value.report);
+      if (result.value.reports.length > 0) {
+        setBenchmarks(result.value.reports);
+      }
+    }
+  });
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- fetches saved benchmark runs when the dashboard becomes visible
+  useEffect(() => {
+    if (!visible) return;
+    const controller = new AbortController();
+    void invokeListBenchmarks(
+      threadRef.environmentId,
+      threadRef.threadId,
+      controller.signal,
+    ).then((result) => {
+      if (controller.signal.aborted) return;
+      setBenchmarksLoading(false);
+      if (result._tag === "Success") {
+        setBenchmarks(result.value.reports);
+      }
+    });
+    return () => controller.abort();
+  }, [visible, threadRef.environmentId, threadRef.threadId]);
+
+  const handleRefreshBenchmarks = () => {
+    setBenchmarksLoading(true);
+    void invokeListBenchmarks(threadRef.environmentId, threadRef.threadId).then((result) => {
+      setBenchmarksLoading(false);
+      if (result._tag === "Success") {
+        setBenchmarks(result.value.reports);
+      }
+    });
+  };
+
+  const runProbeAction = async (action: "arm" | "disarm" | "reset") => {
+    setProbeBusy(true);
+    setActionError(null);
+    const result = await probeCommand({
+      environmentId: threadRef.environmentId,
+      input: { action, threadId: threadRef.threadId },
+    });
+    setProbeBusy(false);
+    if (result._tag === "Failure") {
+      const err = squashAtomCommandFailure(result);
+      setActionError(
+        (err instanceof Error ? errorDisplayMessage(err, m) : null) ??
+          gt`Probe ${{ action }} request failed.`,
+      );
+    }
+  };
+
+  const handleSelectRun = (runId: string) => {
+    setSelectedRunId(runId);
+    setBaselineRunId("");
+    void loadBenchmarkReport(runId);
+  };
+
+  const handleBaselineChange = (nextBaselineId: string) => {
+    setBaselineRunId(nextBaselineId);
+    if (selectedRunId) {
+      void loadBenchmarkReport(selectedRunId, nextBaselineId || undefined);
+    }
+  };
+
+  const handleCancelBenchmark = async (runId: string) => {
+    setActionError(null);
+    const result = await benchmarkCommand({
+      environmentId: threadRef.environmentId,
+      input: { action: "cancel", runId, threadId: threadRef.threadId },
+    });
+    if (result._tag === "Failure") {
+      const err = squashAtomCommandFailure(result);
+      setActionError(
+        (err instanceof Error ? errorDisplayMessage(err, m) : null) ??
+          gt`Failed to cancel benchmark.`,
+      );
+      return;
+    }
+    setBenchmarks(result.value.reports);
+    if (selectedRunId === runId && result.value.report) {
+      setSelectedReport(result.value.report);
+    }
+  };
+
+  const handleDeleteBenchmark = async (runId: string) => {
+    setActionError(null);
+    const result = await benchmarkCommand({
+      environmentId: threadRef.environmentId,
+      input: { action: "delete", runId, threadId: threadRef.threadId },
+    });
+    if (result._tag === "Failure") {
+      const err = squashAtomCommandFailure(result);
+      setActionError(
+        (err instanceof Error ? errorDisplayMessage(err, m) : null) ??
+          gt`Failed to delete benchmark.`,
+      );
+      return;
+    }
+    setBenchmarks(result.value.reports);
+    if (selectedRunId === runId) {
+      setSelectedRunId(null);
+      setSelectedReport(null);
+      setBaselineRunId("");
+    }
+  };
+
+  const probeBadge = resolveProbeStateLabel(status);
+  const connectedClient =
+    status?.clients.find((client) => client.connected) ?? status?.clients[0] ?? null;
+  const summary = status?.summary ?? null;
+  const filteredEvents = filterProbeEvents(events, levelFilter, categoryFilter);
+  const visibleEvents = filteredEvents.slice(-MAX_DISPLAY_EVENTS).toReversed();
+
+  const baselineCandidates = benchmarks.filter((run) => run.id !== selectedRunId);
+  const chosenBaselineListing = baselineRunId
+    ? (benchmarks.find((run) => run.id === baselineRunId) ?? null)
+    : null;
+
+  let activeComparison: BenchmarkComparison | null = selectedReport?.comparison ?? null;
+  if (
+    selectedReport &&
+    chosenBaselineListing &&
+    (!activeComparison || activeComparison.baselineId !== chosenBaselineListing.id)
+  ) {
+    activeComparison = computeBenchmarkBaselineComparison(selectedReport, chosenBaselineListing);
+  }
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto p-3.5 text-sm">
+      {/* Top status & action bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card px-3 py-2.5">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <Badge variant={probeBadge.variant} size="default">
+            <Activity className="size-3" />
+            {resolve(probeBadge.label)}
+          </Badge>
+          {status ? (
+            <Badge variant="outline" size="sm">
+              127.0.0.1:{status.port}
+            </Badge>
+          ) : null}
+          {connectedClient ? (
+            <div className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+              <span className="truncate font-medium text-foreground">
+                {connectedClient.title || connectedClient.page}
+              </span>
+              {connectedClient.office ? (
+                <Badge variant="secondary" size="sm">
+                  {connectedClient.office}
+                </Badge>
+              ) : null}
+            </div>
+          ) : (
+            <span className="text-xs text-muted-foreground">
+              <T>No add-in page connected</T>
+            </span>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {status?.armed ? (
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={probeBusy}
+              onClick={() => void runProbeAction("disarm")}
+            >
+              <Square className="size-3" />
+              <T>Stop</T>
+            </Button>
+          ) : (
+            <Button
+              size="xs"
+              variant="default"
+              disabled={probeBusy}
+              onClick={() => void runProbeAction("arm")}
+            >
+              <Play className="size-3" />
+              <T>Arm &amp; Collect</T>
+            </Button>
+          )}
+          <Button
+            size="xs"
+            variant="ghost-muted"
+            disabled={probeBusy}
+            onClick={() => void runProbeAction("reset")}
+          >
+            <RotateCcw className="size-3" />
+            <T>Reset</T>
+          </Button>
+          <Button size="xs" variant="outline" onClick={onOpenSetup}>
+            <Wrench className="size-3" />
+            <T>Setup</T>
+          </Button>
+        </div>
+      </div>
+
+      {streamError || actionError || status?.unavailable ? (
+        <Alert variant="warning" size="compact">
+          <AlertTriangle className="size-4" />
+          <AlertTitle>
+            <T>Probe notice</T>
+          </AlertTitle>
+          <AlertDescription>{actionError ?? status?.unavailable ?? streamError}</AlertDescription>
+        </Alert>
+      ) : null}
+
+      {/* 5 KPI Tiles */}
+      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
+        {/* 1. Office Syncs */}
+        <div className="rounded-xl border border-border bg-card p-3">
+          <div className="flex items-center justify-between gap-1 text-2xs font-medium text-muted-foreground">
+            <span>
+              <T>Office Syncs</T>
+            </span>
+            <Activity className="size-3.5" />
+          </div>
+          <div className="mt-1.5 flex items-baseline justify-between gap-2">
+            <span className="font-mono text-lg font-semibold text-foreground tabular-nums">
+              {summary?.syncs.count ?? 0}
+            </span>
+            {(summary?.syncFailures ?? 0) > 0 ? (
+              <Badge variant="error" size="sm">
+                <T>
+                  <Var>{summary?.syncFailures ?? 0}</Var> failed
+                </T>
+              </Badge>
+            ) : (
+              <Badge variant="success" size="sm">
+                <T>0 failed</T>
+              </Badge>
+            )}
+          </div>
+          <div className="mt-1 text-2xs text-muted-foreground">
+            <T>
+              <Var>{summary?.runs.count ?? 0}</Var> Excel.run calls
+            </T>
+          </div>
+        </div>
+
+        {/* 2. Sync Latency */}
+        <div className="rounded-xl border border-border bg-card p-3">
+          <div className="flex items-center justify-between gap-1 text-2xs font-medium text-muted-foreground">
+            <span>
+              <T>Sync Latency</T>
+            </span>
+            <Timer className="size-3.5" />
+          </div>
+          <div className="mt-1.5 font-mono text-lg font-semibold text-foreground tabular-nums">
+            {summary && summary.syncs.count > 0 ? formatDurationMs(summary.syncs.p50) : "-"}
+          </div>
+          <div className="mt-1 flex flex-wrap gap-x-2 font-mono text-2xs text-muted-foreground tabular-nums">
+            <span>
+              p95 {summary && summary.syncs.count > 0 ? formatDurationMs(summary.syncs.p95) : "-"}
+            </span>
+            <span>
+              p99 {summary && summary.syncs.count > 0 ? formatDurationMs(summary.syncs.p99) : "-"}
+            </span>
+          </div>
+        </div>
+
+        {/* 3. Network Calls */}
+        <div className="rounded-xl border border-border bg-card p-3">
+          <div className="flex items-center justify-between gap-1 text-2xs font-medium text-muted-foreground">
+            <span>
+              <T>Network Calls</T>
+            </span>
+            <Globe className="size-3.5" />
+          </div>
+          <div className="mt-1.5 flex items-baseline justify-between gap-2">
+            <span className="font-mono text-lg font-semibold text-foreground tabular-nums">
+              {summary?.requests.count ?? 0}
+            </span>
+            {(summary?.requestFailures ?? 0) > 0 ? (
+              <Badge variant="error" size="sm">
+                <T>
+                  <Var>{summary?.requestFailures ?? 0}</Var> err
+                </T>
+              </Badge>
+            ) : null}
+          </div>
+          <div className="mt-1 font-mono text-2xs text-muted-foreground tabular-nums">
+            <T>
+              <Var>{formatBytes(summary?.transferBytes ?? 0)}</Var> transferred
+            </T>
+          </div>
+        </div>
+
+        {/* 4. Long Tasks / Jank */}
+        <div className="rounded-xl border border-border bg-card p-3">
+          <div className="flex items-center justify-between gap-1 text-2xs font-medium text-muted-foreground">
+            <span>
+              <T>Long Tasks / Jank</T>
+            </span>
+            <Gauge className="size-3.5" />
+          </div>
+          <div className="mt-1.5 flex items-baseline justify-between gap-2">
+            <span className="font-mono text-lg font-semibold text-foreground tabular-nums">
+              {summary?.jank.count ?? 0}
+            </span>
+            {(summary?.jank.max ?? 0) > 100 ? (
+              <Badge variant="warning" size="sm">
+                <T>stall</T>
+              </Badge>
+            ) : null}
+          </div>
+          <div className="mt-1 font-mono text-2xs text-muted-foreground tabular-nums">
+            <T>
+              Max stall{" "}
+              <Var>
+                {summary && summary.jank.count > 0 ? formatDurationMs(summary.jank.max) : "-"}
+              </Var>
+            </T>
+          </div>
+        </div>
+
+        {/* 5. Excel & WebKit Process */}
+        <div className="rounded-xl border border-border bg-card p-3">
+          <div className="flex items-center justify-between gap-1 text-2xs font-medium text-muted-foreground">
+            <span>
+              <T>Excel &amp; WebKit</T>
+            </span>
+            <Cpu className="size-3.5" />
+          </div>
+          <div className="mt-1.5 font-mono text-lg font-semibold text-foreground tabular-nums">
+            {summary?.process ? formatPercent(summary.process.cpuPercent) : "-"}
+          </div>
+          <div className="mt-1 font-mono text-2xs text-muted-foreground tabular-nums">
+            {summary?.process ? (
+              <T>
+                <Var>{Math.round(summary.process.memoryMb)}</Var> MB ·{" "}
+                <Var>{summary.process.processCount}</Var> proc
+              </T>
+            ) : (
+              <T>Awaiting process sample</T>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Live Event Stream */}
+      <section className="overflow-hidden rounded-xl border border-border bg-card">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 px-3 py-2">
+          <div className="flex items-center gap-2">
+            <h4 className="text-xs font-semibold text-foreground">
+              <T>Live Telemetry Stream</T>
+            </h4>
+            <Badge variant="secondary" size="sm">
+              {filteredEvents.length}
+            </Badge>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Level chips */}
+            <div
+              role="group"
+              aria-label={gt`Filter events by level`}
+              className="inline-flex items-center rounded-md border border-border bg-muted/40 p-0.5"
+            >
+              {LEVEL_FILTERS.map((chip) => {
+                const active = levelFilter === chip.id;
+                return (
+                  <button
+                    key={chip.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setLevelFilter(chip.id)}
+                    className={cn(
+                      "cursor-pointer rounded-sm px-1.5 py-0.5 text-2xs font-medium transition-colors",
+                      active
+                        ? "bg-background text-foreground shadow-xs"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    {resolve(chip.label)}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Category chips */}
+            <div
+              role="group"
+              aria-label={gt`Filter events by kind`}
+              className="inline-flex items-center rounded-md border border-border bg-muted/40 p-0.5"
+            >
+              {CATEGORY_FILTERS.map((chip) => {
+                const active = categoryFilter === chip.id;
+                return (
+                  <button
+                    key={chip.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setCategoryFilter(chip.id)}
+                    className={cn(
+                      "cursor-pointer rounded-sm px-1.5 py-0.5 text-2xs font-medium transition-colors",
+                      active
+                        ? "bg-background text-foreground shadow-xs"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    {resolve(chip.label)}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        <div className="max-h-56 divide-y divide-border/50 overflow-y-auto">
+          {visibleEvents.length === 0 ? (
+            <div className="px-3 py-6 text-center text-xs text-muted-foreground">
+              {status?.armed ? (
+                <T>Waiting for Office.js syncs, network calls, or performance measures...</T>
+              ) : (
+                <T>
+                  Click Arm &amp; Collect to start receiving live telemetry from your Excel add-in.
+                </T>
+              )}
+            </div>
+          ) : (
+            visibleEvents.map((event) => {
+              const level = event.level ?? (event.ok === false ? "error" : "info");
+              const badgeVariant =
+                level === "error"
+                  ? "error"
+                  : level === "warning"
+                    ? "warning"
+                    : event.kind === "sync" || event.kind === "run"
+                      ? "info"
+                      : "secondary";
+              return (
+                <div
+                  key={event.sequence}
+                  className="flex flex-wrap items-center gap-x-2 gap-y-1 px-3 py-1.5 text-2xs"
+                >
+                  <span className="shrink-0 font-mono text-muted-foreground tabular-nums">
+                    {formatEventTimestamp(event.start)}
+                  </span>
+                  <Badge variant={badgeVariant} size="sm">
+                    {event.kind}
+                  </Badge>
+                  {event.duration !== undefined ? (
+                    <span className="shrink-0 font-mono font-medium text-foreground tabular-nums">
+                      {formatDurationMs(event.duration)}
+                    </span>
+                  ) : null}
+                  {event.status !== undefined ? (
+                    <Badge variant={event.status >= 400 ? "error" : "outline"} size="sm">
+                      HTTP {event.status}
+                    </Badge>
+                  ) : null}
+                  {event.bytes !== undefined && event.bytes > 0 ? (
+                    <span className="shrink-0 font-mono text-muted-foreground tabular-nums">
+                      {formatBytes(event.bytes)}
+                    </span>
+                  ) : null}
+                  <span className="min-w-0 flex-1 truncate font-mono text-foreground">
+                    {event.name ?? event.detail ?? event.kind}
+                    {event.name && event.detail ? `: ${event.detail}` : ""}
+                  </span>
+                </div>
+              );
+            })
+          )}
+        </div>
+      </section>
+
+      {/* Named performance.measure Breakdown */}
+      <section className="overflow-hidden rounded-xl border border-border bg-card">
+        <div className="flex items-center justify-between border-b border-border/70 px-3 py-2">
+          <h4 className="text-xs font-semibold text-foreground">
+            <T>
+              Named <code className="font-mono">performance.measure</code> Breakdown
+            </T>
+          </h4>
+          <Badge variant="secondary" size="sm">
+            {summary?.measures.length ?? 0}
+          </Badge>
+        </div>
+        {!summary || summary.measures.length === 0 ? (
+          <p className="px-3 py-4 text-center text-xs text-muted-foreground">
+            <T>
+              No <code className="font-mono">performance.measure</code> entries recorded yet.
+            </T>
+          </p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-border/60 bg-muted/30 text-2xs text-muted-foreground">
+                <tr>
+                  <th className="px-3 py-1.5 font-medium">
+                    <T>Measure</T>
+                  </th>
+                  <th className="px-2 py-1.5 text-right font-medium">
+                    <T>Count</T>
+                  </th>
+                  <th className="px-2 py-1.5 text-right font-medium">p50</th>
+                  <th className="px-2 py-1.5 text-right font-medium">p95</th>
+                  <th className="px-2 py-1.5 text-right font-medium">p99</th>
+                  <th className="px-3 py-1.5 text-right font-medium">
+                    <T>Max</T>
+                  </th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border/50 font-mono tabular-nums">
+                {summary.measures.map((measure) => (
+                  <tr key={measure.name} className="hover:bg-muted/20">
+                    <td className="max-w-52 truncate px-3 py-1.5 font-sans font-medium text-foreground">
+                      {measure.name}
+                    </td>
+                    <td className="px-2 py-1.5 text-right text-muted-foreground">{measure.count}</td>
+                    <td className="px-2 py-1.5 text-right text-foreground">
+                      {formatDurationMs(measure.p50)}
+                    </td>
+                    <td className="px-2 py-1.5 text-right text-foreground">
+                      {formatDurationMs(measure.p95)}
+                    </td>
+                    <td className="px-2 py-1.5 text-right text-foreground">
+                      {formatDurationMs(measure.p99)}
+                    </td>
+                    <td className="px-3 py-1.5 text-right text-muted-foreground">
+                      {formatDurationMs(measure.max)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* Saved Benchmark Runs & Baseline Diffing */}
+      <section className="overflow-hidden rounded-xl border border-border bg-card">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 px-3 py-2">
+          <div className="flex items-center gap-2">
+            <h4 className="text-xs font-semibold text-foreground">
+              <T>Saved Benchmark Runs</T>
+            </h4>
+            <Badge variant="secondary" size="sm">
+              {benchmarks.length}
+            </Badge>
+          </div>
+          <Button
+            size="micro"
+            variant="ghost-muted"
+            disabled={benchmarksLoading}
+            onClick={handleRefreshBenchmarks}
+          >
+            <RefreshCw className={cn("size-3", benchmarksLoading && "animate-spin")} />
+            <T>Refresh</T>
+          </Button>
+        </div>
+
+        {benchmarks.length === 0 ? (
+          <p className="px-3 py-5 text-center text-xs text-muted-foreground">
+            <T>
+              No saved benchmark runs yet. Ask an agent to run{" "}
+              <code className="font-mono text-foreground">cinderdeck_excel_benchmark</code> to
+              record repeatable workflow timings.
+            </T>
+          </p>
+        ) : (
+          <div className="divide-y divide-border/50">
+            {benchmarks.map((run) => {
+              const isSelected = run.id === selectedRunId;
+              const verdict: BenchmarkVerdict =
+                run.regressions > 0
+                  ? "regression"
+                  : run.improvements > 0
+                    ? "improvement"
+                    : "unchanged";
+              return (
+                <div
+                  key={run.id}
+                  className={cn(
+                    "flex flex-wrap items-center justify-between gap-2 px-3 py-2 transition-colors",
+                    isSelected ? "bg-accent/50" : "hover:bg-muted/25",
+                  )}
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleSelectRun(run.id)}
+                    className="flex min-w-0 flex-1 cursor-pointer flex-col gap-0.5 text-left"
+                  >
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="truncate text-xs font-medium text-foreground">
+                        {run.name}
+                      </span>
+                      <Badge
+                        variant={
+                          run.state === "running"
+                            ? "info"
+                            : run.state === "failed"
+                              ? "error"
+                              : run.state === "cancelled"
+                                ? "warning"
+                                : "secondary"
+                        }
+                        size="sm"
+                      >
+                        {run.state}
+                      </Badge>
+                      {run.state === "completed" ? (
+                        <Badge variant={verdictBadgeVariant(verdict)} size="sm">
+                          {run.regressions > 0 ? (
+                            <T>
+                              <Var>{run.regressions}</Var> Regression
+                            </T>
+                          ) : run.improvements > 0 ? (
+                            <T>
+                              <Var>{run.improvements}</Var> Improvement
+                            </T>
+                          ) : (
+                            <T>Unchanged</T>
+                          )}
+                        </Badge>
+                      ) : null}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-2xs text-muted-foreground">
+                      <span>{formatRunDate(run.createdAt)}</span>
+                      <span>
+                        <T>
+                          · <Var>{run.iterations}</Var> iters
+                        </T>
+                      </span>
+                      {run.steps.slice(0, 3).map((step) => (
+                        <span key={step.label} className="font-mono tabular-nums">
+                          · {step.label}: p50 {formatDurationMs(step.p50)} / p95{" "}
+                          {formatDurationMs(step.p95)}
+                        </span>
+                      ))}
+                    </div>
+                  </button>
+
+                  <div className="flex shrink-0 items-center gap-1">
+                    {run.state === "running" ? (
+                      <Button
+                        size="micro"
+                        variant="warning-outline"
+                        onClick={() => void handleCancelBenchmark(run.id)}
+                      >
+                        <XCircle className="size-3" />
+                        <T>Cancel</T>
+                      </Button>
+                    ) : (
+                      <Button
+                        size="icon-micro"
+                        variant="ghost-destructive"
+                        aria-label={gt`Delete benchmark ${{ name: run.name }}`}
+                        onClick={() => void handleDeleteBenchmark(run.id)}
+                      >
+                        <Trash2 className="size-3" />
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Selected benchmark detail & baseline diff */}
+        {selectedRunId ? (
+          <div className="space-y-2.5 border-t border-border bg-muted/20 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-medium text-foreground">
+                {selectedReport?.name ?? <T>Loading benchmark report...</T>}
+              </div>
+              {baselineCandidates.length > 0 ? (
+                <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                  <span>
+                    <T>Compare against baseline:</T>
+                  </span>
+                  <div className="min-w-44">
+                    <Select
+                      value={baselineRunId}
+                      onValueChange={(value) => handleBaselineChange(value ?? "")}
+                    >
+                      <SelectTrigger size="compact" aria-label={gt`Compare against baseline run`}>
+                        <SelectValue>
+                          {baselineRunId
+                            ? (baselineCandidates.find((c) => c.id === baselineRunId)?.name ??
+                              gt`Baseline`)
+                            : selectedReport?.comparison
+                              ? gt`Saved baseline (${{ name: selectedReport.comparison.baselineName }})`
+                              : gt`Select baseline run`}
+                        </SelectValue>
+                      </SelectTrigger>
+                      <SelectPopup>
+                        <SelectItem value="">
+                          {selectedReport?.comparison
+                            ? gt`Saved baseline (${{ name: selectedReport.comparison.baselineName }})`
+                            : gt`None`}
+                        </SelectItem>
+                        {baselineCandidates.map((candidate) => (
+                          <SelectItem key={candidate.id} value={candidate.id}>
+                            {candidate.name} ({formatRunDate(candidate.createdAt)})
+                          </SelectItem>
+                        ))}
+                      </SelectPopup>
+                    </Select>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+
+            {reportLoading ? (
+              <p className="text-xs text-muted-foreground">
+                <T>Loading benchmark details...</T>
+              </p>
+            ) : selectedReport ? (
+              <div className="overflow-x-auto rounded-lg border border-border bg-card">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-border/60 bg-muted/30 text-2xs text-muted-foreground">
+                    <tr>
+                      <th className="px-2.5 py-1.5 font-medium">
+                        <T>Step</T>
+                      </th>
+                      <th className="px-2 py-1.5 text-right font-medium">p50</th>
+                      <th className="px-2 py-1.5 text-right font-medium">p95</th>
+                      <th className="px-2 py-1.5 text-right font-medium">p99</th>
+                      {activeComparison ? (
+                        <>
+                          <th className="px-2 py-1.5 text-right font-medium">Δ p50</th>
+                          <th className="px-2 py-1.5 text-right font-medium">Δ p95</th>
+                          <th className="px-2.5 py-1.5 text-right font-medium">
+                            <T>Verdict</T>
+                          </th>
+                        </>
+                      ) : null}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border/50 font-mono tabular-nums">
+                    {selectedReport.steps.map((step) => {
+                      const diff = activeComparison?.steps.find(
+                        (candidate) => candidate.label === step.label,
+                      );
+                      return (
+                        <tr key={step.label}>
+                          <td className="px-2.5 py-1.5 font-sans font-medium text-foreground">
+                            {step.label}
+                          </td>
+                          <td className="px-2 py-1.5 text-right text-foreground">
+                            {formatDurationMs(step.duration.p50)}
+                          </td>
+                          <td className="px-2 py-1.5 text-right text-foreground">
+                            {formatDurationMs(step.duration.p95)}
+                          </td>
+                          <td className="px-2 py-1.5 text-right text-foreground">
+                            {formatDurationMs(step.duration.p99)}
+                          </td>
+                          {activeComparison ? (
+                            <>
+                              <td
+                                className={cn(
+                                  "px-2 py-1.5 text-right",
+                                  diff && diff.deltaP50Percent >= 10
+                                    ? "text-destructive"
+                                    : diff && diff.deltaP50Percent <= -10
+                                      ? "text-success"
+                                      : "text-muted-foreground",
+                                )}
+                              >
+                                {diff ? formatDeltaPercent(diff.deltaP50Percent) : "-"}
+                              </td>
+                              <td
+                                className={cn(
+                                  "px-2 py-1.5 text-right",
+                                  diff && diff.deltaP95Percent >= 10
+                                    ? "text-destructive"
+                                    : diff && diff.deltaP95Percent <= -10
+                                      ? "text-success"
+                                      : "text-muted-foreground",
+                                )}
+                              >
+                                {diff ? formatDeltaPercent(diff.deltaP95Percent) : "-"}
+                              </td>
+                              <td className="px-2.5 py-1.5 text-right font-sans">
+                                {diff ? (
+                                  <Badge variant={verdictBadgeVariant(diff.verdict)} size="sm">
+                                    {resolve(verdictMessage(diff.verdict))}
+                                  </Badge>
+                                ) : (
+                                  "-"
+                                )}
+                              </td>
+                            </>
+                          ) : null}
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </section>
+    </div>
+  );
+}

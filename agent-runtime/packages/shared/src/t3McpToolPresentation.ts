@@ -366,6 +366,42 @@ const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
     "device",
   ),
   device_close: tool(["Close", "Closing", "Closed", "a device"], "device", "device"),
+  cinderdeck_excel_window: tool(
+    ["List", "Listing", "Listed", "Excel windows"],
+    "device",
+    "device",
+  ),
+  cinderdeck_excel_open: tool(["Open", "Opening", "Opened", "Excel"], "device", "device"),
+  cinderdeck_excel_attach: tool(
+    ["Attach to", "Attaching to", "Attached to", "an Excel window"],
+    "device",
+    "device",
+  ),
+  cinderdeck_excel_read: tool(
+    ["Read", "Reading", "Read", "an Excel window"],
+    "device",
+    "device",
+  ),
+  cinderdeck_excel_command: tool(
+    ["Control", "Controlling", "Controlled", "an Excel window"],
+    "device",
+    "device",
+  ),
+  cinderdeck_excel_detach: tool(
+    ["Detach", "Detaching", "Detached", "an Excel window"],
+    "device",
+    "device",
+  ),
+  cinderdeck_excel_probe: tool(
+    ["Inspect", "Inspecting", "Inspected", "Excel add-in telemetry"],
+    "device",
+    "device",
+  ),
+  cinderdeck_excel_benchmark: tool(
+    ["Benchmark", "Benchmarking", "Benchmarked", "Excel performance"],
+    "device",
+    "device",
+  ),
   run_scheduled_task_now: tool(
     ["Run", "Running", "Requested a run of", "a scheduled task"],
     "schedule-run",

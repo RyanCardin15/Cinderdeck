@@ -286,6 +286,19 @@ const RPC_AGGREGATES = {
   [WS_METHODS.subscribeServerConfig]: "server",
   [WS_METHODS.subscribeServerLifecycle]: "server",
   [WS_METHODS.subscribeAuthAccess]: "auth",
+  [WS_METHODS.excelDiscover]: "excel",
+  [WS_METHODS.excelOpen]: "excel",
+  [WS_METHODS.excelAttach]: "excel",
+  [WS_METHODS.excelSessions]: "excel",
+  [WS_METHODS.excelConflicts]: "excel",
+  [WS_METHODS.excelRead]: "excel",
+  [WS_METHODS.excelCommand]: "excel",
+  [WS_METHODS.excelDetach]: "excel",
+  [WS_METHODS.excelProbe]: "excel",
+  [WS_METHODS.excelBenchmark]: "excel",
+  [WS_METHODS.excelPermissions]: "excel",
+  [WS_METHODS.subscribeExcelSessions]: "excel",
+  [WS_METHODS.subscribeExcelProbe]: "excel",
 } as const satisfies Readonly<Record<WsRpcMethod, string>>;
 
 const RPC_SPAN_PREFIX = "ws.rpc";

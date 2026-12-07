@@ -113,6 +113,13 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.threadHandoffAdopt]: AuthOrchestrationOperateScope,
   // Send stores and sends a report from a thread's turn: the bar of running that thread.
   [WS_METHODS.agentFeedbackAnswerRequest]: AuthOrchestrationOperateScope,
+  // Cinderdeck Excel & external window control requires orchestration operate scope.
+  [WS_METHODS.excelOpen]: AuthOrchestrationOperateScope,
+  [WS_METHODS.excelAttach]: AuthOrchestrationOperateScope,
+  [WS_METHODS.excelCommand]: AuthOrchestrationOperateScope,
+  [WS_METHODS.excelDetach]: AuthOrchestrationOperateScope,
+  [WS_METHODS.excelProbe]: AuthOrchestrationOperateScope,
+  [WS_METHODS.excelBenchmark]: AuthOrchestrationOperateScope,
 } as const;
 export type ClientGuardedRpcTag = keyof typeof CLIENT_GUARDED_RPC_SCOPES;
 
