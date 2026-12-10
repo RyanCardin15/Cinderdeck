@@ -20,6 +20,9 @@ export async function runCliCommand() {
   if (command === "__computer-use") {
     const { runComputerUseWorker } = await import("./computerUse/nativeWorker.ts");
     await runComputerUseWorker(process.argv[3] === "--session");
+  } else if (command === "__remove-worktree-contents") {
+    const { removeWorktreeContents } = await import("./vcs/worktreeContentsWorker.ts");
+    await removeWorktreeContents(process.argv[3]!);
   } else if (command === "__document-text") {
     const { extractDocumentText } = await import("./provider/documentTextWorker.ts");
     try {
@@ -37,6 +40,12 @@ export async function runCliCommand() {
   } else if (command === "acp-mcp-bridge" || command === "acp-mcp-call") {
     const { runAcpMcpCliFastPath } = await import("./mcp/AcpMcpStdioBridge.ts");
     await runAcpMcpCliFastPath(command, process.argv.slice(3));
+  } else if (command === "__shell-open") {
+    const { runWindowsShellOpenWorker } = await import("./process/windowsShellOpenWorker.ts");
+    runWindowsShellOpenWorker();
+  } else if (command === "__peer-name-lookup") {
+    const { runPeerNameLookupWorker } = await import("./peer/peerNameLookupWorker.ts");
+    runPeerNameLookupWorker();
   } else if (command === "__speech-worker") {
     const mode = process.argv[3];
     if (mode === "synthesis") {

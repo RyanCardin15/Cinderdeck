@@ -129,6 +129,7 @@ export function CapturePromptDialog({
       supportsAttachmentUploads: capabilities?.attachmentUploads === true,
       maxFileAttachmentBytes: capabilities?.fileAttachments?.maxUploadBytes ?? null,
       files: isVideo ? [{ name: loaded.file.name, sizeBytes: loaded.file.size }] : [],
+      environmentId,
     });
   const canSend = Boolean(
     loaded &&
