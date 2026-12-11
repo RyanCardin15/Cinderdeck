@@ -1,9 +1,13 @@
 import * as Schema from "effect/Schema";
-import { NonNegativeInt, PortSchema, PositiveInt, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import {
+  NonNegativeInt,
+  PortSchema,
+  PositiveInt,
+  ThreadId,
+  TrimmedNonEmptyString,
+} from "./baseSchemas.ts";
 
-export const ExternalAppProfileId = Schema.String.check(
-  Schema.isPattern(/^[a-zA-Z0-9-]{1,80}$/),
-);
+export const ExternalAppProfileId = Schema.String.check(Schema.isPattern(/^[a-zA-Z0-9-]{1,80}$/));
 export type ExternalAppProfileId = typeof ExternalAppProfileId.Type;
 
 export const ExternalAppProfile = Schema.Struct({
@@ -25,9 +29,7 @@ export const EXCEL_EXTERNAL_APP: ExternalAppProfile = {
   inspectorFilter: "Web Inspector",
 };
 
-export const ExternalAppProfiles = Schema.Array(ExternalAppProfile).check(
-  Schema.isMaxLength(16),
-);
+export const ExternalAppProfiles = Schema.Array(ExternalAppProfile).check(Schema.isMaxLength(16));
 export type ExternalAppProfiles = typeof ExternalAppProfiles.Type;
 
 export function resolveExternalAppProfiles(
@@ -185,6 +187,7 @@ export const EXCEL_PROBE_DEFAULT_PORT = 47823;
 export const EXCEL_PROBE_PATH = "/__cinderdeck";
 export const EXCEL_PROBE_SCRIPT_PATH = "/__cinderdeck/excel-probe.js";
 export const EXCEL_PROBE_EVENTS_PATH = "/__cinderdeck/excel-probe/events";
+export const EXCEL_PROBE_CHANNEL_PATH = "/__cinderdeck/excel-probe/channel";
 export const EXCEL_PROBE_STREAM_PATH = "/__cinderdeck/excel-probe/stream";
 export const EXCEL_PROBE_HEADER = "x-cinderdeck-probe";
 
@@ -209,6 +212,96 @@ export type ProbeEventKind = typeof ProbeEventKind.Type;
 export const ProbeEventLevel = Schema.Literals(["info", "warning", "error"]);
 export type ProbeEventLevel = typeof ProbeEventLevel.Type;
 
+export const ProbeActionSummary = Schema.Struct({
+  total: NonNegativeInt,
+  reads: NonNegativeInt,
+  writes: NonNegativeInt,
+  methods: NonNegativeInt,
+  loadAll: NonNegativeInt,
+  top: Schema.Array(
+    Schema.Struct({
+      name: Schema.String.check(Schema.isMaxLength(120)),
+      count: NonNegativeInt,
+    }),
+  ).check(Schema.isMaxLength(8)),
+});
+export type ProbeActionSummary = typeof ProbeActionSummary.Type;
+
+export const ProbeDebugInfo = Schema.Struct({
+  code: Schema.String.check(Schema.isMaxLength(160)),
+  message: Schema.String.check(Schema.isMaxLength(2000)),
+  location: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(512))),
+  statement: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(600))),
+  surrounding: Schema.optionalKey(
+    Schema.Array(Schema.String.check(Schema.isMaxLength(400))).check(Schema.isMaxLength(10)),
+  ),
+  innerCode: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(160))),
+});
+export type ProbeDebugInfo = typeof ProbeDebugInfo.Type;
+
+export const ProbeFinding = Schema.Struct({
+  rule: Schema.String.check(Schema.isMaxLength(80)),
+  severity: ProbeEventLevel,
+  title: Schema.String.check(Schema.isMaxLength(512)),
+  detail: Schema.String.check(Schema.isMaxLength(2000)),
+  site: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(300))),
+  count: NonNegativeInt,
+  totalMs: Schema.Number,
+  firstSequence: NonNegativeInt,
+  lastSequence: NonNegativeInt,
+  hint: Schema.String.check(Schema.isMaxLength(2000)),
+});
+export type ProbeFinding = typeof ProbeFinding.Type;
+
+export const ProbeDiagnostics = Schema.Struct({
+  score: Schema.NullOr(NonNegativeInt),
+  grade: Schema.NullOr(Schema.Literals(["A", "B", "C", "D"])),
+  roundTrips: NonNegativeInt,
+  wastedRoundTrips: NonNegativeInt,
+  actionsPerSync: Schema.NullOr(Schema.Number),
+  estimatedSavingsMs: Schema.Number,
+  findings: Schema.Array(ProbeFinding).check(Schema.isMaxLength(100)),
+});
+export type ProbeDiagnostics = typeof ProbeDiagnostics.Type;
+
+export const ProbePatch = Schema.Struct({
+  id: Schema.String.check(Schema.isMaxLength(120)),
+  file: Schema.String.check(Schema.isMaxLength(2000)),
+  kind: Schema.Literals(["proxy", "loader", "helper"]),
+  diff: Schema.String.check(Schema.isMaxLength(32_000)),
+  beforeSha256: Schema.String.check(Schema.isMaxLength(64)),
+  applied: Schema.optionalKey(Schema.Boolean),
+});
+export type ProbePatch = typeof ProbePatch.Type;
+
+export const ProbePatchExpectation = Schema.Struct({
+  id: Schema.String.check(Schema.isMaxLength(120)),
+  sha256: Schema.String.check(Schema.isMaxLength(64)),
+});
+export type ProbePatchExpectation = typeof ProbePatchExpectation.Type;
+
+export const ManifestIssue = Schema.Struct({
+  severity: Schema.Literals(["error", "warning"]),
+  code: Schema.String.check(Schema.isMaxLength(80)),
+  message: Schema.String.check(Schema.isMaxLength(4000)),
+});
+export type ManifestIssue = typeof ManifestIssue.Type;
+
+export const ManifestReport = Schema.Struct({
+  file: Schema.String.check(Schema.isMaxLength(4000)),
+  kind: Schema.Literals(["xml", "json", "unknown"]),
+  valid: Schema.Boolean,
+  id: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(500))),
+  displayName: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(500))),
+  version: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(500))),
+  sourceLocation: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(4000))),
+  hosts: Schema.optionalKey(
+    Schema.Array(Schema.String.check(Schema.isMaxLength(500))).check(Schema.isMaxLength(16)),
+  ),
+  issues: Schema.Array(ManifestIssue).check(Schema.isMaxLength(100)),
+});
+export type ManifestReport = typeof ManifestReport.Type;
+
 export const ProbeEvent = Schema.Struct({
   sequence: NonNegativeInt,
   client: Schema.String.check(Schema.isMaxLength(120)),
@@ -223,6 +316,10 @@ export const ProbeEvent = Schema.Struct({
   count: Schema.optionalKey(NonNegativeInt),
   ok: Schema.optionalKey(Schema.Boolean),
   level: Schema.optionalKey(ProbeEventLevel),
+  run: Schema.optionalKey(NonNegativeInt),
+  site: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(300))),
+  actions: Schema.optionalKey(ProbeActionSummary),
+  debug: Schema.optionalKey(ProbeDebugInfo),
 });
 export type ProbeEvent = typeof ProbeEvent.Type;
 
@@ -238,6 +335,9 @@ export const ProbeClient = Schema.Struct({
   pendingRequests: NonNegativeInt,
   loadedAfterMs: Schema.NullOr(Schema.Number),
   droppedEvents: NonNegativeInt,
+  visible: Schema.optionalKey(Schema.Boolean),
+  commands: Schema.optionalKey(Schema.Boolean),
+  probeVersion: Schema.optionalKey(NonNegativeInt),
 });
 export type ProbeClient = typeof ProbeClient.Type;
 
@@ -295,12 +395,24 @@ export const ProbeStatus = Schema.Struct({
 });
 export type ProbeStatus = typeof ProbeStatus.Type;
 
-export const ProbeBundler = Schema.Literals(["webpack", "vite", "next", "esbuild", "unknown"]);
+export const ProbeBundler = Schema.Literals([
+  "webpack",
+  "vite",
+  "next",
+  "esbuild",
+  "parcel",
+  "html",
+  "unknown",
+]);
 export type ProbeBundler = typeof ProbeBundler.Type;
+export type ProbeSnippetTarget = ProbeBundler;
 
 export const ProbeSetup = Schema.Struct({
   projectRoot: Schema.String,
   bundler: ProbeBundler,
+  framework: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(64))),
+  frameworkVersion: Schema.optionalKey(Schema.NullOr(Schema.String.check(Schema.isMaxLength(64)))),
+  devServerUrl: Schema.optionalKey(Schema.NullOr(Schema.String.check(Schema.isMaxLength(512)))),
   configFile: Schema.NullOr(Schema.String),
   entryFiles: Schema.Array(Schema.String).check(Schema.isMaxLength(20)),
   manifests: Schema.Array(Schema.String).check(Schema.isMaxLength(20)),
@@ -309,6 +421,11 @@ export const ProbeSetup = Schema.Struct({
   proxySnippet: Schema.String,
   loaderSnippet: Schema.String,
   instructions: Schema.String,
+  patches: Schema.optionalKey(Schema.Array(ProbePatch).check(Schema.isMaxLength(10))),
+  manifestReports: Schema.optionalKey(Schema.Array(ManifestReport).check(Schema.isMaxLength(20))),
+  warnings: Schema.optionalKey(
+    Schema.Array(Schema.String.check(Schema.isMaxLength(2000))).check(Schema.isMaxLength(20)),
+  ),
 });
 export type ProbeSetup = typeof ProbeSetup.Type;
 
@@ -319,20 +436,34 @@ export function excelProbeSnippets(
   const target = `http://127.0.0.1:${port}`;
   let proxySnippet: string;
   if (bundler === "vite") {
-    proxySnippet = `// vite.config.ts (inside server.proxy)\n"${EXCEL_PROBE_PATH}": {\n  target: "${target}",\n  changeOrigin: false,\n}`;
+    proxySnippet = `// vite.config.ts (inside server.proxy)\n"${EXCEL_PROBE_PATH}": {\n  target: "${target}",\n  changeOrigin: true,\n  xfwd: true,\n}`;
   } else if (bundler === "next") {
-    proxySnippet = `// next.config.mjs (inside rewrites(), dev only)\n{\n  source: "${EXCEL_PROBE_PATH}/:path*",\n  destination: "${target}${EXCEL_PROBE_PATH}/:path*",\n}`;
+    proxySnippet = `// next.config.mjs (inside async rewrites(), dev only)\nasync rewrites() {\n  return process.env.NODE_ENV === "development"\n    ? [{ source: "${EXCEL_PROBE_PATH}/:path*", destination: "${target}${EXCEL_PROBE_PATH}/:path*" }]\n    : [];\n}`;
+  } else if (bundler === "parcel") {
+    proxySnippet = `// .proxyrc.json (Parcel development proxy)\n{\n  "${EXCEL_PROBE_PATH}": {\n    "target": "${target}",\n    "changeOrigin": true,\n    "xfwd": true\n  }\n}`;
+  } else if (bundler === "html") {
+    proxySnippet = `<!-- Forward ${EXCEL_PROBE_PATH}/* to ${target} in your dev server (e.g. http-server -P ${target}) -->`;
   } else if (bundler === "esbuild") {
     proxySnippet = `// Dev server proxy middleware\nif (req.url?.startsWith("${EXCEL_PROBE_PATH}")) {\n  // forward to ${target}\n}`;
   } else {
-    proxySnippet = `// webpack.config.js (inside devServer.proxy)\n[\n  {\n    context: ["${EXCEL_PROBE_PATH}"],\n    target: "${target}",\n    changeOrigin: false,\n  },\n]`;
+    proxySnippet = `// webpack.config.js (inside devServer.proxy)\n[\n  {\n    context: ["${EXCEL_PROBE_PATH}"],\n    target: "${target}",\n    changeOrigin: true,\n    xfwd: true,\n    logLevel: "silent",\n  },\n]`;
   }
 
   const loaderSnippet = `<!-- Dev-only Cinderdeck Excel telemetry probe (in taskpane.html <head>) -->\n<script src="${EXCEL_PROBE_SCRIPT_PATH}" defer></script>`;
   return { proxySnippet, loaderSnippet };
 }
 
-export const ProbeAction = Schema.Literals(["status", "arm", "disarm", "read", "reset", "setup"]);
+export const ProbeAction = Schema.Literals([
+  "status",
+  "arm",
+  "disarm",
+  "read",
+  "reset",
+  "setup",
+  "diagnose",
+  "applySetup",
+  "removeSetup",
+]);
 export type ProbeAction = typeof ProbeAction.Type;
 
 export const ProbeRequest = Schema.Struct({
@@ -340,10 +471,18 @@ export const ProbeRequest = Schema.Struct({
   after: Schema.optionalKey(NonNegativeInt),
   limit: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 500 }))),
   kinds: Schema.optionalKey(Schema.Array(ProbeEventKind).check(Schema.isMaxLength(14))),
-  projectRoot: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(1024))),
+  include: Schema.optionalKey(
+    Schema.Array(Schema.Literals(["diagnostics"])).check(Schema.isMaxLength(4)),
+  ),
+  projectRoot: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(4096))),
   waitForClientMs: Schema.optionalKey(
     Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 30_000 })),
   ),
+  waitMs: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 25_000 }))),
+  patchIds: Schema.optionalKey(
+    Schema.Array(Schema.String.check(Schema.isMaxLength(120))).check(Schema.isMaxLength(10)),
+  ),
+  expect: Schema.optionalKey(Schema.Array(ProbePatchExpectation).check(Schema.isMaxLength(10))),
   threadId: Schema.optionalKey(ThreadId),
 });
 export type ProbeRequest = typeof ProbeRequest.Type;
@@ -352,6 +491,9 @@ export const ProbeResult = Schema.Struct({
   status: ProbeStatus,
   events: Schema.Array(ProbeEvent).check(Schema.isMaxLength(500)),
   setup: Schema.NullOr(ProbeSetup),
+  cursor: Schema.optionalKey(NonNegativeInt),
+  diagnostics: Schema.optionalKey(Schema.NullOr(ProbeDiagnostics)),
+  applied: Schema.optionalKey(Schema.Array(ProbePatch).check(Schema.isMaxLength(10))),
 });
 export type ProbeResult = typeof ProbeResult.Type;
 
@@ -359,6 +501,7 @@ export const ExcelProbeStreamEvent = Schema.Struct({
   type: Schema.Literals(["snapshot", "batch"]),
   status: ProbeStatus,
   events: Schema.Array(ProbeEvent).check(Schema.isMaxLength(500)),
+  diagnostics: Schema.optionalKey(Schema.NullOr(ProbeDiagnostics)),
 });
 export type ExcelProbeStreamEvent = typeof ExcelProbeStreamEvent.Type;
 
@@ -497,6 +640,18 @@ export const BenchmarkReport = Schema.Struct({
   warnings: Schema.Array(Schema.String).check(Schema.isMaxLength(50)),
   error: Schema.NullOr(Schema.String),
   comparison: Schema.NullOr(BenchmarkComparison),
+  tags: Schema.optionalKey(
+    Schema.Array(Schema.String.check(Schema.isMaxLength(80))).check(Schema.isMaxLength(16)),
+  ),
+  diagnostics: Schema.optionalKey(Schema.NullOr(ProbeDiagnostics)),
+  spec: Schema.optionalKey(
+    Schema.Struct({
+      setup: Schema.Array(BenchmarkStep).check(Schema.isMaxLength(20)),
+      steps: Schema.Array(BenchmarkStep).check(Schema.isMaxLength(20)),
+      settleMs: NonNegativeInt,
+      timeoutMs: NonNegativeInt,
+    }),
+  ),
 });
 export type BenchmarkReport = typeof BenchmarkReport.Type;
 
@@ -516,10 +671,27 @@ export const BenchmarkListing = Schema.Struct({
   steps: Schema.Array(BenchmarkListingStep).check(Schema.isMaxLength(40)),
   regressions: NonNegativeInt,
   improvements: NonNegativeInt,
+  tags: Schema.optionalKey(
+    Schema.Array(Schema.String.check(Schema.isMaxLength(80))).check(Schema.isMaxLength(16)),
+  ),
 });
 export type BenchmarkListing = typeof BenchmarkListing.Type;
 
-export const BenchmarkAction = Schema.Literals(["start", "get", "list", "cancel", "delete"]);
+export const BenchmarkExport = Schema.Struct({
+  format: Schema.Literals(["json", "markdown", "csv"]),
+  text: Schema.String.check(Schema.isMaxLength(240_000)),
+});
+export type BenchmarkExport = typeof BenchmarkExport.Type;
+
+export const BenchmarkAction = Schema.Literals([
+  "start",
+  "get",
+  "list",
+  "cancel",
+  "delete",
+  "export",
+  "tag",
+]);
 export type BenchmarkAction = typeof BenchmarkAction.Type;
 
 export const BenchmarkRequest = Schema.Struct({
@@ -539,6 +711,9 @@ export const BenchmarkRequest = Schema.Struct({
     Schema.Int.check(Schema.isBetween({ minimum: 500, maximum: 300_000 })),
   ),
   baselineId: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(120))),
+  baselineTag: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(80))),
+  tag: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(80))),
+  format: Schema.optionalKey(Schema.Literals(["json", "markdown", "csv"])),
   includeSamples: Schema.optionalKey(Schema.Boolean),
   waitMs: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 55_000 }))),
   threadId: Schema.optionalKey(ThreadId),
@@ -548,6 +723,7 @@ export type BenchmarkRequest = typeof BenchmarkRequest.Type;
 export const BenchmarkResult = Schema.Struct({
   report: Schema.NullOr(BenchmarkReport),
   reports: Schema.Array(BenchmarkListing).check(Schema.isMaxLength(100)),
+  exported: Schema.optionalKey(Schema.NullOr(BenchmarkExport)),
 });
 export type BenchmarkResult = typeof BenchmarkResult.Type;
 
@@ -650,6 +826,8 @@ export const DebugRead = Schema.Struct({
   after: NonNegativeInt,
   screenshot: Schema.Boolean,
   afterImage: Schema.optionalKey(NonNegativeInt),
+  waitMs: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 2_000 }))),
+  interactive: Schema.optionalKey(Schema.Boolean),
   threadId: Schema.optionalKey(ThreadId),
 });
 export type DebugRead = typeof DebugRead.Type;
@@ -662,6 +840,7 @@ export const DebugSnapshot = Schema.Struct({
   image: Schema.NullOr(Schema.String.check(Schema.isMaxLength(800_000))),
   imageUnavailable: Schema.Boolean,
   imageSequence: Schema.optionalKey(NonNegativeInt),
+  imageAt: Schema.optionalKey(Schema.Number),
   frameStats: Schema.optionalKey(FrameCaptureStats),
   callFrames: Schema.Array(DebugCallFrame).check(Schema.isMaxLength(40)),
 });
@@ -711,6 +890,11 @@ export const DebugCommand = Schema.Struct({
   breakpointId: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(256))),
   state: Schema.optionalKey(Schema.Literals(["none", "uncaught", "all"])),
   diff: Schema.optionalKey(Schema.Boolean),
+  scope: Schema.optionalKey(Schema.Literals(["window", "taskpane", "focused"])),
+  depth: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 24 }))),
+  limit: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 10, maximum: 500 }))),
+  query: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(200))),
+  interactive: Schema.optionalKey(Schema.Boolean),
   threadId: Schema.optionalKey(ThreadId),
 });
 export type DebugCommand = typeof DebugCommand.Type;
@@ -777,9 +961,7 @@ export class ExternalDebugError extends Schema.TaggedError<ExternalDebugError>()
   }
 }
 
-export const ExternalSessionId = Schema.String.check(
-  Schema.isPattern(/^external:[a-f0-9-]{36}$/),
-);
+export const ExternalSessionId = Schema.String.check(Schema.isPattern(/^external:[a-f0-9-]{36}$/));
 export type ExternalSessionId = typeof ExternalSessionId.Type;
 
 export const ExternalSessionRole = Schema.Literals(["writer", "reviewer", "observer"]);
@@ -831,3 +1013,304 @@ export class ExternalSessionError extends Schema.TaggedError<ExternalSessionErro
     return this.detail;
   }
 }
+
+const wbId = TrimmedNonEmptyString.check(Schema.isMaxLength(240));
+const wbShort = Schema.String.check(Schema.isMaxLength(500));
+const wbLong = Schema.String.check(Schema.isMaxLength(4000));
+const wbFinite = Schema.Number.check(Schema.isFinite());
+
+export const WorkbookCellValue = Schema.Union([
+  Schema.String.check(Schema.isMaxLength(1000)),
+  Schema.Number,
+  Schema.Boolean,
+  Schema.Null,
+]);
+export type WorkbookCellValue = typeof WorkbookCellValue.Type;
+
+const wbCellRow = Schema.Array(WorkbookCellValue).check(Schema.isMaxLength(100));
+const wbStringRow = Schema.Array(Schema.String.check(Schema.isMaxLength(1000))).check(
+  Schema.isMaxLength(100),
+);
+
+export const WorkbookRangeData = Schema.Struct({
+  address: wbShort,
+  sheetName: Schema.optionalKey(wbShort),
+  rowCount: NonNegativeInt,
+  columnCount: NonNegativeInt,
+  totalRows: Schema.optionalKey(NonNegativeInt),
+  totalColumns: Schema.optionalKey(NonNegativeInt),
+  truncated: Schema.optionalKey(Schema.Boolean),
+  values: Schema.optionalKey(Schema.Array(wbCellRow).check(Schema.isMaxLength(500))),
+  formulas: Schema.optionalKey(Schema.Array(wbStringRow).check(Schema.isMaxLength(500))),
+  numberFormats: Schema.optionalKey(Schema.Array(wbStringRow).check(Schema.isMaxLength(500))),
+  valueTypes: Schema.optionalKey(Schema.Array(wbStringRow).check(Schema.isMaxLength(500))),
+  text: Schema.optionalKey(Schema.Array(wbStringRow).check(Schema.isMaxLength(500))),
+});
+export type WorkbookRangeData = typeof WorkbookRangeData.Type;
+
+export const WorkbookSheetInfo = Schema.Struct({
+  id: Schema.optionalKey(wbShort),
+  name: wbShort,
+  visibility: wbShort,
+  position: Schema.optionalKey(NonNegativeInt),
+  usedRangeAddress: Schema.optionalKey(Schema.NullOr(wbShort)),
+  rowCount: Schema.optionalKey(NonNegativeInt),
+  columnCount: Schema.optionalKey(NonNegativeInt),
+});
+export type WorkbookSheetInfo = typeof WorkbookSheetInfo.Type;
+
+export const WorkbookTableInfo = Schema.Struct({
+  id: Schema.optionalKey(wbShort),
+  name: wbShort,
+  sheetName: Schema.optionalKey(wbShort),
+  address: Schema.optionalKey(wbShort),
+  rowCount: Schema.optionalKey(NonNegativeInt),
+  headerCount: Schema.optionalKey(NonNegativeInt),
+  columns: Schema.optionalKey(Schema.Array(wbShort).check(Schema.isMaxLength(64))),
+});
+export type WorkbookTableInfo = typeof WorkbookTableInfo.Type;
+
+export const WorkbookNamedItemInfo = Schema.Struct({
+  name: wbShort,
+  type: Schema.optionalKey(wbShort),
+  formula: Schema.optionalKey(wbLong),
+  value: Schema.optionalKey(wbLong),
+  scope: Schema.optionalKey(wbShort),
+  sheetName: Schema.optionalKey(wbShort),
+});
+export type WorkbookNamedItemInfo = typeof WorkbookNamedItemInfo.Type;
+
+export const WorkbookSnapshotData = Schema.Struct({
+  workbookName: wbShort,
+  host: wbShort,
+  platform: wbShort,
+  version: Schema.optionalKey(wbShort),
+  excelApiVersion: Schema.optionalKey(wbShort),
+  calculationMode: Schema.optionalKey(wbShort),
+  activeSheet: wbShort,
+  sheets: Schema.Array(WorkbookSheetInfo).check(Schema.isMaxLength(100)),
+  selection: Schema.optionalKey(Schema.NullOr(WorkbookRangeData)),
+  tables: Schema.Array(WorkbookTableInfo).check(Schema.isMaxLength(100)),
+  namedItems: Schema.Array(WorkbookNamedItemInfo).check(Schema.isMaxLength(200)),
+  capturedAt: wbFinite,
+});
+export type WorkbookSnapshotData = typeof WorkbookSnapshotData.Type;
+
+export const DomSummaryElement = Schema.Struct({
+  tag: Schema.String.check(Schema.isMaxLength(64)),
+  id: Schema.optionalKey(wbShort),
+  classes: Schema.optionalKey(wbShort),
+  role: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(64))),
+  text: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(300))),
+  rect: Schema.optionalKey(
+    Schema.Struct({
+      x: Schema.Number,
+      y: Schema.Number,
+      width: Schema.Number,
+      height: Schema.Number,
+    }),
+  ),
+});
+export type DomSummaryElement = typeof DomSummaryElement.Type;
+
+export const DomSummaryData = Schema.Struct({
+  title: wbShort,
+  url: wbLong,
+  viewport: Schema.optionalKey(
+    Schema.Struct({
+      width: NonNegativeInt,
+      height: NonNegativeInt,
+    }),
+  ),
+  elementCount: NonNegativeInt,
+  elements: Schema.Array(DomSummaryElement).check(Schema.isMaxLength(150)),
+  html: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(24_000))),
+});
+export type DomSummaryData = typeof DomSummaryData.Type;
+
+export const EvalResultData = Schema.Struct({
+  resultType: Schema.String.check(Schema.isMaxLength(64)),
+  preview: Schema.String.check(Schema.isMaxLength(8000)),
+  value: Schema.optionalKey(Schema.Unknown),
+  isError: Schema.optionalKey(Schema.Boolean),
+  errorMessage: Schema.optionalKey(wbLong),
+  debugInfo: Schema.optionalKey(ProbeDebugInfo),
+  durationMs: wbFinite,
+});
+export type EvalResultData = typeof EvalResultData.Type;
+
+export const WorkbookError = Schema.Struct({
+  code: Schema.String.check(Schema.isMaxLength(80)),
+  message: wbLong,
+});
+export type WorkbookError = typeof WorkbookError.Type;
+
+export const RangeIncludeField = Schema.Literals([
+  "values",
+  "formulas",
+  "numberFormats",
+  "valueTypes",
+  "text",
+]);
+export type RangeIncludeField = typeof RangeIncludeField.Type;
+
+export const WorkbookReadRequest = Schema.Struct({
+  action: Schema.Literals(["snapshot", "readRange", "domSummary", "clients"]),
+  clientId: Schema.optionalKey(wbId),
+  previewRows: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 50 }))),
+  previewColumns: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 26 })),
+  ),
+  address: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(240))),
+  name: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(240))),
+  sheetName: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(200))),
+  include: Schema.optionalKey(Schema.Array(RangeIncludeField).check(Schema.isMaxLength(5))),
+  selector: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(200))),
+  html: Schema.optionalKey(Schema.Boolean),
+  timeoutMs: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 500, maximum: 30_000 })),
+  ),
+  threadId: Schema.optionalKey(ThreadId),
+});
+export type WorkbookReadRequest = typeof WorkbookReadRequest.Type;
+
+export const WorkbookEvalRequest = Schema.Struct({
+  action: Schema.Literals(["eval", "reload"]),
+  clientId: Schema.optionalKey(wbId),
+  code: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(16_000))),
+  mode: Schema.optionalKey(Schema.Literals(["expression", "excel"])),
+  force: Schema.optionalKey(Schema.Boolean),
+  timeoutMs: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 500, maximum: 30_000 })),
+  ),
+  threadId: Schema.optionalKey(ThreadId),
+});
+export type WorkbookEvalRequest = typeof WorkbookEvalRequest.Type;
+
+export const WorkbookRequest = Schema.Struct({
+  action: Schema.Literals(["snapshot", "readRange", "domSummary", "clients", "eval", "reload"]),
+  clientId: Schema.optionalKey(wbId),
+  previewRows: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 50 }))),
+  previewColumns: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 26 })),
+  ),
+  address: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(240))),
+  name: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(240))),
+  sheetName: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(200))),
+  include: Schema.optionalKey(Schema.Array(RangeIncludeField).check(Schema.isMaxLength(5))),
+  selector: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(200))),
+  html: Schema.optionalKey(Schema.Boolean),
+  code: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(16_000))),
+  mode: Schema.optionalKey(Schema.Literals(["expression", "excel"])),
+  force: Schema.optionalKey(Schema.Boolean),
+  timeoutMs: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 500, maximum: 30_000 })),
+  ),
+  threadId: Schema.optionalKey(ThreadId),
+});
+export type WorkbookRequest = typeof WorkbookRequest.Type;
+
+export const WorkbookResult = Schema.Struct({
+  ok: Schema.Boolean,
+  clientId: Schema.NullOr(wbId),
+  durationMs: NonNegativeInt,
+  clients: Schema.Array(ProbeClient).check(Schema.isMaxLength(20)),
+  snapshot: Schema.optionalKey(Schema.NullOr(WorkbookSnapshotData)),
+  range: Schema.optionalKey(Schema.NullOr(WorkbookRangeData)),
+  dom: Schema.optionalKey(Schema.NullOr(DomSummaryData)),
+  evalResult: Schema.optionalKey(Schema.NullOr(EvalResultData)),
+  reloaded: Schema.optionalKey(Schema.Boolean),
+  error: Schema.optionalKey(Schema.NullOr(WorkbookError)),
+});
+export type WorkbookResult = typeof WorkbookResult.Type;
+
+export const SideloadEntry = Schema.Struct({
+  fileName: wbShort,
+  path: wbLong,
+  managedByCinderdeck: Schema.Boolean,
+  stale: Schema.optionalKey(Schema.Boolean),
+  report: ManifestReport,
+});
+export type SideloadEntry = typeof SideloadEntry.Type;
+
+export const DoctorFixId = Schema.Literals([
+  "inspector.enable",
+  "inspector.disable",
+  "sideload.add",
+  "sideload.remove",
+  "cache.clear",
+]);
+export type DoctorFixId = typeof DoctorFixId.Type;
+
+export const DoctorCheck = Schema.Struct({
+  id: Schema.String.check(Schema.isMaxLength(120)),
+  title: wbShort,
+  status: Schema.Literals(["ok", "warn", "error", "unknown", "na"]),
+  summary: wbLong,
+  detail: Schema.optionalKey(wbLong),
+  fixIds: Schema.optionalKey(Schema.Array(DoctorFixId).check(Schema.isMaxLength(8))),
+  commandHint: Schema.optionalKey(wbLong),
+  settingsUrl: Schema.optionalKey(wbShort),
+});
+export type DoctorCheck = typeof DoctorCheck.Type;
+
+export const DoctorExcelInfo = Schema.Struct({
+  installed: Schema.Boolean,
+  path: Schema.NullOr(wbLong),
+  version: Schema.NullOr(wbShort),
+  build: Schema.NullOr(wbShort),
+  isAppStore: Schema.Boolean,
+  runningPids: Schema.Array(NonNegativeInt).check(Schema.isMaxLength(32)),
+  developerExtras: Schema.NullOr(Schema.Boolean),
+});
+export type DoctorExcelInfo = typeof DoctorExcelInfo.Type;
+
+export const DoctorPermissionsInfo = Schema.Struct({
+  screenRecording: Schema.NullOr(Schema.Boolean),
+  accessibility: Schema.NullOr(Schema.Boolean),
+});
+export type DoctorPermissionsInfo = typeof DoctorPermissionsInfo.Type;
+
+export const DoctorCacheInfo = Schema.Struct({
+  totalBytes: Schema.NullOr(NonNegativeInt),
+  fileCount: Schema.NullOr(NonNegativeInt),
+  accessBlocked: Schema.Boolean,
+});
+export type DoctorCacheInfo = typeof DoctorCacheInfo.Type;
+
+export const DoctorFixResult = Schema.Struct({
+  fixId: DoctorFixId,
+  ok: Schema.Boolean,
+  message: wbLong,
+  restartRequired: Schema.optionalKey(Schema.Boolean),
+  blocked: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(120))),
+  removedFiles: Schema.optionalKey(NonNegativeInt),
+  freedBytes: Schema.optionalKey(NonNegativeInt),
+  dryRun: Schema.optionalKey(Schema.Boolean),
+  entry: Schema.optionalKey(wbShort),
+});
+export type DoctorFixResult = typeof DoctorFixResult.Type;
+
+export const DoctorRequest = Schema.Struct({
+  action: Schema.Literals(["check", "fix"]),
+  projectRoot: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(4096))),
+  fixId: Schema.optionalKey(DoctorFixId),
+  manifestPath: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(4096))),
+  entry: Schema.optionalKey(wbId),
+  replace: Schema.optionalKey(Schema.Boolean),
+  dryRun: Schema.optionalKey(Schema.Boolean),
+  threadId: Schema.optionalKey(ThreadId),
+});
+export type DoctorRequest = typeof DoctorRequest.Type;
+
+export const DoctorResult = Schema.Struct({
+  checkedAt: Schema.String,
+  excel: DoctorExcelInfo,
+  permissions: DoctorPermissionsInfo,
+  sideloads: Schema.Array(SideloadEntry).check(Schema.isMaxLength(100)),
+  projectManifests: Schema.Array(ManifestReport).check(Schema.isMaxLength(20)),
+  cache: DoctorCacheInfo,
+  checks: Schema.Array(DoctorCheck).check(Schema.isMaxLength(32)),
+  fixResult: Schema.optionalKey(Schema.NullOr(DoctorFixResult)),
+});
+export type DoctorResult = typeof DoctorResult.Type;

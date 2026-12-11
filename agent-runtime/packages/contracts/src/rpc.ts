@@ -13,6 +13,8 @@ import {
   DebugSession,
   DebugSnapshot,
   DebugTarget,
+  DoctorRequest,
+  DoctorResult,
   ExcelProbeStreamEvent,
   ExcelProbeSubscribeInput,
   ExcelSessionsQuery,
@@ -21,6 +23,8 @@ import {
   MacPermissionsStatus,
   ProbeRequest,
   ProbeResult,
+  WorkbookRequest,
+  WorkbookResult,
 } from "./excel.ts";
 import {
   OrchestrationV2SearchThreadError,
@@ -824,6 +828,8 @@ export const WS_METHODS = {
   excelProbe: "excel.probe",
   excelBenchmark: "excel.benchmark",
   excelPermissions: "excel.permissions",
+  excelWorkbook: "excel.workbook",
+  excelDoctor: "excel.doctor",
   subscribeExcelSessions: "subscribeExcelSessions",
   subscribeExcelProbe: "subscribeExcelProbe",
 } as const;
@@ -2800,6 +2806,18 @@ const WsExcelPermissionsRpc = Rpc.make(WS_METHODS.excelPermissions, {
   error: Schema.Union([ExternalDebugError, EnvironmentAuthorizationError]),
 });
 
+const WsExcelWorkbookRpc = Rpc.make(WS_METHODS.excelWorkbook, {
+  payload: WorkbookRequest,
+  success: WorkbookResult,
+  error: Schema.Union([ExternalDebugError, EnvironmentAuthorizationError]),
+});
+
+const WsExcelDoctorRpc = Rpc.make(WS_METHODS.excelDoctor, {
+  payload: DoctorRequest,
+  success: DoctorResult,
+  error: Schema.Union([ExternalDebugError, EnvironmentAuthorizationError]),
+});
+
 const WsSubscribeExcelSessionsRpc = Rpc.make(WS_METHODS.subscribeExcelSessions, {
   payload: ExcelSessionsQuery,
   success: ExcelSessionStreamEvent,
@@ -3100,6 +3118,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsExcelProbeRpc,
   WsExcelBenchmarkRpc,
   WsExcelPermissionsRpc,
+  WsExcelWorkbookRpc,
+  WsExcelDoctorRpc,
   WsSubscribeExcelSessionsRpc,
   WsSubscribeExcelProbeRpc,
 ).middleware(RpcScopeAuthorization);

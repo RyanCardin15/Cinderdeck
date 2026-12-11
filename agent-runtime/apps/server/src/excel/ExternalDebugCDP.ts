@@ -148,9 +148,19 @@ export interface DebugPeer {
   close(): void;
 }
 
+export interface NativeAppInfo {
+  readonly installed: boolean;
+  readonly path: string | null;
+  readonly version: string | null;
+  readonly build: string | null;
+  readonly isAppStore: boolean;
+  readonly runningPids: readonly number[];
+}
+
 export interface DebugTransport {
   open?(bundleId: string): Promise<void>;
   permissions?(): Promise<MacPermissionsStatus>;
+  appInfo?(bundleId: string): Promise<NativeAppInfo>;
   discover(endpoint: string): Promise<CDPTarget[]>;
   connect(
     target: CDPTarget,

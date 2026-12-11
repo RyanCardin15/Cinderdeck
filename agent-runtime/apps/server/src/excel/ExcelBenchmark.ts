@@ -13,6 +13,7 @@ import * as Schema from "effect/Schema";
 import {
   BenchmarkReport as BenchmarkReportSchema,
   type BenchmarkComparison,
+  type BenchmarkExport,
   type BenchmarkListing,
   type BenchmarkReport,
   type BenchmarkSample,
@@ -22,7 +23,14 @@ import {
   type ProbeClient,
   type ProbeEvent,
 } from "@t3tools/contracts";
-import { distribution, duration, isFailure, isRequest, namedDistributions } from "./ExcelProbe.ts";
+import { diagnose } from "./ExcelDiagnostics.ts";
+import {
+  distribution,
+  duration,
+  isFailure,
+  isRequest,
+  namedDistributions,
+} from "./ExcelProbeStore.ts";
 
 export type RepaintChange = {
   readonly t: number;
@@ -54,6 +62,10 @@ export interface BenchmarkDeps {
     readonly deliveredThrough: number | null;
   };
   probeClients(): ReadonlyArray<ProbeClient>;
+  /** Resolves at the next page report or after the timeout, so a step ends without a poll delay. */
+  waitForActivity?(timeoutMs: number): Promise<void>;
+  /** Asks connected pages to send their queued events now. */
+  flush?(): Promise<void>;
   cancelled(): boolean;
   progress(iteration: number, step: string): void;
 }
@@ -72,6 +84,8 @@ export type BenchmarkPlan = {
 // Caret blinks and cursor-sized repaints would otherwise never let a step settle.
 const MIN_CHANGE_AREA = 0.0005;
 const POLL_MS = 100;
+const MIN_POLL_MS = 20;
+const FLUSH_INTERVAL_MS = 200;
 
 const intersects = (rect: ReadonlyArray<number>, region: NormalizedRegion) => {
   const [x = 0, y = 0, width = 0, height = 0] = rect;
@@ -219,9 +233,15 @@ export async function measureStep(
     calibratedMask: mask,
   });
   let since = start - 1;
+  let flushedAt = 0;
   while (true) {
     if (deps.cancelled()) throw new Error("cancelled");
-    await deps.sleep(POLL_MS);
+    if (deps.waitForActivity) {
+      const waited = deps.now();
+      await deps.waitForActivity(POLL_MS);
+      const short = MIN_POLL_MS - (deps.now() - waited);
+      if (short > 0) await deps.sleep(short);
+    } else await deps.sleep(POLL_MS);
     const now = deps.now();
     if (plan.paint && !paintIgnored) {
       const timeline = await deps.timeline(since);
@@ -253,9 +273,13 @@ export async function measureStep(
           .filter((event) => event.kind !== "jank" && event.kind !== "probe")
           .map((event) => event.end ?? event.start),
       );
+      const quiet = activity.pending === 0 && now - last >= settle;
       const delivered = activity.clients === 0 || (activity.deliveredThrough ?? 0) >= last;
-      if (activity.pending === 0 && delivered && now - last >= settle) {
-        return outcome(last, false);
+      if (quiet && delivered) return outcome(last, false);
+      // An idle page reports only every couple of seconds; ask instead of waiting for it.
+      if (quiet && deps.flush && now - flushedAt >= FLUSH_INTERVAL_MS) {
+        flushedAt = now;
+        await deps.flush();
       }
     }
     if (now - start >= timeout) return outcome(now, true);
@@ -268,10 +292,10 @@ export async function sampleStep(
   iteration: number,
   label: string,
   plan: BenchmarkPlan,
+  events: ReadonlyArray<ProbeEvent> = deps.probeEvents(outcome.start - 5, outcome.end + 5),
 ): Promise<BenchmarkSample> {
   const { start, end } = outcome;
   const paints = outcome.paints.map((change) => change.t);
-  const events = deps.probeEvents(start - 5, end + 5);
   const of = (kind: ProbeEvent["kind"]) => events.filter((event) => event.kind === kind);
   const syncs = of("sync");
   const requests = events.filter(isRequest);
@@ -402,6 +426,7 @@ export function compareReports(
   };
 }
 
+const MAX_REVIEWED_EVENTS = 20_000;
 export async function runBenchmark(
   deps: BenchmarkDeps,
   plan: BenchmarkPlan,
@@ -411,6 +436,8 @@ export async function runBenchmark(
   let current = report;
   const samples: BenchmarkSample[] = [];
   const warnings = new Set(report.warnings);
+  // Probe events of the measured steps, by sequence so an event is counted once.
+  const reviewed = new Map<number, ProbeEvent>();
   const finish = (patch: Partial<BenchmarkReport>) => {
     const labels = [...new Set(plan.steps.map((step) => step.label))];
     current = {
@@ -425,6 +452,15 @@ export async function runBenchmark(
       ),
       samples: samples.slice(-2000),
       warnings: [...warnings].slice(0, 50),
+      diagnostics: reviewed.size
+        ? diagnose([...reviewed.values()].toSorted((a, b) => a.sequence - b.sequence))
+        : null,
+      spec: {
+        setup: [...plan.setup],
+        steps: [...plan.steps],
+        settleMs: plan.settleMs,
+        timeoutMs: plan.timeoutMs,
+      },
     };
     update(current);
     return current;
@@ -461,7 +497,17 @@ export async function runBenchmark(
           );
         }
         if (!measured) continue;
-        const sample = await sampleStep(deps, outcome, iteration - plan.warmup, step.label, plan);
+        const events = deps.probeEvents(outcome.start - 5, outcome.end + 5);
+        const sample = await sampleStep(
+          deps,
+          outcome,
+          iteration - plan.warmup,
+          step.label,
+          plan,
+          events,
+        );
+        for (const event of events)
+          if (reviewed.size < MAX_REVIEWED_EVENTS) reviewed.set(event.sequence, event);
         if (
           !sample.syncs &&
           !sample.requests &&
@@ -503,9 +549,190 @@ export const listing = (report: BenchmarkReport): BenchmarkListing => ({
   regressions: report.comparison?.steps.filter((step) => step.verdict === "regression").length ?? 0,
   improvements:
     report.comparison?.steps.filter((step) => step.verdict === "improvement").length ?? 0,
+  ...(report.tags?.length ? { tags: report.tags } : {}),
 });
 
+const MAX_EXPORT_CHARS = 240_000;
+// A spreadsheet treats a cell that starts with one of these as a formula.
+const csvCell = (value: string | number | boolean | null | undefined) => {
+  if (value === null || value === undefined) return "";
+  if (typeof value !== "string") return String(value);
+  const guarded = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+  return /[",\r\n]/.test(guarded) ? `"${guarded.replaceAll('"', '""')}"` : guarded;
+};
+const tableCell = (value: string | number | null | undefined) =>
+  String(value ?? "-")
+    .replaceAll("|", "\\|")
+    .replace(/\s*[\r\n]+\s*/g, " ");
+function csvExport(report: BenchmarkReport): string {
+  const rows: (string | number | boolean | null | undefined)[][] = report.samples.length
+    ? [
+        [
+          "iteration",
+          "step",
+          "start",
+          "duration_ms",
+          "timed_out",
+          "first_paint_ms",
+          "last_paint_ms",
+          "runs",
+          "syncs",
+          "sync_time_ms",
+          "sync_failures",
+          "requests",
+          "request_time_ms",
+          "request_failures",
+          "resources",
+          "transfer_bytes",
+          "errors",
+          "jank_max_ms",
+          "cpu_average",
+          "cpu_peak",
+          "memory_peak",
+          "memory_delta",
+        ],
+        ...report.samples.map((sample) => [
+          sample.iteration,
+          sample.label,
+          new Date(sample.start).toISOString(),
+          sample.duration,
+          sample.timedOut,
+          sample.firstPaint,
+          sample.lastPaint,
+          sample.runs,
+          sample.syncs,
+          sample.syncTime,
+          sample.syncFailures,
+          sample.requests,
+          sample.requestTime,
+          sample.requestFailures,
+          sample.resources,
+          sample.transferBytes,
+          sample.errors,
+          sample.jankMax,
+          sample.cpuAverage,
+          sample.cpuPeak,
+          sample.memoryPeak,
+          sample.memoryDelta,
+        ]),
+      ]
+    : [
+        [
+          "step",
+          "samples",
+          "timed_out",
+          "duration_p50_ms",
+          "duration_p95_ms",
+          "duration_p99_ms",
+          "duration_mean_ms",
+          "first_paint_p50_ms",
+          "syncs_p50",
+          "sync_time_p50_ms",
+          "requests_p50",
+          "request_time_p50_ms",
+          "memory_delta_p50",
+          "errors",
+        ],
+        ...report.steps.map((step) => [
+          step.label,
+          step.samples,
+          step.timedOut,
+          step.duration.p50,
+          step.duration.p95,
+          step.duration.p99,
+          step.duration.mean,
+          step.firstPaint?.p50,
+          step.syncs.p50,
+          step.syncTime.p50,
+          step.requests.p50,
+          step.requestTime.p50,
+          step.memoryDelta?.p50,
+          step.errors,
+        ]),
+      ];
+  let text = "";
+  for (const row of rows) {
+    const line = `${row.map(csvCell).join(",")}\r\n`;
+    if (text.length + line.length > MAX_EXPORT_CHARS) break;
+    text += line;
+  }
+  return text;
+}
+function markdownExport(report: BenchmarkReport): string {
+  const lines = [
+    `# ${tableCell(report.name)}`,
+    "",
+    `- State: ${report.state}${report.error ? ` (${tableCell(report.error)})` : ""}`,
+    `- Created: ${new Date(report.createdAt).toISOString()}`,
+    `- Target: ${tableCell([report.target.app, report.target.title].filter(Boolean).join(" · "))}`,
+    `- Iterations: ${report.iterations} measured, ${report.warmup} warm-up`,
+    ...(report.tags?.length ? [`- Tags: ${report.tags.map(tableCell).join(", ")}`] : []),
+    "",
+    "## Steps",
+    "",
+    "| Step | Samples | p50 ms | p95 ms | p99 ms | First paint p50 | Syncs p50 | Sync ms p50 | Request ms p50 | Timed out |",
+    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ...report.steps.map(
+      (step) =>
+        `| ${[step.label, step.samples, step.duration.p50, step.duration.p95, step.duration.p99, step.firstPaint?.p50, step.syncs.p50, step.syncTime.p50, step.requestTime.p50, step.timedOut].map(tableCell).join(" | ")} |`,
+    ),
+  ];
+  if (report.comparison)
+    lines.push(
+      "",
+      `## Compared with ${tableCell(report.comparison.baselineName)}`,
+      "",
+      "| Step | Baseline p50 ms | Current p50 ms | Change | Verdict |",
+      "| --- | ---: | ---: | ---: | --- |",
+      ...report.comparison.steps.map(
+        (step) =>
+          `| ${[step.label, step.baselineP50, step.currentP50, `${step.deltaP50Percent}%`, step.verdict].map(tableCell).join(" | ")} |`,
+      ),
+    );
+  if (report.diagnostics)
+    lines.push(
+      "",
+      "## Office.js review",
+      "",
+      `${report.diagnostics.score === null ? "Not enough round trips to score." : `Batching score ${report.diagnostics.score} (${report.diagnostics.grade}).`} ${report.diagnostics.roundTrips} round trips, ${report.diagnostics.wastedRoundTrips} avoidable (about ${report.diagnostics.estimatedSavingsMs} ms).`,
+      ...report.diagnostics.findings
+        .slice(0, 20)
+        .flatMap((finding) => [
+          `- **${tableCell(finding.title)}** (${finding.severity}, ${finding.count}×): ${tableCell(finding.detail)}`,
+          `  - ${tableCell(finding.hint)}`,
+        ]),
+    );
+  if (report.warnings.length)
+    lines.push(
+      "",
+      "## Warnings",
+      "",
+      ...report.warnings.map((warning) => `- ${tableCell(warning)}`),
+    );
+  return `${lines.join("\n")}\n`.slice(0, MAX_EXPORT_CHARS);
+}
+export function exportReport(
+  report: BenchmarkReport,
+  format: BenchmarkExport["format"],
+): BenchmarkExport {
+  if (format === "csv") return { format, text: csvExport(report) };
+  if (format === "markdown") return { format, text: markdownExport(report) };
+  // Raw samples go first when the full report does not fit.
+  const candidates = [
+    () => JSON.stringify(report, null, 2),
+    () => JSON.stringify({ ...report, samples: [] }, null, 2),
+    () => JSON.stringify({ ...report, samples: [] }),
+    () => JSON.stringify(listing(report)),
+  ];
+  for (const candidate of candidates) {
+    const text = candidate();
+    if (text.length <= MAX_EXPORT_CHARS) return { format, text };
+  }
+  return { format, text: "{}" };
+}
+
 const isReport = Schema.is(BenchmarkReportSchema);
+const REPORT_ID = /^bench-[a-z0-9-]{1,100}$/;
 
 /**
  * Reports survive restarts for baseline comparison. Only Cinderdeck-generated files in
@@ -559,19 +786,44 @@ export class BenchmarkStore {
     return [...this.reports.values()].toSorted((a, b) => b.createdAt - a.createdAt).slice(0, 100);
   }
 
+  // The most recent finished report carrying the tag: what "compare with baseline" means.
+  async tagged(tag: string): Promise<BenchmarkReport | null> {
+    return (
+      (await this.list()).find(
+        (report) => report.state === "completed" && report.tags?.includes(tag),
+      ) ?? null
+    );
+  }
+
   put(report: BenchmarkReport): void {
     this.reports.set(report.id, report);
   }
 
-  async delete(id: string): Promise<boolean> {
+  // Removes a finished report and its file. A running report is left alone.
+  async delete(id: string): Promise<"deleted" | "missing" | "running"> {
     await this.load();
-    const existed = this.reports.delete(id);
-    if (this.directory && /^bench-[a-z0-9-]+$/.test(id)) {
+    const report = REPORT_ID.test(id) ? this.reports.get(id) : undefined;
+    if (!report) return "missing";
+    if (report.state === "running") return "running";
+    this.reports.delete(id);
+    if (this.directory) {
       await NodeFSP.rm(NodePath.join(this.directory, `${id}.json`), { force: true }).catch(
         () => undefined,
       );
     }
-    return existed;
+    return "deleted";
+  }
+
+  // Adds a tag to a finished report; an empty tag clears its tags.
+  async tag(id: string, tag: string): Promise<BenchmarkReport | null> {
+    await this.load();
+    const report = this.reports.get(id);
+    if (!report || report.state === "running") return null;
+    const name = tag.trim().slice(0, 80);
+    const tags = name ? [...new Set([...(report.tags ?? []), name])].slice(-16) : [];
+    const next = { ...report, tags };
+    await this.save(next);
+    return next;
   }
 
   async save(report: BenchmarkReport): Promise<void> {
@@ -580,7 +832,7 @@ export class BenchmarkStore {
     const sorted = [...this.reports.values()].toSorted((a, b) => b.createdAt - a.createdAt);
     for (const old of sorted.slice(100)) {
       this.reports.delete(old.id);
-      if (this.directory && /^bench-[a-z0-9-]+$/.test(old.id)) {
+      if (this.directory && REPORT_ID.test(old.id)) {
         await NodeFSP.rm(NodePath.join(this.directory, `${old.id}.json`), { force: true }).catch(
           () => undefined,
         );

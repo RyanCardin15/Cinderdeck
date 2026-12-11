@@ -505,8 +505,12 @@ export const openSystemSettings = DesktopIpc.makeIpcMethod({
     const opened = yield* shell.openSystemSettings(pane);
     if (opened && environment.isPackaged) {
       const permissions = yield* MacPermissions.MacPermissions;
-      const isGranted = yield* safariPermissionCheck;
-      yield* permissions.showHelper(pane, owner, isGranted);
+      if (pane === "full-disk-access") {
+        const isGranted = yield* safariPermissionCheck;
+        yield* permissions.showHelper(pane, owner, isGranted);
+      } else if (pane === "screen-recording" || pane === "accessibility") {
+        yield* permissions.showHelper(pane, owner);
+      }
     }
     return opened;
   }),
@@ -689,11 +693,20 @@ export const checkSystemPermission = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.CHECK_SYSTEM_PERMISSION_CHANNEL,
   payload: SystemSettingsPaneSchema,
   result: Schema.Boolean,
-  handler: Effect.fn("desktop.ipc.window.checkSystemPermission")(function* () {
+  handler: Effect.fn("desktop.ipc.window.checkSystemPermission")(function* (pane) {
     const environment = yield* DesktopEnvironment.DesktopEnvironment;
     if (environment.platform !== "darwin") return false;
-    const check = yield* safariPermissionCheck;
-    return yield* Effect.promise(check);
+    if (pane === "screen-recording") {
+      return Electron.systemPreferences.getMediaAccessStatus("screen") === "granted";
+    }
+    if (pane === "accessibility") {
+      return Electron.systemPreferences.isTrustedAccessibilityClient(false);
+    }
+    if (pane === "full-disk-access") {
+      const check = yield* safariPermissionCheck;
+      return yield* Effect.promise(check);
+    }
+    return false;
   }),
 });
 

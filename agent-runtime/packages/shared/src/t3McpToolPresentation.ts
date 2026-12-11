@@ -395,6 +395,21 @@ const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
     "device",
     "device",
   ),
+  cinderdeck_excel_workbook: tool(
+    ["Inspect", "Inspecting", "Inspected", "Excel workbook"],
+    "device",
+    "device",
+  ),
+  cinderdeck_excel_eval: tool(
+    ["Evaluate in", "Evaluating in", "Evaluated in", "Excel taskpane"],
+    "device",
+    "device",
+  ),
+  cinderdeck_excel_doctor: tool(
+    ["Diagnose", "Diagnosing", "Diagnosed", "Excel environment"],
+    "device",
+    "device",
+  ),
   computer_status: tool(
     ["Check", "Checking", "Checked", "computer access"],
     "computer",

@@ -4760,6 +4760,14 @@ export const layerWsRpc = (
           Effect.flatMap(requireExternalDebug, (service) =>
             service.benchmark(excelActor(input.threadId), input),
           ),
+        [WS_METHODS.excelWorkbook]: (input) =>
+          Effect.flatMap(requireExternalDebug, (service) =>
+            service.workbook(excelActor(input.threadId), input),
+          ),
+        [WS_METHODS.excelDoctor]: (input) =>
+          Effect.flatMap(requireExternalDebug, (service) =>
+            service.doctor(excelActor(input.threadId), input),
+          ),
         [WS_METHODS.excelPermissions]: (_input) =>
           Effect.flatMap(requireExternalDebug, (service) => service.permissions()),
         [WS_METHODS.subscribeExcelSessions]: (input) =>

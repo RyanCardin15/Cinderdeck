@@ -10,11 +10,16 @@ import {
   DebugSession,
   DebugSnapshot,
   DebugTarget,
+  DoctorRequest,
+  DoctorResult,
   ExternalDebugError,
   MacPermissionsStatus,
   OrchestratorMcpFailure,
   ProbeRequest,
   ProbeResult,
+  WorkbookEvalRequest,
+  WorkbookReadRequest,
+  WorkbookResult,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
@@ -108,7 +113,7 @@ const ExcelAttachTool = Tool.make("cinderdeck_excel_attach", {
 
 export const ExcelReadTool = Tool.make("cinderdeck_excel_read", {
   description:
-    "Read the current JPEG screenshot, recent events, frame stats, and debugger call frames from an attached Excel/external window session.",
+    "Read the current JPEG screenshot, recent events, frame stats, and debugger call frames from an attached Excel/external window session. Pass imageSequence back as afterImage to get the picture only when it changed, and waitMs (up to 2000) to hold the read until a new frame, event, or disconnect instead of polling.",
   parameters: DebugRead,
   success: DebugSnapshot,
   failure: ExcelToolFailure,
@@ -123,7 +128,7 @@ export const ExcelReadTool = Tool.make("cinderdeck_excel_read", {
 
 const ExcelCommandTool = Tool.make("cinderdeck_excel_command", {
   description:
-    "Run a native window action (click, press, type, key, scroll, drag, move, focus, snapshot, pauseCapture, resumeCapture, metrics, permissions) or CDP debugger command on an attached session.",
+    "Run a native window action (click, press, type, key, scroll, drag, move, focus, snapshot, pauseCapture, resumeCapture, metrics, permissions) or CDP debugger command on an attached session. snapshot returns an accessibility outline with [eN] refs; narrow it with ref (a subtree), scope (window, taskpane, focused), depth, limit, query (text match) or interactive (controls only), or pass diff for changes since the last outline.",
   parameters: DebugCommand,
   success: DebugCommandResult,
   failure: ExcelToolFailure,
@@ -153,7 +158,7 @@ const ExcelDetachTool = Tool.make("cinderdeck_excel_detach", {
 
 const ExcelProbeTool = Tool.make("cinderdeck_excel_probe", {
   description:
-    "Manage the development-only Excel add-in telemetry probe (status, arm, disarm, read, reset, setup) for Office.js syncs, network requests, jank, and performance.measure marks.",
+    "Structured telemetry from inside an Office add-in under development, alongside the Excel window tools. setup with an absolute projectRoot inspects the add-in project (webpack, Vite, Next.js, Parcel, esbuild or static HTML; entries; manifest validation) and returns previewed marker-delimited patches plus snippets; applySetup and removeSetup write or cleanly revert those patches (all, or the given patchIds) and refuse a file whose sha256 in expect no longer matches. The probe is served by Cinderdeck, inert without it and absent from production builds; after editing, restart the dev server and reload the add-in. arm starts collecting for this thread and waits up to waitForClientMs for the page to connect; status reports connected pages and a summary (Excel.run and context.sync round trips, fetch/XHR, resources, performance.measure timings, console errors, main-thread stalls); diagnose (or include: ['diagnostics'] on any action) reviews Office.js batching (sync-in-loop, empty-sync, slow-sync, unbatched-runs, per-cell-access, load-all, failed-sync) with a score and grade; read pages events after the returned cursor, filtered by kinds, and with waitMs holds an empty read open until an event arrives; reset clears; disarm stops. Times are epoch ms comparable with window input and repaints. URLs lose their queries and tokens are redacted; request bodies, headers and cookies are never read. Output may contain app data.",
   parameters: ProbeRequest,
   success: ProbeResult,
   failure: ExcelToolFailure,
@@ -168,7 +173,7 @@ const ExcelProbeTool = Tool.make("cinderdeck_excel_probe", {
 
 const ExcelBenchmarkTool = Tool.make("cinderdeck_excel_benchmark", {
   description:
-    "Start, inspect, list, cancel, or delete multi-iteration Excel performance benchmarks with ScreenCaptureKit paint timing, Office.js probe metrics, p50/p95/p99 stats, and saved baseline diffing.",
+    "Benchmark scripted interactions with an attached Excel window (sessionId from cinderdeck_excel_attach). start runs warmup + iterations of optional unmeasured setup steps, then measured steps (click, press, type, key, drag, scroll, move, focus, wait; same fields as cinderdeck_excel_command, prefer snapshot refs). Each step lasts from input dispatch until repaints, probe activity and outstanding Office.js/network work have been quiet for settleMs (default 600), until a named probe mark/measure (until), or timeoutMs. Per step it reports duration, first repaint, Excel.run/context.sync counts and time, requests, downloaded bytes, measures, errors, longest main-thread stall, CPU, and memory peak and delta as p50/p95/p99 distributions, plus an Office.js batching review of the measured steps. region limits repaint detection to part of the window. Arms the probe automatically; without a connected probe only repaint and process metrics are available. Runs asynchronously: start returns a running report (waitMs waits up to 55 s), get polls by runId, cancel stops, list shows saved reports, tag labels a finished report (an empty tag clears its tags), delete removes one, export returns it as json, markdown or csv. Pass tag on start to label the run, and baselineId or baselineTag (the newest completed report with that tag) to compare and flag regressions and improvements. Each report keeps its spec (setup, steps, settleMs, timeoutMs) so it can be re-run. Input to the window is reserved for the run. Native input changes the live workbook; use a test document.",
   parameters: BenchmarkRequest,
   success: BenchmarkResult,
   failure: ExcelToolFailure,
@@ -181,6 +186,51 @@ const ExcelBenchmarkTool = Tool.make("cinderdeck_excel_benchmark", {
   .annotate(Tool.OpenWorld, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+const ExcelWorkbookTool = Tool.make("cinderdeck_excel_workbook", {
+  description:
+    "Read live Excel workbook state and task pane DOM from the running add-in over the loopback Cinderdeck probe (Standalone and Mac App Store Excel alike, no Web Inspector, and the probe need not be armed). clients lists connected add-in pages that accept commands. snapshot reads the workbook name, sheets, active sheet, a preview of the selection's values and formulas, tables, named items, calculation mode and Office/ExcelApi version. readRange reads an A1 address (optionally with sheetName) or a named item: values, formulas, numberFormats, valueTypes or text per include, clipped to previewRows/previewColumns and at most 5,000 cells. domSummary describes the task pane's elements and text, optionally under a selector and with sanitized html. Pass clientId when more than one page is connected. Requires the probe hook in the add-in (cinderdeck_excel_probe setup). Output may contain workbook data.",
+  parameters: WorkbookReadRequest,
+  success: WorkbookResult,
+  failure: ExcelToolFailure,
+  dependencies,
+})
+  .annotate(Tool.Title, "Read Excel workbook")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+const ExcelEvalTool = Tool.make("cinderdeck_excel_eval", {
+  description:
+    "Run development JavaScript inside the live add-in page, or reload its task pane, over the loopback probe command channel. eval with mode 'excel' runs code as the body of Excel.run(async (context) => { ... }); mode 'expression' evaluates an async JavaScript expression. The JSON-serializable result is returned redacted and capped. reload refreshes the task pane and refuses while Office.js work is pending unless force is true. Only loopback pages are driven, and cookies, storage and tokens are not read. This can change the live workbook: stay within the user's task and use a test workbook.",
+  parameters: WorkbookEvalRequest,
+  success: WorkbookResult,
+  failure: ExcelToolFailure,
+  dependencies,
+})
+  .annotate(Tool.Title, "Run code in Excel add-in")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, true)
+  .annotate(Tool.Idempotent, false)
+  .annotate(Tool.OpenWorld, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+const ExcelDoctorTool = Tool.make("cinderdeck_excel_doctor", {
+  description:
+    "Diagnose and fix Mac Excel add-in development setup. check inspects the Excel install (Standalone or Mac App Store), the OfficeWebAddinDeveloperExtras setting behind Web Inspector, Screen Recording and Accessibility permissions, manifests sideloaded in Excel's wef folder, the manifests under projectRoot (XML and JSON validation, dev-server reachability), add-in cache size, office-addin-dev-certs, and the probe. fix applies one explicit fix by fixId: inspector.enable, inspector.disable, sideload.add (an XML manifest by manifestPath, or the only one under projectRoot; replace overwrites a manifest with the same add-in id that Cinderdeck did not add), sideload.remove (with entry; only manifests Cinderdeck sideloaded), or cache.clear (refused while Excel is running). dryRun reports what a fix would do without changing anything.",
+  parameters: DoctorRequest,
+  success: DoctorResult,
+  failure: ExcelToolFailure,
+  dependencies,
+})
+  .annotate(Tool.Title, "Check Excel add-in setup")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 export const ExcelStandardToolkit = Toolkit.make(
   ExcelWindowTool,
   ExcelOpenTool,
@@ -189,6 +239,9 @@ export const ExcelStandardToolkit = Toolkit.make(
   ExcelDetachTool,
   ExcelProbeTool,
   ExcelBenchmarkTool,
+  ExcelWorkbookTool,
+  ExcelEvalTool,
+  ExcelDoctorTool,
 );
 
 export const ExcelReadToolkit = Toolkit.make(ExcelReadTool);
@@ -202,4 +255,7 @@ export const ExcelToolkit = Toolkit.make(
   ExcelDetachTool,
   ExcelProbeTool,
   ExcelBenchmarkTool,
+  ExcelWorkbookTool,
+  ExcelEvalTool,
+  ExcelDoctorTool,
 );

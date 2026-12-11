@@ -2,8 +2,8 @@
 // @effect-diagnostics globalTimers:off
 // @effect-diagnostics globalTimersInEffect:off
 // @effect-diagnostics preferSchemaOverJson:off
-// Native macOS window boundary: bounded JSONL with the bundled ScreenCaptureKit helper.
-// Per-call timeouts are isolated so a slow AX call never tears down the broker or other sessions.
+// Native macOS window boundary: bounded JSON lines, and binary frames, with the bundled
+// ScreenCaptureKit helper. A call that times out fails alone; other sessions keep running.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
@@ -19,6 +19,7 @@ import {
   type DebugPeer,
   type DebugTransport,
 } from "./ExternalDebugCDP.ts";
+import { HelperStream } from "./ExternalDebugFrames.ts";
 
 function helperFailure(value: unknown, detail?: string): ExternalDebugError {
   switch (value) {
@@ -77,6 +78,17 @@ type Link = {
   readonly disconnected: () => void;
 };
 
+// The part of a spawned helper the broker uses.
+export interface MacHelperProcess {
+  readonly stdin: {
+    write(data: string, callback?: (error?: Error | null) => void): unknown;
+    end(): unknown;
+  };
+  readonly stdout: { on(event: "data", listener: (chunk: Buffer) => void): unknown };
+  once(event: "error" | "exit", listener: () => void): unknown;
+  kill(): unknown;
+}
+
 export interface MacBroker {
   readonly ready: Promise<void>;
   readonly call: DebugPeer["call"];
@@ -87,10 +99,7 @@ export interface MacBroker {
 }
 
 export interface MacBrokerSpawnOptions {
-  readonly spawn?: (
-    command: string,
-    args: ReadonlyArray<string>,
-  ) => Pick<NodeChildProcess.ChildProcessWithoutNullStreams, "stdin" | "stdout" | "once" | "kill">;
+  readonly spawn?: (command: string, args: ReadonlyArray<string>) => MacHelperProcess;
   readonly helperPath?: () => string;
   readonly callTimeouts?: Readonly<Record<string, number>>;
   readonly defaultTimeoutMs?: number;
@@ -98,25 +107,39 @@ export interface MacBrokerSpawnOptions {
   readonly idleTimeoutMs?: number;
 }
 
+type Request = {
+  readonly resolve: (value: Record<string, unknown>) => void;
+  readonly reject: (error: ExternalDebugError) => void;
+  readonly timer: ReturnType<typeof setTimeout>;
+  // The window whose frame this call reads; null for every other call.
+  readonly frame: string | null;
+};
+
+// Office cold launch waits for its first window; snapshots have their own 3 s budget
+// plus per-element AX messaging timeouts.
 const DEFAULT_CALL_TIMEOUTS: Readonly<Record<string, number>> = {
   "Native.open": 45_000,
   "Native.snapshot": 15_000,
   "Native.benchmark": 15_000,
+  "Native.appInfo": 3_000,
+  "Native.permissions": 3_000,
 };
-const MAX_STDOUT_BUFFER_BYTES = 2_000_000;
+const MAX_CONTROL_CALLS = 16;
+const FRAME_GRACE_MS = 4_000;
+const FRAME_TIMEOUTS_BEFORE_RESTART = 2;
 
 let sharedBroker: MacBroker | undefined;
 
+// One long-lived helper owns discovery and all streams: exiting a separate discovery
+// process can interrupt existing ScreenCaptureKit clients.
 export function createMacBroker(
   options: MacBrokerSpawnOptions = {},
   onStopped?: (instance: MacBroker) => void,
 ): MacBroker {
   const path = (options.helperPath ?? macHelperPath)();
-  const child = options.spawn
+  const child: MacHelperProcess = options.spawn
     ? options.spawn(path, ["--serve"])
-    : NodeChildProcess.spawn(path, ["--serve"], {
-        stdio: ["pipe", "pipe", "ignore"],
-      });
+    : NodeChildProcess.spawn(path, ["--serve"], { stdio: ["pipe", "pipe", "ignore"] });
 
   const timeouts = { ...DEFAULT_CALL_TIMEOUTS, ...options.callTimeouts };
   const defaultTimeoutMs = options.defaultTimeoutMs ?? 10_000;
@@ -125,17 +148,14 @@ export function createMacBroker(
 
   let sequence = 0;
   let closed = false;
-  let buffer = "";
+  let frameTimeouts = 0;
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   const links = new Map<string, Link>();
-  const pending = new Map<
-    number,
-    {
-      readonly resolve: (value: Record<string, unknown>) => void;
-      readonly reject: (error: ExternalDebugError) => void;
-      readonly timer: ReturnType<typeof setTimeout>;
-    }
-  >();
+  // Control and input calls share one budget. Frame reads have their own, one per window,
+  // so a viewer streaming frames can never starve input.
+  const pending = new Map<number, Request>();
+  const frames = new Map<string, number>();
+  const stream = new HelperStream();
 
   let readyResolve: () => void = () => {};
   let readyReject: (error: ExternalDebugError) => void = () => {};
@@ -143,6 +163,15 @@ export function createMacBroker(
     readyResolve = resolve;
     readyReject = reject;
   });
+
+  const settle = (id: number) => {
+    const request = pending.get(id);
+    if (!request) return undefined;
+    clearTimeout(request.timer);
+    pending.delete(id);
+    if (request.frame !== null && frames.get(request.frame) === id) frames.delete(request.frame);
+    return request;
+  };
 
   const stop = (reason: ExternalDebugError = externalDebugFailure("disconnected")) => {
     if (closed) return;
@@ -152,20 +181,16 @@ export function createMacBroker(
     try {
       child.stdin.end();
     } catch {
-      /* ignore */
+      /* the pipe is already gone */
     }
     try {
       // Only this captured helper process is terminated, never a discovered host app.
       child.kill();
     } catch {
-      /* ignore */
+      /* the process already exited */
     }
     readyReject(reason);
-    for (const request of pending.values()) {
-      clearTimeout(request.timer);
-      request.reject(reason);
-    }
-    pending.clear();
+    for (const id of pending.keys()) settle(id)?.reject(reason);
     for (const link of links.values()) link.disconnected();
     links.clear();
   };
@@ -178,79 +203,69 @@ export function createMacBroker(
     }
   };
 
-  const instance: MacBroker = {
-    ready,
-    links,
-    idle,
-    isClosed: () => closed,
-    stop,
-    call: (method, params = {}) => {
-      if (closed) return Promise.reject(externalDebugFailure("disconnected"));
-      if (pending.size >= 16) return Promise.reject(externalDebugFailure("busy"));
-      if (idleTimer) clearTimeout(idleTimer);
-      const id = ++sequence;
-      return new Promise((resolve, reject) => {
-        const timeoutMs = timeouts[method] ?? defaultTimeoutMs;
-        // Isolate per-call timeouts: reject ONLY this timed-out request so other active
-        // sessions on the broker stay alive.
-        const timer = setTimeout(() => {
-          if (!pending.delete(id)) return;
-          reject(externalDebugFailure("timeout", `Native helper call ${method} timed out.`));
-          idle();
-        }, timeoutMs);
-        timer.unref();
-        pending.set(id, { resolve, reject, timer });
-        child.stdin.write(JSON.stringify({ id, method, params }) + "\n", (error) => {
-          if (error) stop(externalDebugFailure("disconnected"));
-        });
+  const call: DebugPeer["call"] = (method, params = {}) => {
+    if (closed) return Promise.reject(externalDebugFailure("disconnected"));
+    const frame = method === "Native.frame" ? string(params.targetId) : null;
+    if (frame !== null ? frames.has(frame) : pending.size - frames.size >= MAX_CONTROL_CALLS)
+      return Promise.reject(externalDebugFailure("busy"));
+    if (idleTimer) clearTimeout(idleTimer);
+    const id = ++sequence;
+    return new Promise((resolve, reject) => {
+      const timeoutMs =
+        frame !== null
+          ? Math.max(0, number(params.waitMs)) + FRAME_GRACE_MS
+          : (timeouts[method] ?? defaultTimeoutMs);
+      const timer = setTimeout(() => {
+        const timeout = externalDebugFailure("timeout", `Native helper call ${method} timed out.`);
+        settle(id)?.reject(timeout);
+        // Only a helper that stops answering frame reads altogether is restarted.
+        if (frame !== null && ++frameTimeouts >= FRAME_TIMEOUTS_BEFORE_RESTART)
+          return stop(timeout);
+        idle();
+      }, timeoutMs);
+      timer.unref();
+      pending.set(id, { resolve, reject, timer, frame });
+      if (frame !== null) frames.set(frame, id);
+      child.stdin.write(JSON.stringify({ id, method, params }) + "\n", (error) => {
+        if (error) stop(externalDebugFailure("disconnected"));
       });
-    },
+    });
+  };
+
+  const instance: MacBroker = { ready, links, idle, isClosed: () => closed, stop, call };
+
+  const receive = (message: Record<string, unknown>) => {
+    if (message.ready) readyResolve();
+    else if (message.method === "Native.disconnected") {
+      const params = record(message.params);
+      const targetId = string(params.targetId);
+      const link = links.get(targetId);
+      links.delete(targetId);
+      link?.event("Native.disconnected", params);
+      link?.disconnected();
+      void call("Native.detach", { targetId }).catch(() => {});
+    } else if (typeof message.id === "number") {
+      // A reply to a call that already timed out is dropped here.
+      const request = settle(message.id);
+      if (!request) return;
+      if (request.frame !== null) frameTimeouts = 0;
+      if (message.error)
+        request.reject(helperFailure(message.error, string(message.detail) || undefined));
+      else request.resolve(record(message.result));
+      idle();
+    } else if (message.error)
+      stop(helperFailure(message.error, string(message.detail) || undefined));
   };
 
   child.once("error", () => stop(externalDebugFailure("native_unavailable")));
   child.once("exit", () => stop(externalDebugFailure("disconnected")));
-  child.stdout.setEncoding("utf8");
-  child.stdout.on("data", (chunk: string) => {
-    buffer += chunk;
-    if (buffer.length > MAX_STDOUT_BUFFER_BYTES) {
-      stop(externalDebugFailure("too_large"));
-      return;
-    }
-    let newline: number;
-    while ((newline = buffer.indexOf("\n")) >= 0) {
-      const line = buffer.slice(0, newline);
-      buffer = buffer.slice(newline + 1);
-      if (!line.trim()) continue;
-      try {
-        const message = record(JSON.parse(line));
-        if (message.ready) {
-          readyResolve();
-        } else if (message.method === "Native.disconnected") {
-          const params = record(message.params);
-          const targetId = string(params.targetId);
-          const link = links.get(targetId);
-          links.delete(targetId);
-          link?.event("Native.disconnected", params);
-          link?.disconnected();
-          void instance.call("Native.detach", { targetId }).catch(() => {});
-        } else if (typeof message.id === "number") {
-          const request = pending.get(message.id);
-          if (!request) continue;
-          clearTimeout(request.timer);
-          pending.delete(message.id);
-          if (message.error) {
-            const detail = string(message.detail) || undefined;
-            request.reject(helperFailure(message.error, detail));
-          } else {
-            request.resolve(record(message.result));
-          }
-          idle();
-        } else if (message.error) {
-          stop(helperFailure(message.error, string(message.detail) || undefined));
-        }
-      } catch {
-        stop(externalDebugFailure("disconnected"));
-      }
+  child.stdout.on("data", (chunk: Buffer | string) => {
+    for (const output of stream.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk)) {
+      if (closed) return;
+      if (output.kind === "message") receive(output.message);
+      else if (output.kind === "invalid") stop(externalDebugFailure("disconnected"));
+      // Only a frame can be that large, and its reply cannot be matched to a call.
+      else for (const id of frames.values()) settle(id)?.reject(externalDebugFailure("too_large"));
     }
   });
 
@@ -298,12 +313,74 @@ export async function macPermissions(): Promise<MacPermissionsStatus> {
   }
 }
 
+const text = (value: unknown, limit: number) =>
+  typeof value === "string" && value ? redactDebugText(value, limit) : null;
+
+// Attaches one window through a broker. Calls made on the returned peer are scoped to it.
+export async function connectMacWindow(
+  connection: MacBroker,
+  targetId: string,
+  event: Link["event"],
+  disconnected: () => void,
+): Promise<DebugPeer> {
+  if (!/^mac:\d+:\d+$/.test(targetId))
+    throw externalDebugFailure(
+      "invalid_command",
+      `Invalid Mac target id: ${targetId.slice(0, 80)}`,
+    );
+  if (connection.links.has(targetId))
+    throw externalDebugFailure("busy", `Window ${targetId} is already attached.`);
+  let closed = false;
+  const notify = () => {
+    if (!closed) {
+      closed = true;
+      disconnected();
+    }
+  };
+  connection.links.set(targetId, { event, disconnected: notify });
+  try {
+    await connection.call("Native.attach", { targetId });
+  } catch (cause) {
+    connection.links.delete(targetId);
+    connection.idle();
+    throw cause;
+  }
+  return {
+    call: (method, params = {}) =>
+      closed
+        ? Promise.reject(externalDebugFailure("disconnected"))
+        : connection.call(method, { ...params, targetId }),
+    close: () => {
+      if (closed) return;
+      notify();
+      connection.links.delete(targetId);
+      void connection
+        .call("Native.detach", { targetId })
+        .catch(() => {})
+        .finally(connection.idle);
+    },
+  };
+}
+
 export const macWindowTransport: DebugTransport = {
   open: async (bundleId) => {
     const connection = await getBroker();
     await connection.call("Native.open", { bundleId });
   },
   permissions: macPermissions,
+  appInfo: async (bundleId) => {
+    const value = await (await getBroker()).call("Native.appInfo", { bundleId });
+    return {
+      installed: value.installed === true,
+      path: text(value.path, 4000),
+      version: text(value.version, 200),
+      build: text(value.build, 200),
+      isAppStore: value.isAppStore === true,
+      runningPids: array(value.runningPids)
+        .filter((pid): pid is number => Number.isInteger(pid) && number(pid) > 0)
+        .slice(0, 32),
+    };
+  },
   discover: async () => {
     const connection = await getBroker();
     const value = await connection.call("Native.list");
@@ -333,44 +410,6 @@ export const macWindowTransport: DebugTransport = {
         ];
       });
   },
-  connect: async (target, event, disconnected) => {
-    if (!/^mac:\d+:\d+$/.test(target.id)) {
-      throw externalDebugFailure("invalid_command", `Invalid Mac target id: ${target.id}`);
-    }
-    const connection = await getBroker();
-    if (connection.links.has(target.id)) {
-      throw externalDebugFailure("busy", `Window ${target.id} is already attached.`);
-    }
-    let closed = false;
-    const notify = () => {
-      if (!closed) {
-        closed = true;
-        disconnected();
-      }
-    };
-    const link: Link = { event, disconnected: notify };
-    connection.links.set(target.id, link);
-    try {
-      await connection.call("Native.attach", { targetId: target.id });
-    } catch (cause) {
-      connection.links.delete(target.id);
-      connection.idle();
-      throw cause;
-    }
-    return {
-      call: (method, params = {}) =>
-        closed
-          ? Promise.reject(externalDebugFailure("disconnected"))
-          : connection.call(method, { ...params, targetId: target.id }),
-      close: () => {
-        if (closed) return;
-        notify();
-        connection.links.delete(target.id);
-        void connection
-          .call("Native.detach", { targetId: target.id })
-          .catch(() => {})
-          .finally(connection.idle);
-      },
-    };
-  },
+  connect: async (target, event, disconnected) =>
+    connectMacWindow(await getBroker(), target.id, event, disconnected),
 };

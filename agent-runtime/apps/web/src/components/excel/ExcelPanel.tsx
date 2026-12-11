@@ -9,6 +9,7 @@ import {
   type ExternalAppProfile,
   type MacPermissionsStatus,
   type ScopedThreadRef,
+  type SystemSettingsPane,
 } from "@t3tools/contracts";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import {
@@ -16,16 +17,25 @@ import {
   AlertTriangle,
   AppWindow,
   Bug,
-  Check,
   Columns2,
-  Copy,
+  ExternalLink,
   FileSpreadsheet,
+  Layers,
   Plug,
   RefreshCw,
   ShieldAlert,
+  Stethoscope,
+  Table2,
+  Terminal,
   Wrench,
 } from "lucide-react";
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import {
+  type MouseEvent as ReactMouseEvent,
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+} from "react";
 
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "~/components/ui/alert";
 import { Badge } from "~/components/ui/badge";
@@ -52,24 +62,32 @@ import { Switch } from "~/components/ui/switch";
 import type { DraftId } from "~/composerDraftStore";
 import { useClientSettings } from "~/hooks/useSettings";
 import { m } from "~/i18n/messages";
+import { observeResize } from "~/lib/observeResize";
 import { cn } from "~/lib/utils";
+import { readLocalApi } from "~/localApi";
 import { excelEnvironment, useExcelSessionsStream } from "~/state/excel";
 import { useAtomCommand } from "~/state/use-atom-command";
 
+import { ExcelConsolePanel } from "./ExcelConsolePanel";
+import { ExcelDoctorSheet } from "./ExcelDoctorSheet";
 import {
   classifyExcelTarget,
   EXCEL_BUNDLE_ID,
   type ExcelPanelTab,
-  MAC_ACCESSIBILITY_URL,
   MAC_LOCAL_ENDPOINT,
-  MAC_SCREEN_RECORDING_URL,
   partitionExcelSessions,
   pickUnambiguousInspector,
 } from "./excelHelpers";
 import { ExcelPerformanceDashboard } from "./ExcelPerformanceDashboard";
 import { ExcelProbeSetupWizard } from "./ExcelProbeSetupWizard";
+import { ExcelQuickStrip } from "./ExcelQuickStrip";
 import { selectThreadExcelUiState, useExcelSessionStore } from "./excelSessionStore";
+import studioStyles from "./excelStudio.module.css";
+import { ExcelTelemetryPanel } from "./ExcelTelemetryPanel";
 import { ExcelWindowViewport } from "./ExcelWindowViewport";
+import { ExcelWorkbookPanel } from "./ExcelWorkbookPanel";
+import { selectExcelStudioThread, useExcelStudioStore } from "./useExcelStudioStore";
+import { useSyncExcelProbeStream } from "./useSyncExcelProbeStream";
 
 interface PendingConflictState {
   readonly target: DebugTarget;
@@ -101,10 +119,13 @@ export function ExcelPanel(props: ExcelPanelProps) {
   const setInspectorSessionId = useExcelSessionStore((state) => state.setInspectorSessionId);
   const setZoomMode = useExcelSessionStore((state) => state.setZoomMode);
 
+  const studio = useExcelStudioStore((state) => selectExcelStudioThread(state, threadRef));
+
   const activeProfile: ExternalAppProfile =
     enabledProfiles.find((profile) => profile.id === uiState.selectedProfileId) ??
     enabledProfiles[0] ??
     EXCEL_EXTERNAL_APP;
+  const isExcelProfile = activeProfile.id === EXCEL_EXTERNAL_APP.id;
 
   const {
     sessions,
@@ -119,6 +140,7 @@ export function ExcelPanel(props: ExcelPanelProps) {
   const detachCmd = useAtomCommand(excelEnvironment.detach, { reportFailure: false });
   const commandCmd = useAtomCommand(excelEnvironment.command, { reportFailure: false });
   const permissionsCmd = useAtomCommand(excelEnvironment.permissions, { reportFailure: false });
+  const doctorCmd = useAtomCommand(excelEnvironment.doctor, { reportFailure: false });
 
   const [polledPermissions, setPolledPermissions] = useState<MacPermissionsStatus | null>(null);
   const [checkingPermissions, setCheckingPermissions] = useState(false);
@@ -129,44 +151,14 @@ export function ExcelPanel(props: ExcelPanelProps) {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [pendingConflict, setPendingConflict] = useState<PendingConflictState | null>(null);
   const [resolvingConflict, setResolvingConflict] = useState(false);
-  const [copiedPermissionUrl, setCopiedPermissionUrl] = useState<string | null>(null);
+  const [splitRatio, setSplitRatio] = useState(0.6);
+  const [isWideSplit, setIsWideSplit] = useState(true);
+  const [splitEl, setSplitEl] = useState<HTMLDivElement | null>(null);
+
+  const workbookImageRef = useRef<string | null>(null);
+  const doctorFetchedRef = useRef(false);
 
   const permissions = streamPermissions ?? polledPermissions;
-
-  const invokePermissionsCheck = useEffectEvent(
-    (environmentId: ScopedThreadRef["environmentId"], signal?: AbortSignal) =>
-      permissionsCmd(
-        {
-          environmentId,
-          input: {},
-        },
-        signal ? { signal } : undefined,
-      ),
-  );
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- checks macOS permissions on initial mount if the stream has not delivered them yet
-  useEffect(() => {
-    if (streamPermissions !== null) return;
-    const controller = new AbortController();
-    void invokePermissionsCheck(threadRef.environmentId, controller.signal).then((result) => {
-      if (controller.signal.aborted) return;
-      setCheckingPermissions(false);
-      if (result._tag === "Success") {
-        setPolledPermissions(result.value);
-      }
-    });
-    return () => controller.abort();
-  }, [threadRef.environmentId, streamPermissions]);
-
-  const handleRecheckPermissions = () => {
-    setCheckingPermissions(true);
-    void invokePermissionsCheck(threadRef.environmentId).then((result) => {
-      setCheckingPermissions(false);
-      if (result._tag === "Success") {
-        setPolledPermissions(result.value);
-      }
-    });
-  };
 
   const connectedSessions = sessions.filter((session) => session.state === "connected");
   const { workbooks, inspectors, others } = partitionExcelSessions(
@@ -193,7 +185,97 @@ export function ExcelPanel(props: ExcelPanelProps) {
     activeTab = activeWorkbook ? "window" : activeInspector ? "inspector" : "window";
   }
 
-  // Auto-pause capture when hidden, unmounted, or viewing Performance / Probe Setup.
+  // Strictly lazy WebSocket push probe subscription: NEVER active on initial Window mount!
+  const probeTabActive =
+    activeTab === "console" || activeTab === "telemetry" || activeTab === "performance";
+  useSyncExcelProbeStream(
+    threadRef,
+    visible && isExcelProfile && (probeTabActive || studio.probeActivated),
+    activeTab !== "console",
+  );
+
+  // Track responsive split orientation (>= 720px side-by-side, < 720px stacked).
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks split container width to switch between horizontal and vertical layout
+  useEffect(() => {
+    if (!splitEl) return;
+    return observeResize(splitEl, (entries) => {
+      const width = entries[0]?.contentRect.width ?? 0;
+      setIsWideSplit(width >= 720);
+    });
+  }, [splitEl]);
+
+  const invokePermissionsCheck = useEffectEvent(
+    (environmentId: ScopedThreadRef["environmentId"], signal?: AbortSignal) =>
+      permissionsCmd(
+        {
+          environmentId,
+          input: {},
+        },
+        signal ? { signal } : undefined,
+      ),
+  );
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- checks macOS permissions on initial mount if the stream has not delivered them yet
+  useEffect(() => {
+    if (streamPermissions !== null) return;
+    const controller = new AbortController();
+    void invokePermissionsCheck(threadRef.environmentId, controller.signal).then((result) => {
+      if (controller.signal.aborted) return;
+      setCheckingPermissions(false);
+      if (result._tag === "Success") {
+        setPolledPermissions(result.value);
+      }
+    });
+    return () => controller.abort();
+  }, [threadRef.environmentId, streamPermissions]);
+
+  // Passive Doctor check on disconnected Excel state (StrictMode-safe cleanup, zero excelProbe calls).
+  const invokePassiveDoctor = useEffectEvent((root: string | undefined, signal: AbortSignal) =>
+    doctorCmd(
+      {
+        environmentId: threadRef.environmentId,
+        input: {
+          action: "check",
+          ...(root ? { projectRoot: root } : {}),
+          threadId: threadRef.threadId,
+        },
+      },
+      { signal },
+    ),
+  );
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- runs one passive Doctor environment check on the disconnected Excel connect card
+  useEffect(() => {
+    if (!isExcelProfile || !visible || activeWorkbook !== null || studio.doctor !== null) {
+      return;
+    }
+    if (doctorFetchedRef.current) return;
+    doctorFetchedRef.current = true;
+    const controller = new AbortController();
+    void invokePassiveDoctor(workspaceRoot, controller.signal).then((result) => {
+      if (!controller.signal.aborted && result._tag === "Success") {
+        useExcelStudioStore.getState().setDoctorResult(threadRef, result.value);
+      }
+    });
+    return () => {
+      controller.abort();
+      if (!selectExcelStudioThread(useExcelStudioStore.getState(), threadRef).doctor) {
+        doctorFetchedRef.current = false;
+      }
+    };
+  }, [isExcelProfile, visible, activeWorkbook, studio.doctor, threadRef, workspaceRoot]);
+
+  const handleRecheckPermissions = () => {
+    setCheckingPermissions(true);
+    void invokePermissionsCheck(threadRef.environmentId).then((result) => {
+      setCheckingPermissions(false);
+      if (result._tag === "Success") {
+        setPolledPermissions(result.value);
+      }
+    });
+  };
+
+  // Auto-pause capture when hidden, unmounted, or viewing non-window tabs.
   const pauseStateBySessionRef = useRef<Map<string, boolean>>(new Map());
   const connectedSessionIdsRef = useRef<ReadonlyArray<string>>([]);
 
@@ -267,6 +349,41 @@ export function ExcelPanel(props: ExcelPanelProps) {
       pauseAllOnUnmount(environmentId, threadId);
     };
   }, [threadRef.environmentId, threadRef.threadId]);
+
+  const handleSelectTab = (tab: ExcelPanelTab) => {
+    setActiveTab(threadRef, tab);
+    if (tab === "console" || tab === "telemetry" || tab === "performance") {
+      useExcelStudioStore.getState().activateProbe(threadRef);
+    }
+    if (tab === "console") {
+      useExcelStudioStore.getState().clearUnreadErrors(threadRef);
+    }
+  };
+
+  const openDoctor = () => {
+    useExcelStudioStore.getState().setDoctorOpen(threadRef, true);
+  };
+
+  const startSplitDrag = (event: ReactMouseEvent<HTMLDivElement>) => {
+    if (!splitEl) return;
+    event.preventDefault();
+    const rect = splitEl.getBoundingClientRect();
+    const horizontal = isWideSplit;
+
+    const onMove = (moveEvent: MouseEvent) => {
+      const size = horizontal ? rect.width : rect.height;
+      if (size <= 0) return;
+      const offset = horizontal ? moveEvent.clientX - rect.left : moveEvent.clientY - rect.top;
+      const next = Math.max(0.2, Math.min(0.8, offset / size));
+      setSplitRatio(next);
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
 
   const attachTarget = async (
     target: DebugTarget,
@@ -360,8 +477,7 @@ export function ExcelPanel(props: ExcelPanelProps) {
       (target) => classifyExcelTarget(target, activeProfile) === "workbook",
     );
 
-    // If Excel is closed and this is the Excel profile, launch Excel and wait for its workbook window.
-    if (workbookTargets.length === 0 && activeProfile.id === EXCEL_EXTERNAL_APP.id) {
+    if (workbookTargets.length === 0 && isExcelProfile) {
       setStatusMessage(gt`Launching Microsoft Excel...`);
       const openResult = await openAppCmd({
         environmentId: threadRef.environmentId,
@@ -448,17 +564,18 @@ export function ExcelPanel(props: ExcelPanelProps) {
     }
   };
 
-  const openSystemPreference = (url: string) => {
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(url).catch(() => undefined);
-      setCopiedPermissionUrl(url);
-      window.setTimeout(() => {
-        setCopiedPermissionUrl((current) => (current === url ? null : current));
-      }, 2000);
+  const openSystemSettingsPane = (pane: SystemSettingsPane) => {
+    setErrorMessage(null);
+    const localApi = readLocalApi();
+    if (!localApi) {
+      setErrorMessage(gt`Open macOS System Settings -> Privacy & Security on your Mac.`);
+      return;
     }
-    if (typeof window !== "undefined") {
-      window.open(url, "_blank", "noopener,noreferrer");
-    }
+    void localApi.shell.openSystemSettings(pane).catch(() => {
+      setErrorMessage(
+        gt`Couldn't open System Settings automatically. Open System Settings -> Privacy & Security on your Mac.`,
+      );
+    });
   };
 
   const filteredDiscoveredTargets = uiState.showAllMacWindows
@@ -468,6 +585,10 @@ export function ExcelPanel(props: ExcelPanelProps) {
   const hasPermissionIssue =
     permissions !== null &&
     (!permissions.helperAvailable || !permissions.screenRecording || !permissions.accessibility);
+
+  const hasTelemetryIssue = Boolean(
+    studio.diagnostics?.findings.some((f) => f.severity === "error" || f.severity === "warning"),
+  );
 
   const tabs: Array<{
     readonly id: ExcelPanelTab;
@@ -479,6 +600,13 @@ export function ExcelPanel(props: ExcelPanelProps) {
     ...(activeWorkbook && activeInspector
       ? [{ id: "split" as const, label: msg("Split"), icon: Columns2 }]
       : []),
+    ...(isExcelProfile
+      ? [
+          { id: "workbook" as const, label: msg("Workbook"), icon: Table2 },
+          { id: "console" as const, label: msg("Console"), icon: Terminal },
+          { id: "telemetry" as const, label: msg("Office & Net"), icon: Layers },
+        ]
+      : []),
     { id: "performance", label: msg("Performance"), icon: Activity },
     { id: "setup", label: msg("Probe Setup"), icon: Wrench },
   ];
@@ -486,6 +614,20 @@ export function ExcelPanel(props: ExcelPanelProps) {
   const inspectorViewportLabel = activeInspector
     ? gt`Inspector · ${{ title: activeInspector.target.title }}`
     : undefined;
+
+  const workbookQuickStrip =
+    isExcelProfile && activeWorkbook ? (
+      <ExcelQuickStrip
+        threadRef={threadRef}
+        composerDraftTarget={composerDraftTarget}
+        sessionId={activeWorkbook.sessionId}
+        latestImageRef={workbookImageRef}
+        onOpenDoctor={openDoctor}
+      />
+    ) : undefined;
+
+  const primarySplitBasis = `${Math.round(splitRatio * 1000) / 10}%`;
+  const secondarySplitBasis = `${Math.round((1 - splitRatio) * 1000) / 10}%`;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-background text-foreground">
@@ -526,7 +668,7 @@ export function ExcelPanel(props: ExcelPanelProps) {
           <div
             role="tablist"
             aria-label={gt`Excel panel views`}
-            className="inline-flex items-center rounded-md border border-border bg-muted/40 p-0.5"
+            className="inline-flex flex-wrap items-center rounded-md border border-border bg-muted/40 p-0.5"
           >
             {tabs.map((tab) => {
               const Icon = tab.icon;
@@ -537,7 +679,7 @@ export function ExcelPanel(props: ExcelPanelProps) {
                   role="tab"
                   type="button"
                   aria-selected={isActive}
-                  onClick={() => setActiveTab(threadRef, tab.id)}
+                  onClick={() => handleSelectTab(tab.id)}
                   className={cn(
                     "inline-flex cursor-pointer items-center gap-1 rounded-sm px-2 py-0.5 text-xs font-medium transition-colors",
                     isActive
@@ -547,10 +689,33 @@ export function ExcelPanel(props: ExcelPanelProps) {
                 >
                   <Icon className="size-3" />
                   <span>{resolve(tab.label)}</span>
+                  {tab.id === "console" && studio.unreadErrors > 0 ? (
+                    <Badge variant="error" size="sm">
+                      {studio.unreadErrors > 99 ? "99+" : studio.unreadErrors}
+                    </Badge>
+                  ) : null}
+                  {tab.id === "telemetry" && hasTelemetryIssue ? (
+                    <span className="size-1.5 rounded-full bg-warning" aria-hidden />
+                  ) : null}
+                  {tab.id === "performance" && studio.status?.armed ? (
+                    <span className="size-1.5 rounded-full bg-success" aria-hidden />
+                  ) : null}
                 </button>
               );
             })}
           </div>
+
+          {isExcelProfile ? (
+            <Button
+              size="xs"
+              variant="ghost"
+              aria-label={gt`Excel Setup Doctor`}
+              onClick={openDoctor}
+            >
+              <Stethoscope className="size-3" />
+              <T>Doctor</T>
+            </Button>
+          ) : null}
 
           <Button
             size="xs"
@@ -578,8 +743,7 @@ export function ExcelPanel(props: ExcelPanelProps) {
                 <p>
                   {permissions.helperError ? (
                     <T>
-                      Native Mac capture helper is unavailable:{" "}
-                      <Var>{permissions.helperError}</Var>
+                      Native Mac capture helper is unavailable: <Var>{permissions.helperError}</Var>
                     </T>
                   ) : (
                     <T>Native Mac capture helper is unavailable.</T>
@@ -608,13 +772,9 @@ export function ExcelPanel(props: ExcelPanelProps) {
                   <Button
                     size="micro"
                     variant="warning-outline"
-                    onClick={() => openSystemPreference(MAC_SCREEN_RECORDING_URL)}
+                    onClick={() => openSystemSettingsPane("screen-recording")}
                   >
-                    {copiedPermissionUrl === MAC_SCREEN_RECORDING_URL ? (
-                      <Check className="size-3" />
-                    ) : (
-                      <Copy className="size-3" />
-                    )}
+                    <ExternalLink className="size-3" />
                     <T>Open Screen Recording Settings</T>
                   </Button>
                 ) : null}
@@ -622,13 +782,9 @@ export function ExcelPanel(props: ExcelPanelProps) {
                   <Button
                     size="micro"
                     variant="warning-outline"
-                    onClick={() => openSystemPreference(MAC_ACCESSIBILITY_URL)}
+                    onClick={() => openSystemSettingsPane("accessibility")}
                   >
-                    {copiedPermissionUrl === MAC_ACCESSIBILITY_URL ? (
-                      <Check className="size-3" />
-                    ) : (
-                      <Copy className="size-3" />
-                    )}
+                    <ExternalLink className="size-3" />
                     <T>Open Accessibility Settings</T>
                   </Button>
                 ) : null}
@@ -663,10 +819,34 @@ export function ExcelPanel(props: ExcelPanelProps) {
       ) : null}
 
       {/* Main view area */}
-      {activeTab === "performance" ? (
+      {activeTab === "workbook" ? (
+        <ExcelWorkbookPanel
+          threadRef={threadRef}
+          composerDraftTarget={composerDraftTarget}
+          visible={visible && activeTab === "workbook"}
+          onOpenDoctor={openDoctor}
+        />
+      ) : activeTab === "console" ? (
+        <ExcelConsolePanel
+          threadRef={threadRef}
+          composerDraftTarget={composerDraftTarget}
+          visible={visible && activeTab === "console"}
+          onOpenDoctor={openDoctor}
+        />
+      ) : activeTab === "telemetry" ? (
+        <ExcelTelemetryPanel
+          threadRef={threadRef}
+          composerDraftTarget={composerDraftTarget}
+          visible={visible && activeTab === "telemetry"}
+          onOpenDoctor={openDoctor}
+        />
+      ) : activeTab === "performance" ? (
         <ExcelPerformanceDashboard
           threadRef={threadRef}
+          composerDraftTarget={composerDraftTarget}
           visible={visible && activeTab === "performance"}
+          sessionId={activeWorkbook?.sessionId}
+          workspaceRoot={workspaceRoot}
           onOpenSetup={() => setActiveTab(threadRef, "setup")}
         />
       ) : activeTab === "setup" ? (
@@ -674,11 +854,18 @@ export function ExcelPanel(props: ExcelPanelProps) {
           threadRef={threadRef}
           composerDraftTarget={composerDraftTarget}
           workspaceRoot={workspaceRoot}
-          onSetupComplete={() => setActiveTab(threadRef, "performance")}
+          onSetupComplete={() => handleSelectTab("performance")}
         />
       ) : activeTab === "split" && activeWorkbook && activeInspector ? (
-        <div className="grid min-h-0 flex-1 grid-cols-1 divide-y divide-border lg:grid-cols-2 lg:divide-x lg:divide-y-0">
-          <div className="flex min-h-0 flex-col">
+        <div
+          ref={setSplitEl}
+          className={studioStyles.splitContainer}
+          data-orientation={isWideSplit ? "horizontal" : "vertical"}
+        >
+          <div
+            className={studioStyles.splitPane}
+            style={{ flex: `0 0 calc(${primarySplitBasis} - 3px)` }}
+          >
             <ExcelWindowViewport
               key={activeWorkbook.sessionId}
               threadRef={threadRef}
@@ -688,10 +875,39 @@ export function ExcelPanel(props: ExcelPanelProps) {
               zoomMode={uiState.zoomMode}
               onZoomModeChange={(mode) => setZoomMode(threadRef, mode)}
               onDetach={(id) => void handleDetach(id)}
+              latestImageRef={workbookImageRef}
+              quickActions={workbookQuickStrip}
               compact
             />
           </div>
-          <div className="flex min-h-0 flex-col">
+          <div
+            role="separator"
+            aria-orientation={isWideSplit ? "vertical" : "horizontal"}
+            aria-label={gt`Resize split view`}
+            aria-valuenow={Math.round(splitRatio * 100)}
+            aria-valuemin={20}
+            aria-valuemax={80}
+            tabIndex={0}
+            className={studioStyles.splitDivider}
+            onMouseDown={startSplitDrag}
+            onDoubleClick={() => setSplitRatio(0.6)}
+            onKeyDown={(event) => {
+              if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+                event.preventDefault();
+                setSplitRatio((r) => Math.max(0.2, Number((r - 0.05).toFixed(2))));
+              } else if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+                event.preventDefault();
+                setSplitRatio((r) => Math.min(0.8, Number((r + 0.05).toFixed(2))));
+              } else if (event.key === "Home") {
+                event.preventDefault();
+                setSplitRatio(0.6);
+              }
+            }}
+          />
+          <div
+            className={studioStyles.splitPane}
+            style={{ flex: `0 0 calc(${secondarySplitBasis} - 3px)` }}
+          >
             <ExcelWindowViewport
               key={activeInspector.sessionId}
               threadRef={threadRef}
@@ -728,6 +944,8 @@ export function ExcelPanel(props: ExcelPanelProps) {
           zoomMode={uiState.zoomMode}
           onZoomModeChange={(mode) => setZoomMode(threadRef, mode)}
           onDetach={(id) => void handleDetach(id)}
+          latestImageRef={workbookImageRef}
+          quickActions={workbookQuickStrip}
         />
       ) : (
         /* Empty / Connect / Workbook Picker view */
@@ -746,10 +964,66 @@ export function ExcelPanel(props: ExcelPanelProps) {
                 <p className="text-xs leading-relaxed text-muted-foreground">
                   <T>
                     Mirror your workbook and undocked Web Inspector side by side, inspect live
-                    Office.js telemetry, and run repeatable performance benchmarks.
+                    workbook ranges and Office.js telemetry, and run repeatable performance
+                    benchmarks.
                   </T>
                 </p>
               </div>
+
+              {isExcelProfile && studio.doctor ? (
+                <div
+                  className="flex flex-wrap items-center justify-center gap-1.5"
+                  aria-label={gt`Excel environment health`}
+                >
+                  <Badge variant={studio.doctor.excel.installed ? "success" : "error"} size="sm">
+                    {studio.doctor.excel.version ? (
+                      <T>
+                        Excel <Var>{studio.doctor.excel.version}</Var>
+                      </T>
+                    ) : studio.doctor.excel.installed ? (
+                      <T>Excel OK</T>
+                    ) : (
+                      <T>Excel Missing</T>
+                    )}
+                  </Badge>
+                  <Badge
+                    variant={
+                      studio.doctor.permissions.screenRecording === true
+                        ? "success"
+                        : studio.doctor.permissions.screenRecording === false
+                          ? "error"
+                          : "secondary"
+                    }
+                    size="sm"
+                  >
+                    {studio.doctor.permissions.screenRecording === true ? (
+                      <T>Screen OK</T>
+                    ) : studio.doctor.permissions.screenRecording === false ? (
+                      <T>Screen Needed</T>
+                    ) : (
+                      <T>Screen ?</T>
+                    )}
+                  </Badge>
+                  <Badge
+                    variant={studio.doctor.excel.developerExtras ? "success" : "warning"}
+                    size="sm"
+                  >
+                    {studio.doctor.excel.developerExtras ? (
+                      <T>Inspector On</T>
+                    ) : (
+                      <T>Inspector Off</T>
+                    )}
+                  </Badge>
+                  {studio.doctor.sideloads.length > 0 ? (
+                    <Badge variant="success" size="sm">
+                      <T>
+                        <Var>{studio.doctor.sideloads.length}</Var> sideload(s)
+                      </T>
+                    </Badge>
+                  ) : null}
+                </div>
+              ) : null}
+
               <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                 <Button
                   size="sm"
@@ -776,6 +1050,12 @@ export function ExcelPanel(props: ExcelPanelProps) {
                 >
                   <T>Pick Window</T>
                 </Button>
+                {isExcelProfile ? (
+                  <Button size="sm" variant="outline" onClick={openDoctor}>
+                    <Stethoscope className="size-3.5" />
+                    <T>Run Setup Doctor</T>
+                  </Button>
+                ) : null}
               </div>
             </div>
 
@@ -878,6 +1158,17 @@ export function ExcelPanel(props: ExcelPanelProps) {
         </div>
       )}
 
+      {/* Excel Setup & Doctor Dialog */}
+      {isExcelProfile ? (
+        <ExcelDoctorSheet
+          open={studio.doctorOpen}
+          onOpenChange={(isOpen) => useExcelStudioStore.getState().setDoctorOpen(threadRef, isOpen)}
+          threadRef={threadRef}
+          composerDraftTarget={composerDraftTarget}
+          workspaceRoot={workspaceRoot}
+        />
+      ) : null}
+
       {/* Resolve Window Conflict Modal */}
       <Dialog
         open={pendingConflict !== null}
@@ -918,9 +1209,7 @@ export function ExcelPanel(props: ExcelPanelProps) {
                 </div>
               ))}
               <p className="text-xs text-muted-foreground">
-                <T>
-                  Taking over will detach the window from the other thread and attach it here.
-                </T>
+                <T>Taking over will detach the window from the other thread and attach it here.</T>
               </p>
             </div>
           </DialogPanel>

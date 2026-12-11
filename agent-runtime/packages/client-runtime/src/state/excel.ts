@@ -46,7 +46,10 @@ export function applyExcelProbeStreamEvent(
   current: ExcelProbeStreamState | null,
   frame: ExcelProbeStreamEvent,
 ): ExcelProbeStreamState {
-  if (frame.type === "snapshot" || current === null) {
+  const prevLastSeq = current?.events.at(-1)?.sequence ?? 0;
+  const collectorReset =
+    current !== null && prevLastSeq > 0 && frame.status.nextSequence < prevLastSeq;
+  if (frame.type === "snapshot" || current === null || collectorReset) {
     const events =
       frame.events.length > MAX_EXCEL_PROBE_STREAM_EVENTS
         ? frame.events.slice(frame.events.length - MAX_EXCEL_PROBE_STREAM_EVENTS)
@@ -145,6 +148,14 @@ export function createExcelEnvironmentAtoms<R, E>(
     permissions: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:excel:permissions",
       tag: WS_METHODS.excelPermissions,
+    }),
+    workbook: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:excel:workbook",
+      tag: WS_METHODS.excelWorkbook,
+    }),
+    doctor: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:excel:doctor",
+      tag: WS_METHODS.excelDoctor,
     }),
   };
 }

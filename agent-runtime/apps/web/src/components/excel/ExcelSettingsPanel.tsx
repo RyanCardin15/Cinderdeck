@@ -5,6 +5,7 @@ import {
   resolveExternalAppProfiles,
   type ExternalAppProfile,
   type MacPermissionsStatus,
+  type SystemSettingsPane,
 } from "@t3tools/contracts";
 import { T, useGT } from "gt-react";
 import {
@@ -32,15 +33,12 @@ import {
 import { updateClientSettings, useClientSettings } from "~/hooks/useSettings";
 import { m } from "~/i18n/messages";
 import { cn } from "~/lib/utils";
+import { readLocalApi } from "~/localApi";
 import { usePrimaryEnvironmentId } from "~/state/environments";
 import { excelEnvironment } from "~/state/excel";
 import { useAtomCommand } from "~/state/use-atom-command";
 
-import {
-  EXCEL_DEV_EXTRAS_COMMAND,
-  MAC_ACCESSIBILITY_URL,
-  MAC_SCREEN_RECORDING_URL,
-} from "./excelHelpers";
+import { EXCEL_DEV_EXTRAS_COMMAND } from "./excelHelpers";
 
 function makeProfileId(name: string, existingIds: ReadonlySet<string>): string {
   const base =
@@ -89,10 +87,7 @@ export function ExcelSettingsPanel() {
     );
   };
 
-  const handleUpdateProfileField = (
-    id: string,
-    patch: Partial<Omit<ExternalAppProfile, "id">>,
-  ) => {
+  const handleUpdateProfileField = (id: string, patch: Partial<Omit<ExternalAppProfile, "id">>) => {
     persistProfiles(
       profiles.map((profile) => (profile.id === id ? { ...profile, ...patch } : profile)),
     );
@@ -171,10 +166,18 @@ export function ExcelSettingsPanel() {
     setPermissions(result.value);
   };
 
-  const openSystemPreference = (url: string) => {
-    if (typeof window !== "undefined") {
-      window.open(url, "_blank", "noopener,noreferrer");
+  const openSystemSettingsPane = (pane: SystemSettingsPane) => {
+    setPermissionError(null);
+    const localApi = readLocalApi();
+    if (!localApi) {
+      setPermissionError(gt`Open macOS System Settings -> Privacy & Security on your Mac.`);
+      return;
     }
+    void localApi.shell.openSystemSettings(pane).catch(() => {
+      setPermissionError(
+        gt`Couldn't open System Settings automatically. Open System Settings -> Privacy & Security on your Mac.`,
+      );
+    });
   };
 
   const disabledLabel = gt`disabled`;
@@ -279,7 +282,7 @@ export function ExcelSettingsPanel() {
                   <Button
                     size="micro"
                     variant="warning-outline"
-                    onClick={() => openSystemPreference(MAC_SCREEN_RECORDING_URL)}
+                    onClick={() => openSystemSettingsPane("screen-recording")}
                   >
                     <T>Screen Recording Settings</T>
                   </Button>
@@ -288,7 +291,7 @@ export function ExcelSettingsPanel() {
                   <Button
                     size="micro"
                     variant="warning-outline"
-                    onClick={() => openSystemPreference(MAC_ACCESSIBILITY_URL)}
+                    onClick={() => openSystemSettingsPane("accessibility")}
                   >
                     <T>Accessibility Settings</T>
                   </Button>

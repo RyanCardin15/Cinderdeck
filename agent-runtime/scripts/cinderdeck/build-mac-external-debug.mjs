@@ -9,7 +9,11 @@ const defaultOutput = NodePath.resolve(
   root,
   "apps/server/dist/native/cinderdeck-mac-external-debug",
 );
-const source = NodePath.resolve(root, "native/mac-external-debug/main.swift");
+const sourceDir = NodePath.resolve(root, "native/mac-external-debug");
+const sources = NodeFS.readdirSync(sourceDir, { withFileTypes: true })
+  .filter((entry) => entry.isFile() && entry.name.endsWith(".swift"))
+  .map((entry) => NodePath.join(sourceDir, entry.name))
+  .sort();
 
 function parseArgs(argv) {
   let archMode = "universal";
@@ -20,7 +24,8 @@ function parseArgs(argv) {
     const arg = argv[i];
     if (arg === "--arch") {
       const value = argv[++i];
-      if (!value) throw new Error("Missing value for --arch (expected native|universal|arm64|x86_64).");
+      if (!value)
+        throw new Error("Missing value for --arch (expected native|universal|arm64|x86_64).");
       archMode = value;
     } else if (arg.startsWith("--arch=")) {
       archMode = arg.slice("--arch=".length);
@@ -59,7 +64,7 @@ function parseArgs(argv) {
   if (archMode === "universal") {
     archs = ["arm64", "x86_64"];
   } else if (archMode === "native") {
-    const hostArch = process.arch === "arm64" ? "arm64" : "x86_64";
+    const hostArch = NodeOS.machine() === "arm64" ? "arm64" : "x86_64";
     archs = [hostArch];
   } else if (archMode === "arm64" || archMode === "x86_64") {
     archs = [archMode];
@@ -82,7 +87,7 @@ function compileSlice(arch, sliceOutput) {
       "-O",
       "-target",
       `${arch}-apple-macos14.0`,
-      source,
+      ...sources,
       "-o",
       sliceOutput,
     ];
@@ -98,8 +103,8 @@ if (NodeOS.type() !== "Darwin") {
   throw new Error("Build the Cinderdeck macOS external debug helper on macOS.");
 }
 
-if (!NodeFS.existsSync(source)) {
-  throw new Error(`Swift source not found at ${source}`);
+if (sources.length === 0) {
+  throw new Error(`Swift sources not found in ${sourceDir}`);
 }
 
 const { archs, output } = parseArgs(process.argv.slice(2));
@@ -107,7 +112,7 @@ const startedAt = Date.now();
 NodeFS.mkdirSync(NodePath.dirname(output), { recursive: true });
 
 console.log(
-  `[cinderdeck-mac-external-debug] Compiling ${NodePath.relative(root, source)} (${archs.join(" + ")}) -> ${output}`,
+  `[cinderdeck-mac-external-debug] Compiling ${sources.length} Swift files in ${NodePath.relative(root, sourceDir)} (${archs.join(" + ")}) -> ${output}`,
 );
 
 const slicePaths = archs.length > 1 ? archs.map((arch) => `${output}.${arch}`) : [output];

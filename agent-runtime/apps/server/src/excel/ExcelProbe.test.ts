@@ -1,24 +1,32 @@
 // @effect-diagnostics nodeBuiltinImport:off
 // @effect-diagnostics globalFetch:off
 // @effect-diagnostics globalFetchInEffect:off
+// @effect-diagnostics globalDate:off
+// @effect-diagnostics globalTimers:off
+// @effect-diagnostics preferSchemaOverJson:off
 import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { afterEach, describe, expect, it } from "@effect/vitest";
 import {
+  EXCEL_PROBE_CHANNEL_PATH,
+  EXCEL_PROBE_DEFAULT_PORT,
   EXCEL_PROBE_EVENTS_PATH,
   EXCEL_PROBE_HEADER,
   EXCEL_PROBE_SCRIPT_PATH,
   EXCEL_PROBE_STREAM_PATH,
+  ProbeStatus,
   type ExcelProbeStreamEvent,
 } from "@t3tools/contracts";
 import {
   ProbeHub,
   RING_BUFFER_CAPACITY,
   RingBuffer,
+  channelEligible,
   distribution,
   normalizeProbeEvent,
   summarize,
@@ -162,7 +170,7 @@ describe("ProbeHub HTTP, SSE, batching, and port fallback", () => {
         expect(scriptRes.status).toBe(200);
         const scriptText = yield* Effect.promise(() => scriptRes.text());
         expect(scriptText).toBe(EXCEL_PROBE_SCRIPT);
-        expect(scriptText).toContain("version: 2");
+        expect(scriptText).toContain("var VERSION = 2");
         expect(scriptText).toContain("longtask");
         expect(scriptText).toContain("//# sourceURL=cinderdeck-excel-probe.js");
 
@@ -207,15 +215,25 @@ describe("ProbeHub HTTP, SSE, batching, and port fallback", () => {
           }),
         );
         expect(postRes.status).toBe(200);
-        expect(yield* Effect.promise(() => postRes.json())).toEqual({ armed: true });
+        // A version-2 loopback page is also offered the command channel and its token.
+        expect(yield* Effect.promise(() => postRes.json())).toEqual({
+          armed: true,
+          channel: true,
+          token: expect.stringMatching(/^[0-9a-f]{32}$/),
+        });
 
         hub.flushBatches();
         expect(received.length).toBeGreaterThanOrEqual(2);
-        const batch = received.at(-1)!;
-        expect(batch.type).toBe("batch");
-        expect(batch.events).toHaveLength(2);
-        expect(batch.status.clients[0]?.page).toBe("https://localhost:3000/taskpane.html");
-        expect(batch.status.summary.syncs.count).toBe(1);
+        const frame = received.at(-1)!;
+        expect(frame.type).toBe("batch");
+        expect(frame.events).toHaveLength(2);
+        expect(frame.status.clients[0]?.page).toBe("https://localhost:3000/taskpane.html");
+        expect(frame.status.summary.syncs.count).toBe(1);
+        expect(frame.diagnostics).toMatchObject({ roundTrips: 1, findings: [] });
+        // Nothing changed, so the next tick sends nothing.
+        const delivered = received.length;
+        hub.flushBatches();
+        expect(received).toHaveLength(delivered);
         unsub();
       }),
   );
@@ -294,4 +312,557 @@ describe("detectProbeSetup", () => {
       await NodeFSP.rm(dir, { recursive: true, force: true });
     }
   });
+});
+
+const isProbeStatus = Schema.is(ProbeStatus);
+const client = {
+  id: "client-0001-page",
+  page: "https://localhost:3000/taskpane.html?token=secret",
+  title: "Contoso",
+  office: "Excel Mac 16.90",
+  pendingSyncs: 1,
+  pendingRequests: 0,
+  loadedAfter: 120,
+};
+const batch = (events: unknown[], extra: Record<string, unknown> = {}) => ({
+  v: 1,
+  dropped: 0,
+  client,
+  events,
+  ...extra,
+});
+type Reply = {
+  status: number;
+  body: {
+    armed?: boolean;
+    channel?: boolean;
+    token?: string;
+    reset?: boolean;
+    commands?: Array<{ id: string; name: string; args: unknown; timeoutMs: number }>;
+  };
+};
+// A plain HTTP post, so a test controls exactly which headers the listener sees.
+const post = (
+  hub: ProbeHub,
+  path: string,
+  body: unknown,
+  headers: Record<string, string> = {},
+): Promise<Reply> =>
+  new Promise((resolve, reject) => {
+    const text = JSON.stringify(body);
+    const request = NodeHttp.request(
+      {
+        host: "127.0.0.1",
+        port: hub.listeningPort,
+        path,
+        method: "POST",
+        headers: {
+          "x-cinderdeck-probe": "1",
+          "content-type": "text/plain",
+          "content-length": Buffer.byteLength(text),
+          ...headers,
+        },
+      },
+      (response) => {
+        const chunks: Buffer[] = [];
+        response.on("data", (chunk: Buffer) => chunks.push(chunk));
+        response.on("end", () => {
+          const raw = Buffer.concat(chunks).toString("utf8");
+          resolve({ status: response.statusCode ?? 0, body: raw ? JSON.parse(raw) : {} });
+        });
+      },
+    );
+    request.on("error", reject);
+    request.end(text);
+  });
+// Sends a long poll and resolves once the hub holds it: the hub notifies at each page
+// contact, before it parks the poll in the same turn.
+const park = async (hub: ProbeHub, poll: () => Promise<Reply>) => {
+  const arrived = hub.waitForIngest(30_000);
+  const reply = poll();
+  await arrived;
+  return { reply };
+};
+// A version-2 page as the listener sees it: it announces itself, receives a token, and
+// then polls the command channel.
+async function connectPage(hub: ProbeHub, id: string, info: Record<string, unknown> = {}) {
+  const page = { ...client, id, commands: true, version: 2, visible: true, ...info };
+  const hello = await post(hub, EXCEL_PROBE_EVENTS_PATH, {
+    v: 2,
+    dropped: 0,
+    client: page,
+    events: [],
+  });
+  const token = hello.body.token;
+  const poll = (extra: Record<string, unknown> = {}) =>
+    post(hub, EXCEL_PROBE_CHANNEL_PATH, {
+      v: 2,
+      token,
+      client: page,
+      waitMs: 0,
+      ...extra,
+    });
+  return { hello, token, poll };
+}
+const withHub = async (run: (hub: ProbeHub) => Promise<void>) => {
+  const hub = new ProbeHub(0);
+  try {
+    await hub.ensureListening();
+    await run(hub);
+  } finally {
+    hub.close();
+  }
+};
+
+describe("Excel add-in probe", () => {
+  it.live("collects only for armed threads and normalizes untrusted page events", () =>
+    Effect.gen(function* () {
+      const hub = new ProbeHub(EXCEL_PROBE_DEFAULT_PORT);
+      // The hub drops page times far from its own clock.
+      const now = yield* Clock.currentTimeMillis;
+      const sync = { k: "sync", t0: now - 200, t1: now - 80, c: 12, ok: true, n: "run 1" };
+      expect(hub.ingest(batch([sync]))).toEqual({ armed: false, channel: true });
+      expect(hub.status("thread-a").clients[0]).toMatchObject({
+        page: "https://localhost:3000/taskpane.html",
+        office: "Excel Mac 16.90",
+        pendingSyncs: 1,
+        connected: true,
+        commands: false,
+      });
+      hub.arm("thread-a");
+      expect(
+        hub.ingest(
+          batch([
+            sync,
+            {
+              k: "fetch",
+              t0: now - 70,
+              t1: now - 10,
+              n: "https://graph.microsoft.com/v1.0/me?access_token=secret#x",
+              x: "GET",
+              s: 401,
+              ok: false,
+            },
+            { k: "console", t: now, l: "error", x: "Failed with Bearer abc.def.ghi" },
+            { k: "measure", t0: now - 300, t1: now - 50, n: "validate" },
+            {
+              k: "resource",
+              t0: now - 900,
+              t1: now - 600,
+              n: "https://localhost:3000/taskpane.js",
+              b: 512000,
+              x: "script ttfb=20 download=280",
+            },
+            { k: "bogus", t: now },
+            { k: "sync", t: 5 },
+          ]),
+        ),
+      ).toEqual({ armed: true, channel: true });
+      const { events, cursor } = hub.read("thread-a", 0, 100);
+      expect(cursor).toBe(5);
+      expect(events.map((event) => event.kind)).toEqual([
+        "sync",
+        "fetch",
+        "console",
+        "measure",
+        "resource",
+      ]);
+      expect(events[1]).toMatchObject({
+        name: "https://graph.microsoft.com/v1.0/me",
+        status: 401,
+        ok: false,
+      });
+      expect(JSON.stringify(events)).not.toContain("secret");
+      expect(JSON.stringify(events)).not.toContain("abc.def");
+      expect(hub.read("thread-b", 0, 100)).toEqual({ events: [], cursor: 0 });
+      const status = hub.status("thread-a");
+      expect(isProbeStatus(status)).toBe(true);
+      expect(status.summary).toMatchObject({
+        syncs: { count: 1, p50: 120 },
+        requestFailures: 1,
+        errors: 1,
+        transferBytes: 512000,
+        measures: [expect.objectContaining({ name: "validate", p50: 250 })],
+      });
+      expect(hub.read("thread-a", 3, 100, ["measure"]).events.map((event) => event.kind)).toEqual([
+        "measure",
+      ]);
+      // A filtered read that matches nothing still moves the cursor past what it scanned.
+      expect(hub.read("thread-a", 0, 100, ["jank"])).toEqual({ events: [], cursor: 5 });
+      expect(() => hub.ingest({ client: { id: "x" }, events: [] })).toThrow();
+      hub.disarm("thread-a");
+      expect(hub.ingest(batch([sync]))).toEqual({ armed: false, channel: true });
+    }),
+  );
+
+  it.live("keeps what a sync queued, where it was called and why it failed, without secrets", () =>
+    Effect.gen(function* () {
+      const hub = new ProbeHub(EXCEL_PROBE_DEFAULT_PORT);
+      // The hub drops page times far from its own clock.
+      const now = yield* Clock.currentTimeMillis;
+      hub.arm("thread-a");
+      hub.ingest(
+        batch([
+          {
+            k: "sync",
+            t0: now - 90,
+            t1: now - 40,
+            ok: false,
+            r: 7,
+            st: "loadRows@https://user:pw@localhost:3000/taskpane.js?sig=secret#frag:120:18",
+            a: {
+              total: 60,
+              reads: 55,
+              writes: 5,
+              methods: 52,
+              loadAll: 1,
+              top: [{ name: "Worksheet.getCell", count: 52 }, { name: "", count: 3 }, "junk"],
+            },
+            d: {
+              code: "ItemNotFound",
+              message: "The requested resource doesn't exist. Bearer abc.def.ghi",
+              location: "Worksheet.getItem",
+              statement: 'var sheet = context.workbook.worksheets.getItem("Missing");',
+              surrounding: ["var a = 1;", 42, "sheet.load();"],
+            },
+          },
+          { k: "sync", t0: now - 30, t1: now - 20, r: -1, st: "not a call site", a: "x", d: {} },
+        ]),
+      );
+      const [failed, plain] = hub.read("thread-a", 0, 10).events;
+      expect(failed).toMatchObject({
+        run: 7,
+        site: "loadRows@https://localhost:3000/taskpane.js:120:18",
+        actions: {
+          total: 60,
+          reads: 55,
+          writes: 5,
+          methods: 52,
+          loadAll: 1,
+          top: [{ name: "Worksheet.getCell", count: 52 }],
+        },
+        debug: {
+          code: "ItemNotFound",
+          location: "Worksheet.getItem",
+          surrounding: ["var a = 1;", "sheet.load();"],
+        },
+      });
+      expect(JSON.stringify(failed)).not.toContain("abc.def");
+      expect(JSON.stringify(failed)).not.toContain("secret");
+      expect(plain).toMatchObject({ site: "not a call site" });
+      expect(plain).not.toHaveProperty("run");
+      expect(plain).not.toHaveProperty("actions");
+      expect(plain).not.toHaveProperty("debug");
+      expect(isProbeStatus(hub.status("thread-a"))).toBe(true);
+    }),
+  );
+
+  it.live("reviews an armed thread's Office.js usage and nothing for other threads", () =>
+    Effect.gen(function* () {
+      const hub = new ProbeHub(0);
+      // The hub drops page times far from its own clock.
+      const now = yield* Clock.currentTimeMillis;
+      expect(hub.diagnostics("thread-a")).toBeNull();
+      hub.arm("thread-a");
+      expect(hub.diagnostics("thread-a")).toMatchObject({
+        score: null,
+        roundTrips: 0,
+        findings: [],
+      });
+      hub.ingest(
+        batch(
+          Array.from({ length: 6 }, (_, index) => ({
+            k: "sync",
+            t0: now - 600 + index * 100,
+            t1: now - 560 + index * 100,
+            r: 1,
+            st: "fill@https://localhost:3000/taskpane.js:40:9",
+            a: { total: 1, reads: 0, writes: 1, methods: 0, loadAll: 0, top: [] },
+          })),
+        ),
+      );
+      expect(hub.diagnostics("thread-a")).toMatchObject({
+        roundTrips: 6,
+        wastedRoundTrips: 5,
+        findings: [{ rule: "sync-in-loop", count: 6, firstSequence: 1, lastSequence: 6 }],
+      });
+      expect(hub.diagnostics("thread-b")).toBeNull();
+    }),
+  );
+
+  it("serves the probe on loopback and refuses cross-site posts without its header", async () => {
+    const hub = new ProbeHub(0);
+    try {
+      await hub.ensureListening();
+      const base = `http://127.0.0.1:${hub.listeningPort}`;
+      const script = await fetch(base + EXCEL_PROBE_SCRIPT_PATH);
+      expect(script.headers.get("content-type")).toContain("javascript");
+      const source = await script.text();
+      expect(source).toContain("__cinderdeckProbe");
+      // The embedded probe must stay parseable browser JavaScript.
+      expect(() => new Function(source)).not.toThrow();
+      const body = JSON.stringify(batch([]));
+      expect((await fetch(base + EXCEL_PROBE_EVENTS_PATH, { method: "POST", body })).status).toBe(
+        403,
+      );
+      hub.arm("thread-a");
+      const accepted = await fetch(base + EXCEL_PROBE_EVENTS_PATH, {
+        method: "POST",
+        body,
+        headers: { "x-cinderdeck-probe": "1" },
+      });
+      expect(await accepted.json()).toEqual({ armed: true, channel: true });
+      expect(
+        (
+          await fetch(base + EXCEL_PROBE_EVENTS_PATH, {
+            method: "POST",
+            body: "x".repeat(600_000),
+            headers: { "x-cinderdeck-probe": "1" },
+          }).catch(() => ({ status: 413 }))
+        ).status,
+      ).toBe(413);
+      expect(hub.activity()).toMatchObject({ clients: 1, pending: 1 });
+    } finally {
+      hub.close();
+    }
+  });
+
+  it("wakes a waiting caller as soon as a page reports in", async () => {
+    const hub = new ProbeHub(0);
+    expect(await hub.waitForClient(30)).toBe(false);
+    // Far longer than the test may run: only the page's report can end this wait.
+    const waiting = hub.waitForClient(600_000);
+    hub.ingest(batch([]));
+    expect(await waiting).toBe(true);
+    // Already connected: no wait at all.
+    expect(await hub.waitForClient(600_000)).toBe(true);
+  });
+});
+
+describe("Excel add-in command channel", () => {
+  it("offers the channel only to a page that this Mac's loopback is serving", () => {
+    const headers = (extra: Record<string, string>) => ({ host: "localhost:3000", ...extra });
+    expect(channelEligible(headers({}))).toBe(true);
+    expect(channelEligible({ host: "127.0.0.1:47823" })).toBe(true);
+    expect(channelEligible({ host: "[::1]:47823" })).toBe(true);
+    expect(channelEligible(headers({ origin: "https://localhost:3000" }))).toBe(true);
+    expect(channelEligible(headers({ "sec-fetch-site": "same-origin" }))).toBe(true);
+    // A rebound DNS name reaches the listener with its own name in Host.
+    expect(channelEligible({ host: "attacker.example:47823" })).toBe(false);
+    expect(channelEligible({ host: "localhost.attacker.example" })).toBe(false);
+    expect(channelEligible({})).toBe(false);
+    expect(channelEligible(headers({ origin: "https://attacker.example" }))).toBe(false);
+    expect(channelEligible(headers({ origin: "null" }))).toBe(false);
+    expect(channelEligible(headers({ "sec-fetch-site": "cross-site" }))).toBe(false);
+    expect(channelEligible(headers({ "sec-fetch-site": "same-site" }))).toBe(false);
+  });
+
+  it("issues one token to a version-2 loopback page and resets a caller without it", () =>
+    withHub(async (hub) => {
+      const { hello, token, poll } = await connectPage(hub, "client-0002-page");
+      expect(hello.status).toBe(200);
+      expect(hello.body).toMatchObject({ armed: false, channel: true });
+      expect(token).toMatch(/^[0-9a-f]{32}$/);
+      const page = { ...client, id: "client-0002-page", commands: true, version: 2 };
+      const again = { v: 2, dropped: 0, client: page, events: [] };
+      // The same page id without the token is someone else, or a page that reloaded.
+      const stranger = await post(hub, EXCEL_PROBE_EVENTS_PATH, again);
+      expect(stranger.status).toBe(409);
+      expect(stranger.body).toMatchObject({ reset: true });
+      expect(stranger.body.token).toBeUndefined();
+      expect(
+        (await post(hub, EXCEL_PROBE_CHANNEL_PATH, { ...again, token: "0".repeat(32) })).status,
+      ).toBe(409);
+      const known = await post(hub, EXCEL_PROBE_EVENTS_PATH, { ...again, token });
+      expect(known.status).toBe(200);
+      expect(known.body.token).toBeUndefined();
+      expect((await poll()).body).toEqual({ armed: false, channel: true, commands: [] });
+    }));
+
+  it("refuses the channel to cross-site callers and gives them no token", () =>
+    withHub(async (hub) => {
+      const page = { ...client, id: "client-0003-page", commands: true, version: 2 };
+      const body = { v: 2, dropped: 0, client: page, events: [] };
+      for (const headers of [
+        { origin: "https://attacker.example" },
+        { host: "attacker.example" },
+        { "sec-fetch-site": "cross-site" },
+      ]) {
+        expect((await post(hub, EXCEL_PROBE_CHANNEL_PATH, body, headers)).status).toBe(403);
+        // Events are still accepted, as from any proxied dev server, but without a token.
+        const reported = await post(hub, EXCEL_PROBE_EVENTS_PATH, body, headers);
+        expect(reported.status).toBe(200);
+        expect(reported.body).toEqual({ armed: false, channel: false });
+      }
+      expect(hub.connectedClients()[0]).toMatchObject({ id: "client-0003-page", commands: false });
+      expect(await hub.command({ name: "ping" })).toMatchObject({
+        ok: false,
+        clientId: null,
+        error: { code: "no_client" },
+      });
+      // A first contact on the channel itself is answered at once with the token.
+      const first = await post(hub, EXCEL_PROBE_CHANNEL_PATH, {
+        ...body,
+        client: { ...page, id: "client-0004-page" },
+        waitMs: 5000,
+      });
+      expect(first.body.token).toMatch(/^[0-9a-f]{32}$/);
+    }));
+
+  it("hands commands to the page's long poll one at a time and returns its answers", () =>
+    withHub(async (hub) => {
+      const { poll } = await connectPage(hub, "client-0005-page");
+      const { reply: parked } = await park(hub, () => poll({ waitMs: 5000 }));
+      const first = hub.command({ name: "readRange", args: { address: "A1:B2" } });
+      const second = hub.command({ name: "ping" });
+      const delivered = (await parked).body.commands ?? [];
+      expect(delivered).toMatchObject([{ name: "readRange", args: { address: "A1:B2" } }]);
+      expect(delivered[0]!.timeoutMs).toBeGreaterThan(1000);
+      // The page is busy with the first command, so a poll without its result gets nothing.
+      expect((await poll()).body.commands).toEqual([]);
+      const next = await poll({
+        results: [{ id: delivered[0]!.id, ok: true, value: { values: [[1, 2]] }, ms: 4 }],
+      });
+      expect(await first).toMatchObject({
+        ok: true,
+        clientId: "client-0005-page",
+        value: { values: [[1, 2]] },
+      });
+      expect(next.body.commands).toMatchObject([{ name: "ping", args: {} }]);
+      await poll({
+        results: [
+          { id: "not-the-command", ok: true, value: "forged" },
+          {
+            id: next.body.commands![0]!.id,
+            ok: false,
+            error: { code: "ItemNotFound", message: "No such sheet. Bearer abc.def.ghi" },
+          },
+        ],
+      });
+      const failed = await second;
+      expect(failed).toMatchObject({
+        ok: false,
+        clientId: "client-0005-page",
+        error: { code: "ItemNotFound" },
+      });
+      expect(JSON.stringify(failed)).not.toContain("abc.def");
+    }));
+
+  it("tells a parked page at once when collection starts", () =>
+    withHub(async (hub) => {
+      const { poll } = await connectPage(hub, "client-0006-page");
+      const { reply: parked } = await park(hub, () => poll({ waitMs: 5000 }));
+      hub.arm("thread-a");
+      // Queued after arming: it would ride on the parked poll had arming not answered it.
+      const later = hub.command({ name: "ping", timeoutMs: 100 });
+      expect((await parked).body).toEqual({ armed: true, channel: true, commands: [] });
+      expect(await later).toMatchObject({ ok: false, error: { code: "timeout" } });
+    }));
+
+  it("chooses the visible page, and asks which one when several could answer", () =>
+    withHub(async (hub) => {
+      expect(await hub.command({ name: "ping" })).toMatchObject({
+        ok: false,
+        clientId: null,
+        durationMs: 0,
+        error: { code: "no_client" },
+      });
+      const shown = await connectPage(hub, "client-0007-shown");
+      const hidden = await connectPage(hub, "client-0008-hidden", { visible: false });
+      await shown.poll();
+      await hidden.poll();
+      const toShown = hub.command({ name: "ping", timeoutMs: 2000 });
+      expect((await shown.poll()).body.commands).toMatchObject([{ name: "ping" }]);
+      const toHidden = hub.command({
+        clientId: "client-0008-hidden",
+        name: "domSummary",
+        timeoutMs: 2000,
+      });
+      expect((await hidden.poll()).body.commands).toMatchObject([{ name: "domSummary" }]);
+      expect(await hub.command({ clientId: "client-9999-gone", name: "ping" })).toMatchObject({
+        ok: false,
+        error: { code: "no_client" },
+      });
+      const other = await connectPage(hub, "client-0009-shown");
+      await other.poll();
+      expect(await hub.command({ name: "ping" })).toMatchObject({
+        ok: false,
+        clientId: null,
+        error: { code: "ambiguous_client" },
+      });
+      // Closing the listener answers what was still waiting instead of leaving it hanging.
+      hub.close();
+      expect(await toShown).toMatchObject({ ok: false, error: { code: "no_client" } });
+      expect(await toHidden).toMatchObject({ ok: false, error: { code: "no_client" } });
+    }));
+
+  it("times out a page that never answers and bounds what may wait for it", () =>
+    withHub(async (hub) => {
+      const { poll } = await connectPage(hub, "client-0010-page");
+      await poll();
+      const waiting = Array.from({ length: 8 }, () =>
+        hub.command({ name: "ping", timeoutMs: 150 }),
+      );
+      expect(await hub.command({ name: "ping" })).toMatchObject({
+        ok: false,
+        clientId: "client-0010-page",
+        error: { code: "busy" },
+      });
+      const outcomes = await Promise.all(waiting);
+      expect(outcomes.map((outcome) => (outcome.ok ? "ok" : outcome.error.code))).toEqual(
+        Array.from({ length: 8 }, () => "timeout"),
+      );
+      // A timed-out command frees its place.
+      const retry = hub.command({ name: "ping", timeoutMs: 2000 });
+      const delivered = await poll();
+      expect(delivered.body.commands).toMatchObject([{ name: "ping" }]);
+      await poll({ results: [{ id: delivered.body.commands![0]!.id, ok: true, value: "pong" }] });
+      expect(await retry).toMatchObject({ ok: true, value: "pong" });
+    }));
+
+  it("prefers the sole parked page after a reload and retires pages that answered reload", () =>
+    withHub(async (hub) => {
+      const ghost = await connectPage(hub, "client-0011-ghost");
+      await ghost.poll();
+      const fresh = await connectPage(hub, "client-0012-fresh");
+      // Fresh page parks a long-poll while the ghost client is no longer parked.
+      const { reply: parked } = await park(hub, () => fresh.poll({ waitMs: 2000 }));
+      const cmd = hub.command({ name: "ping", timeoutMs: 2000 });
+      const delivered = await parked;
+      expect(delivered.body.commands).toMatchObject([{ name: "ping" }]);
+      await fresh.poll({
+        results: [{ id: delivered.body.commands![0]!.id, ok: true, value: "pong" }],
+      });
+      expect(await cmd).toMatchObject({ ok: true, clientId: "client-0012-fresh", value: "pong" });
+
+      // Answering a reload command retires that page immediately instead of lingering 25 s.
+      const { reply: reloadParked } = await park(hub, () => fresh.poll({ waitMs: 2000 }));
+      const reloadCmd = hub.command({
+        clientId: "client-0012-fresh",
+        name: "reload",
+        timeoutMs: 2000,
+      });
+      const reloadDelivered = await reloadParked;
+      await fresh.poll({
+        results: [
+          { id: reloadDelivered.body.commands![0]!.id, ok: true, value: { reloading: true } },
+        ],
+        waitMs: 0,
+      });
+      expect(await reloadCmd).toMatchObject({ ok: true, clientId: "client-0012-fresh" });
+      expect(
+        await hub.command({ clientId: "client-0012-fresh", name: "ping", timeoutMs: 500 }),
+      ).toMatchObject({ ok: false, error: { code: "no_client" } });
+    }));
+
+  it("refuses the command channel when X-Forwarded-For reports a non-loopback client", () =>
+    withHub(async (hub) => {
+      const response = await post(
+        hub,
+        EXCEL_PROBE_CHANNEL_PATH,
+        { client: { id: "client-0013-remote", page: "/taskpane.html" }, waitMs: 0 },
+        { "x-forwarded-for": "203.0.113.42, 127.0.0.1" },
+      );
+      expect(response.status).toBe(403);
+    }));
 });

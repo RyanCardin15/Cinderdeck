@@ -3,10 +3,17 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { describe, expect, it } from "vite-plus/test";
-import type { BenchmarkReport, BenchmarkStep, ProbeEvent } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
+import {
+  BenchmarkReport as BenchmarkReportSchema,
+  type BenchmarkReport,
+  type BenchmarkStep,
+  type ProbeEvent,
+} from "@t3tools/contracts";
 import {
   BenchmarkStore,
   compareReports,
+  exportReport,
   listing,
   measureStep,
   noiseMask,
@@ -17,6 +24,7 @@ import {
   type BenchmarkPlan,
   type RepaintChange,
 } from "./ExcelBenchmark.ts";
+import { distribution } from "./ExcelProbeStore.ts";
 
 function makeVirtualClockDeps(options: {
   readonly changes?: RepaintChange[];
@@ -268,7 +276,9 @@ describe("compareReports and BenchmarkStore", () => {
       makeStats("tiny-step", 60, 70, 80), // +20% but only +10ms -> unchanged
     ];
     const cmp = compareReports(current, baseline);
-    expect(cmp.steps.map((s) => [s.label, s.verdict, s.deltaP50Percent, s.deltaP99Percent])).toEqual([
+    expect(
+      cmp.steps.map((s) => [s.label, s.verdict, s.deltaP50Percent, s.deltaP99Percent]),
+    ).toEqual([
       ["slow-step", "regression", 30, 25],
       ["fast-step", "improvement", -30, -23.1],
       ["tiny-step", "unchanged", 20, 14.3],
@@ -293,7 +303,7 @@ describe("compareReports and BenchmarkStore", () => {
       const list = await store2.list();
       expect(list.map((r) => r.id)).toEqual(["bench-bbbb2222", "bench-aaaa1111"]);
 
-      expect(await store2.delete("bench-aaaa1111")).toBe(true);
+      expect(await store2.delete("bench-aaaa1111")).toBe("deleted");
       expect(await store2.get("bench-aaaa1111")).toBeNull();
 
       const store3 = new BenchmarkStore(dir);
@@ -301,5 +311,257 @@ describe("compareReports and BenchmarkStore", () => {
     } finally {
       await NodeFSP.rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it("tags finished reports as baselines and deletes only finished reports", async () => {
+    const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "excel-bench-tags-"));
+    try {
+      const store = new BenchmarkStore(dir);
+      await store.save(makeReport("bench-old", 1000, []));
+      await store.save(makeReport("bench-new", 2000, []));
+      await store.save({ ...makeReport("bench-failed", 3000, []), state: "failed" });
+      store.put({ ...makeReport("bench-live", 4000, []), state: "running", finishedAt: null });
+      expect(await store.tagged("main")).toBeNull();
+      expect((await store.tag("bench-old", " main "))?.tags).toEqual(["main"]);
+      expect((await store.tag("bench-old", "main"))?.tags).toEqual(["main"]);
+      expect((await store.tag("bench-old", "release"))?.tags).toEqual(["main", "release"]);
+      expect((await store.tagged("main"))?.id).toBe("bench-old");
+      // The newest finished report with the tag is the baseline; a failed one never is.
+      await store.tag("bench-new", "main");
+      await store.tag("bench-failed", "main");
+      expect((await store.tagged("main"))?.id).toBe("bench-new");
+      expect(await store.tag("bench-live", "main")).toBeNull();
+      expect(await store.tag("bench-missing", "main")).toBeNull();
+      expect(listing((await store.get("bench-old"))!).tags).toEqual(["main", "release"]);
+      expect(listing((await store.get("bench-live"))!)).not.toHaveProperty("tags");
+      // Tags survive a restart; an empty tag clears them.
+      const reopened = new BenchmarkStore(dir);
+      expect((await reopened.tagged("release"))?.id).toBe("bench-old");
+      expect((await reopened.tag("bench-old", ""))?.tags).toEqual([]);
+      expect(await reopened.tagged("release")).toBeNull();
+
+      expect(await store.delete("bench-live")).toBe("running");
+      expect(await store.delete("bench-missing")).toBe("missing");
+      // An id is never used as a path.
+      const outside = NodePath.join(dir, "..", `${NodePath.basename(dir)}-keep.json`);
+      await NodeFSP.writeFile(outside, "{}");
+      try {
+        expect(await store.delete(`../${NodePath.basename(dir)}-keep`)).toBe("missing");
+        expect(await NodeFSP.readFile(outside, "utf8")).toBe("{}");
+      } finally {
+        await NodeFSP.rm(outside, { force: true });
+      }
+      expect(await store.delete("bench-new")).toBe("deleted");
+      expect(await store.get("bench-new")).toBeNull();
+      expect(await NodeFSP.readdir(dir)).not.toContain("bench-new.json");
+      expect((await new BenchmarkStore(dir).list()).map((entry) => entry.id)).toEqual([
+        "bench-failed",
+        "bench-old",
+      ]);
+    } finally {
+      await NodeFSP.rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("benchmark review, spec and export", () => {
+  const isReport = Schema.is(BenchmarkReportSchema);
+  const running = (overrides: Partial<BenchmarkReport> = {}): BenchmarkReport => ({
+    id: "bench-test",
+    name: "Validation",
+    state: "running",
+    createdAt: Date.UTC(2026, 9, 5, 12),
+    finishedAt: null,
+    progress: { iteration: 0, iterations: 2, step: "" },
+    target: { app: "Microsoft Excel", title: "Book1" },
+    clients: 1,
+    iterations: 2,
+    warmup: 0,
+    region: null,
+    paintMeasured: false,
+    processesMeasured: 2,
+    steps: [],
+    samples: [],
+    warnings: [],
+    error: null,
+    comparison: null,
+    ...overrides,
+  });
+  const plan = (overrides: Partial<BenchmarkPlan> = {}): BenchmarkPlan => ({
+    iterations: 2,
+    warmup: 0,
+    setup: [],
+    steps: [{ label: "Validate sheet", action: "press", ref: "e4" }],
+    region: null,
+    settleMs: 300,
+    timeoutMs: 5000,
+    paint: false,
+    ...overrides,
+  });
+  // Each input schedules the add-in events it causes, relative to its dispatch.
+  const responding = (
+    respond: (step: BenchmarkStep, at: number, run: number) => Omit<ProbeEvent, "sequence">[],
+  ) => {
+    const events: ProbeEvent[] = [];
+    let run = 0;
+    return makeVirtualClockDeps({
+      probeEvents: events,
+      onAct: (step, at) => {
+        for (const event of respond(step, at, run++))
+          events.push({ ...event, sequence: events.length + 1 });
+      },
+    });
+  };
+
+  it("reviews the Office.js round trips of measured steps and keeps the plan for a re-run", async () => {
+    const env = responding((step, at, run) =>
+      step.label === "Fill rows"
+        ? Array.from({ length: 6 }, (_, i) => ({
+            client: "page",
+            kind: "sync" as const,
+            start: at + 10 + i * 40,
+            end: at + 40 + i * 40,
+            ok: true,
+            run,
+            site: "fill@taskpane.js:40:9",
+            actions: { total: 1, reads: 0, writes: 1, methods: 0, loadAll: 0, top: [] },
+          }))
+        : [{ client: "page", kind: "sync" as const, start: at + 10, end: at + 60, ok: true, run }],
+    );
+    const steps: BenchmarkStep[] = [
+      { label: "Fill rows", action: "press", ref: "e1" },
+      { label: "Read total", action: "press", ref: "e2" },
+    ];
+    const setup: BenchmarkStep[] = [{ label: "Reset", action: "key", key: "Escape" }];
+    const result = await runBenchmark(
+      env.deps,
+      plan({ warmup: 1, steps, setup }),
+      running(),
+      () => undefined,
+    );
+    // Warm-up and setup round trips are not part of the review: 2 iterations of 6 + 1 syncs.
+    expect(result.diagnostics).toMatchObject({
+      roundTrips: 14,
+      wastedRoundTrips: 10,
+      findings: [{ rule: "sync-in-loop", site: "fill@taskpane.js:40:9", count: 12 }],
+    });
+    expect(result.diagnostics!.score).toBeLessThan(50);
+    expect(result.spec).toEqual({ setup, steps, settleMs: 300, timeoutMs: 5000 });
+    expect(isReport(result)).toBe(true);
+  });
+
+  it("asks an idle page for its events instead of waiting out its reporting interval", async () => {
+    const run = async (canFlush: boolean) => {
+      const env = responding((_step, at) => [
+        { client: "page", kind: "sync", start: at + 5, end: at + 180, ok: true },
+      ]);
+      let deliveredThrough = 0;
+      let flushes = 0;
+      const deps: BenchmarkDeps = {
+        ...env.deps,
+        // The page holds its events until it is asked for them.
+        probeActivity: () => ({ clients: 1, pending: 0, deliveredThrough }),
+        ...(canFlush
+          ? {
+              flush: async () => {
+                flushes += 1;
+                deliveredThrough = env.getClock();
+              },
+            }
+          : {}),
+      };
+      const result = await runBenchmark(
+        deps,
+        plan({ timeoutMs: 1500 }),
+        running(),
+        () => undefined,
+      );
+      return { result, flushes };
+    };
+    const asked = await run(true);
+    expect(asked.result.steps[0]).toMatchObject({ timedOut: 0 });
+    expect(asked.result.steps[0]!.duration.p50).toBe(180);
+    expect(asked.flushes).toBe(2);
+    expect((await run(false)).result.steps[0]).toMatchObject({ timedOut: 2 });
+  });
+
+  it("keeps a bounded polling rate when page activity never pauses", async () => {
+    const env = responding((_step, at) => [
+      { client: "page", kind: "sync", start: at + 5, end: at + 180, ok: true },
+    ]);
+    let polls = 0;
+    const result = await runBenchmark(
+      {
+        ...env.deps,
+        // Every wait is cut short at once, as when a busy page reports continuously.
+        waitForActivity: async () => {
+          polls += 1;
+        },
+      },
+      plan({ iterations: 1 }),
+      running(),
+      () => undefined,
+    );
+    expect(result.steps[0]!.duration.p50).toBe(180);
+    // 480 ms to settle at no less than 20 ms a poll.
+    expect(polls).toBe(24);
+  });
+
+  it("exports a report as CSV, Markdown and JSON within the transport limit", async () => {
+    const label = '=SUM(A1:A2),"x" | y';
+    const env = responding((_step, at) => [
+      { client: "page", kind: "sync", start: at + 10, end: at + 120, ok: true, count: 4 },
+      { client: "page", kind: "measure", start: at + 2, end: at + 125, name: "validate" },
+    ]);
+    const result = await runBenchmark(
+      env.deps,
+      plan({ steps: [{ label, action: "press", ref: "e4" }] }),
+      running({ tags: ["main"], warnings: ["Line one\nline two"] }),
+      () => undefined,
+    );
+    const csv = exportReport(result, "csv");
+    expect(csv.format).toBe("csv");
+    const rows = csv.text.trimEnd().split("\r\n");
+    expect(rows).toHaveLength(3);
+    expect(rows[0]!.startsWith("iteration,step,start,duration_ms,timed_out")).toBe(true);
+    // A label a spreadsheet would run as a formula is stored as text, and quoted.
+    expect(rows[1]!.startsWith(`0,"'=SUM(A1:A2),""x"" | y",`)).toBe(true);
+    expect(rows[1]).toContain(",125,false,");
+    // Without samples the export summarizes each step instead.
+    const summary = exportReport({ ...result, samples: [] }, "csv")
+      .text.trimEnd()
+      .split("\r\n");
+    expect(summary).toHaveLength(2);
+    expect(summary[0]!.startsWith("step,samples,timed_out,duration_p50_ms")).toBe(true);
+
+    const markdown = exportReport(result, "markdown").text;
+    expect(markdown).toContain("# Validation");
+    expect(markdown).toContain("- Created: 2026-10-05T12:00:00.000Z");
+    expect(markdown).toContain("- Tags: main");
+    // A pipe in a label must not split the table row; a line break must not end it.
+    expect(markdown).toContain('| =SUM(A1:A2),"x" \\| y | 2 | 125 | 125 | 125 |');
+    expect(markdown).toContain("- Line one line two");
+
+    const json = exportReport(result, "json");
+    expect(JSON.parse(json.text)).toEqual(JSON.parse(JSON.stringify(result)));
+    // A report too large to send whole keeps its statistics and drops raw samples.
+    const sample = {
+      ...result.samples[0]!,
+      measures: Array.from({ length: 50 }, (_, i) => ({
+        name: `measure-${i}`,
+        ...distribution([i]),
+      })),
+    };
+    const large = { ...result, samples: Array.from({ length: 2000 }, () => sample) };
+    for (const format of ["json", "csv", "markdown"] as const) {
+      const exported = exportReport(large, format);
+      expect(exported.text.length).toBeLessThanOrEqual(240_000);
+      expect(exported.text.length).toBeGreaterThan(0);
+    }
+    const trimmed = JSON.parse(exportReport(large, "json").text) as BenchmarkReport;
+    expect(trimmed.samples).toEqual([]);
+    expect(trimmed.steps).toEqual(JSON.parse(JSON.stringify(result.steps)));
+    // A CSV cut to fit still ends on a whole row.
+    expect(exportReport(large, "csv").text.endsWith("\r\n")).toBe(true);
   });
 });

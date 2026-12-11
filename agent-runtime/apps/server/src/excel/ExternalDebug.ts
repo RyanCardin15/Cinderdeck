@@ -40,14 +40,22 @@ import {
   type DebugSession,
   type DebugSnapshot,
   type DebugTarget,
+  type DoctorRequest,
+  type DoctorResult,
   type ExcelProbeStreamEvent,
   type ExcelSessionStreamEvent,
   type FrameCaptureStats,
   type MacPermissionsStatus,
+  type ProbeEvent,
+  type ProbePatch,
   type ProbeProcessMetrics,
   type ProbeRequest,
   type ProbeResult,
+  type ProbeSetup,
+  type WorkbookRequest,
+  type WorkbookResult,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { ServerConfig } from "../config.ts";
 import {
   array,
@@ -63,24 +71,38 @@ import {
   type DebugPeer,
   type DebugTransport,
 } from "./ExternalDebugCDP.ts";
+import { FrameCache } from "./ExternalDebugFrames.ts";
 import { macPermissions, macWindowTransport } from "./ExternalDebugMac.ts";
 import { ProbeHub } from "./ExcelProbe.ts";
-import { detectProbeSetup } from "./ExcelProbeSetup.ts";
+import { applySetup, detectProbeSetup, removeSetup } from "./ExcelProbeSetup.ts";
 import {
   BenchmarkStore,
   compareReports,
+  exportReport,
   listing,
   runBenchmark,
   type BenchmarkDeps,
 } from "./ExcelBenchmark.ts";
+import { runDoctor, systemDoctorDeps, type DoctorDeps } from "./ExcelDoctor.ts";
+import { runWorkbook } from "./ExcelWorkbook.ts";
 
 // UI panels and authenticated MCP callers share this thread namespace.
 export const externalDebugThreadOwner = (threadId: string) => `external-debug:thread:${threadId}`;
 
-// Probe listener port and benchmark report directory; tests use an ephemeral port.
+// Probe listener port and benchmark report directory; tests use an ephemeral port and
+// point the Doctor at a disposable home directory.
 export class ExcelPerformanceOptions extends Context.Service<
   ExcelPerformanceOptions,
-  { readonly probePort: number; readonly reportsDirectory: string | null }
+  {
+    readonly probePort: number;
+    readonly reportsDirectory: string | null;
+    readonly doctor?: Partial<
+      Pick<
+        DoctorDeps,
+        "fs" | "execFile" | "homeDir" | "platform" | "applicationsDir" | "stateDir" | "reach"
+      >
+    >;
+  }
 >()("t3/excel/ExternalDebug/ExcelPerformanceOptions") {}
 
 export class ExternalDebugTransport extends Context.Service<
@@ -97,15 +119,14 @@ export class ExternalDebug extends Context.Service<
     readonly discover: (input: DebugEndpoint) => Result<ReadonlyArray<DebugTarget>>;
     readonly attach: (actor: string, input: DebugAttach) => Result<DebugSession>;
     readonly sessions: (actor: string) => Result<ReadonlyArray<DebugSession>>;
-    readonly conflicts: (
-      actor: string,
-      input: DebugAttach,
-    ) => Result<ReadonlyArray<DebugConflict>>;
+    readonly conflicts: (actor: string, input: DebugAttach) => Result<ReadonlyArray<DebugConflict>>;
     readonly read: (actor: string, input: DebugRead) => Result<DebugSnapshot>;
     readonly command: (actor: string, input: DebugCommand) => Result<DebugCommandResult>;
     readonly detach: (actor: string, input: DebugIdentity) => Result<void>;
     readonly probe: (actor: string, input: ProbeRequest) => Result<ProbeResult>;
     readonly benchmark: (actor: string, input: BenchmarkRequest) => Result<BenchmarkResult>;
+    readonly workbook: (actor: string, input: WorkbookRequest) => Result<WorkbookResult>;
+    readonly doctor: (actor: string, input: DoctorRequest) => Result<DoctorResult>;
     readonly permissions: () => Result<MacPermissionsStatus>;
     readonly subscribeSessions: (actor: string) => Stream.Stream<ExcelSessionStreamEvent>;
     readonly subscribeProbe: (
@@ -129,9 +150,12 @@ type Session = {
   >;
   frames: DebugCallFrame[];
   frameAt: number;
-  image: string | null;
+  readonly frame: FrameCache;
   imageSequence: number;
+  // The one capture in flight; every reader of the session shares it.
   framePending: Promise<void> | null;
+  // Whether that capture is holding out for a new frame rather than answering at once.
+  frameWaiting: boolean;
   imageUnavailable: boolean;
   frameStats: FrameCaptureStats | undefined;
   // Native helper frame sequence of the cached image; unchanged frames are not resent.
@@ -139,7 +163,22 @@ type Session = {
   // After input, the next read waits briefly for a frame newer than this.
   awaitFrameAfter: number | undefined;
   readonly requests: Map<string, { url: string; method: string; status: number; started: number }>;
+  // Reads waiting for something new to return.
+  readonly waiters: Set<() => void>;
 };
+
+const wake = (session: Session) => {
+  for (const waiter of session.waiters) waiter();
+};
+const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, Math.max(0, ms)));
+// The helper holds a frame request no longer than this.
+const FRAME_WAIT_MS = 1500;
+// How long a plain read waits on a capture another reader left holding out for a frame.
+const SHARED_FRAME_WAIT_MS = 700;
+// Gap between screenshots of a CDP page, and between retries of a window that cannot
+// be captured.
+const FRAME_GAP_MS = 1000;
+const isWindow = (session: Session) => session.view.target.type === "mac-window";
 
 const isDebugError = Schema.is(ExternalDebugError);
 const wrap = (cause: unknown): ExternalDebugError =>
@@ -151,7 +190,8 @@ const wrap = (cause: unknown): ExternalDebugError =>
         cause,
       );
 
-const attempt = <A>(run: () => Promise<A>): Result<A> => Effect.tryPromise({ try: run, catch: wrap });
+const attempt = <A>(run: () => Promise<A>): Result<A> =>
+  Effect.tryPromise({ try: run, catch: wrap });
 
 const boundedSet = <K, V>(map: Map<K, V>, key: K, value: V, maximum: number) => {
   map.set(key, value);
@@ -182,7 +222,7 @@ const NATIVE_FIELDS: Partial<Record<DebugCommandAction, ReadonlyArray<keyof Debu
   type: ["text"],
   key: ["key", "modifiers"],
   press: ["ref"],
-  snapshot: ["ref", "diff"],
+  snapshot: ["ref", "diff", "scope", "depth", "limit", "query", "interactive"],
   focus: [],
   permissions: [],
   pauseCapture: [],
@@ -249,6 +289,7 @@ const make = Effect.gen(function* () {
   const transport = yield* ExternalDebugTransport;
   const configured = yield* Effect.serviceOption(ExcelPerformanceOptions);
   const serverConfig = yield* Effect.serviceOption(ServerConfig);
+  const platform = yield* HostProcess.Platform;
   const envPortText = yield* Config.option(Config.String("CINDERDECK_EXCEL_PROBE_PORT")).pipe(
     Effect.orElseSucceed(() => Option.none<string>()),
   );
@@ -256,7 +297,7 @@ const make = Effect.gen(function* () {
     onNone: () => undefined,
     onSome: (text) => Number(text),
   });
-  const options = Option.getOrElse(configured, () => ({
+  const options: ExcelPerformanceOptions["Service"] = Option.getOrElse(configured, () => ({
     probePort:
       resolvedEnvPort !== undefined &&
       Number.isInteger(resolvedEnvPort) &&
@@ -273,6 +314,8 @@ const make = Effect.gen(function* () {
   const hub = new ProbeHub(options.probePort);
   const store = new BenchmarkStore(options.reportsDirectory);
   const runs = new Map<string, Run>();
+  // Sessions whose benchmark is being set up: a second start must not slip in meanwhile.
+  const startingBenchmarks = new Set<string>();
   const sessions = new Map<string, Session>();
   const reservations = new Map<string, string>();
   const sessionChanges = yield* PubSub.unbounded<string>();
@@ -299,6 +342,7 @@ const make = Effect.gen(function* () {
       text: redactDebugText(text, 4000),
     });
     if (session.events.length > 500) session.events.splice(0, session.events.length - 500);
+    wake(session);
   };
 
   const handlePeerEvent = (session: Session, method: string, params: Record<string, unknown>) => {
@@ -379,7 +423,7 @@ const make = Effect.gen(function* () {
       if (!frame.parentId) {
         const url = debugURL(string(frame.url));
         session.view = { ...session.view, target: { ...session.view.target, url } };
-        session.image = null;
+        session.frame.clear();
         session.frameAt = 0;
         add(session, "navigation", url);
         publishSessionsChanged(session.actor);
@@ -424,8 +468,9 @@ const make = Effect.gen(function* () {
     const peer = session.peer;
     session.peer = null;
     session.view = { ...session.view, state: "disconnected", paused: false };
-    session.image = null;
+    session.frame.clear();
     session.frames = [];
+    wake(session);
     if (peer) {
       // Removing our debugger releases breakpoints and paused execution without closing the host app.
       try {
@@ -494,222 +539,321 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const attach: ExternalDebug["Service"]["attach"] = Effect.fn("ExternalDebug.attach")(function* (
-    actor,
-    input,
-  ) {
-    return yield* attempt(async () => {
-      const endpoint = debugEndpoint(input.endpoint).href;
-      const key = `${endpoint}\0${input.targetId}`;
-      if (
-        reservations.has(key) ||
-        sessions.size + reservations.size >= 16 ||
-        [...sessions.values()].filter((s) => s.actor === actor).length +
-          [...reservations.values()].filter((owner) => owner === actor).length >=
-          4 ||
-        [...sessions.values()].some(
-          (s) =>
-            s.view.state === "connected" &&
-            s.view.endpoint === endpoint &&
-            s.view.target.id === input.targetId,
-        )
-      ) {
-        throw externalDebugFailure("busy");
-      }
-      reservations.set(key, actor);
-      let session: Session | undefined;
-      try {
-        const target = (await transport.discover(endpoint)).find((t) => t.id === input.targetId);
-        if (!target) throw externalDebugFailure("target_missing");
-        const { socketURL: _socket, ...publicTarget } = target;
-        session = {
-          actor,
-          view: {
-            sessionId: NodeCrypto.randomUUID(),
-            endpoint,
-            target: publicTarget,
-            state: "connected",
-            paused: false,
-            capturePaused: false,
-          },
-          peer: null,
-          touched: Date.now(),
-          sequence: 0,
-          events: [],
-          scripts: new Map(),
-          contexts: new Map(),
-          requests: new Map(),
-          frames: [],
-          image: null,
-          imageSequence: 0,
-          frameAt: 0,
-          framePending: null,
-          imageUnavailable: false,
-          frameStats: undefined,
-          nativeSequence: 0,
-          awaitFrameAfter: undefined,
-        };
-        const current = session;
-        const peer = await transport.connect(
-          target,
-          (method, params) => handlePeerEvent(current, method, params),
-          () => {
-            current.view = { ...current.view, state: "disconnected", paused: false };
-            current.image = null;
-            current.frames = [];
-            current.requests.clear();
-            add(
-              current,
-              "connection",
-              "Runtime disconnected. Refresh targets to reconnect.",
-              "warning",
-            );
-            publishSessionsChanged(current.actor);
-          },
+  const attach: ExternalDebug["Service"]["attach"] = Effect.fn("ExternalDebug.attach")(
+    function* (actor, input) {
+      return yield* attempt(async () => {
+        const endpoint = debugEndpoint(input.endpoint).href;
+        const key = `${endpoint}\0${input.targetId}`;
+        if (
+          reservations.has(key) ||
+          sessions.size + reservations.size >= 16 ||
+          [...sessions.values()].filter((s) => s.actor === actor).length +
+            [...reservations.values()].filter((owner) => owner === actor).length >=
+            4 ||
+          [...sessions.values()].some(
+            (s) =>
+              s.view.state === "connected" &&
+              s.view.endpoint === endpoint &&
+              s.view.target.id === input.targetId,
+          )
+        ) {
+          throw externalDebugFailure("busy");
+        }
+        reservations.set(key, actor);
+        let session: Session | undefined;
+        try {
+          const target = (await transport.discover(endpoint)).find((t) => t.id === input.targetId);
+          if (!target) throw externalDebugFailure("target_missing");
+          const { socketURL: _socket, ...publicTarget } = target;
+          session = {
+            actor,
+            view: {
+              sessionId: NodeCrypto.randomUUID(),
+              endpoint,
+              target: publicTarget,
+              state: "connected",
+              paused: false,
+              capturePaused: false,
+            },
+            peer: null,
+            touched: Date.now(),
+            sequence: 0,
+            events: [],
+            scripts: new Map(),
+            contexts: new Map(),
+            requests: new Map(),
+            frames: [],
+            frame: new FrameCache(),
+            imageSequence: 0,
+            frameAt: 0,
+            framePending: null,
+            frameWaiting: false,
+            imageUnavailable: false,
+            frameStats: undefined,
+            nativeSequence: 0,
+            awaitFrameAfter: undefined,
+            waiters: new Set(),
+          };
+          const current = session;
+          const peer = await transport.connect(
+            target,
+            (method, params) => handlePeerEvent(current, method, params),
+            () => {
+              current.view = { ...current.view, state: "disconnected", paused: false };
+              current.frame.clear();
+              current.frames = [];
+              current.requests.clear();
+              add(
+                current,
+                "connection",
+                "Runtime disconnected. Refresh targets to reconnect.",
+                "warning",
+              );
+              publishSessionsChanged(current.actor);
+            },
+          );
+          session.peer = peer;
+          // Enable observation only; never navigate or disrupt Office sign-in state.
+          if (target.type !== "mac-window") {
+            await peer.call("Runtime.enable");
+            await peer.call("Page.enable");
+            await peer.call("Network.enable", {
+              maxTotalBufferSize: 0,
+              maxResourceBufferSize: 0,
+              maxPostDataSize: 0,
+            });
+            try {
+              await peer.call("Debugger.enable", { maxScriptsCacheSize: 1_000_000 });
+            } catch {
+              add(
+                session,
+                "debugger",
+                "Source debugging is unavailable in this runtime.",
+                "warning",
+              );
+            }
+          }
+          if (session.view.state !== "connected") throw externalDebugFailure("disconnected");
+          add(
+            session,
+            "connection",
+            target.type === "mac-window"
+              ? "Viewing the selected Mac window. WebKit debugging stays in the host's Web Inspector."
+              : "Attached to the existing runtime. Excel keeps its Office and sign-in context.",
+          );
+          sessions.set(session.view.sessionId, session);
+          publishSessionsChanged(actor);
+          return session.view;
+        } catch (cause) {
+          if (session) await closeSession(session);
+          throw cause;
+        } finally {
+          reservations.delete(key);
+        }
+      });
+    },
+  );
+
+  const open: ExternalDebug["Service"]["open"] = Effect.fn("ExternalDebug.open")(
+    function* (_actor, input) {
+      const endpoint = yield* attempt(async () => debugEndpoint(input.endpoint).href);
+      if (!endpoint.startsWith("mac:")) {
+        return yield* externalDebugFailure(
+          "unsupported",
+          "Only mac://local supports launching applications.",
         );
-        session.peer = peer;
-        // Enable observation only; never navigate or disrupt Office sign-in state.
-        if (target.type !== "mac-window") {
-          await peer.call("Runtime.enable");
-          await peer.call("Page.enable");
-          await peer.call("Network.enable", {
-            maxTotalBufferSize: 0,
-            maxResourceBufferSize: 0,
-            maxPostDataSize: 0,
-          });
-          try {
-            await peer.call("Debugger.enable", { maxScriptsCacheSize: 1_000_000 });
-          } catch {
-            add(session, "debugger", "Source debugging is unavailable in this runtime.", "warning");
+      }
+      if (!transport.open) {
+        return yield* externalDebugFailure("unsupported");
+      }
+      yield* attempt(() => transport.open!(input.bundleId));
+      const discovered = yield* discover({ endpoint: "mac://local" });
+      const targets = discovered.filter(
+        (target) => target.bundleId === input.bundleId || target.url === input.bundleId,
+      );
+      return {
+        opened: true,
+        windows: targets.length > 0,
+        targets,
+      };
+    },
+  );
+
+  // Captures the session's picture. One capture runs at a time and every reader shares
+  // it. With `waitMs`, a window capture holds out that long for a frame newer than the
+  // one already held instead of answering at once.
+  const capture = (session: Session, wait: { waitMs?: number; interactive?: boolean } = {}) => {
+    session.framePending ??= (async () => {
+      session.frameAt = Date.now();
+      const unavailable = session.imageUnavailable;
+      let changed = false;
+      try {
+        const native = isWindow(session);
+        const after = session.awaitFrameAfter;
+        session.awaitFrameAfter = undefined;
+        const holding = native && wait.waitMs !== undefined && session.frame.available;
+        session.frameWaiting = holding;
+        const value = native
+          ? await peerFor(session).call("Native.frame", {
+              ...(session.frame.available ? { known: session.nativeSequence } : {}),
+              ...(holding
+                ? { after: session.nativeSequence, waitMs: wait.waitMs }
+                : after === undefined
+                  ? {}
+                  : { after, waitMs: 600 }),
+              binary: true,
+              ...(wait.interactive ? { interactive: true } : {}),
+            })
+          : await peerFor(session).call("Page.captureScreenshot", {
+              format: "jpeg",
+              quality: 55,
+              fromSurface: true,
+              captureBeyondViewport: false,
+            });
+        if (native) {
+          session.nativeSequence = number(value.sequence);
+          const stats = parseFrameStats(value.stats ?? value.frameStats);
+          if (stats) session.frameStats = stats;
+        }
+        if (!(native && value.unchanged === true && session.frame.available)) {
+          if (session.view.state === "connected" && session.frame.accept(value)) {
+            session.imageSequence += 1;
+            changed = true;
           }
         }
-        if (session.view.state !== "connected") throw externalDebugFailure("disconnected");
-        add(
-          session,
-          "connection",
-          target.type === "mac-window"
-            ? "Viewing the selected Mac window. WebKit debugging stays in the host's Web Inspector."
-            : "Attached to the existing runtime. Excel keeps its Office and sign-in context.",
-        );
-        sessions.set(session.view.sessionId, session);
-        publishSessionsChanged(actor);
-        return session.view;
+        session.imageUnavailable = false;
       } catch (cause) {
-        if (session) await closeSession(session);
-        throw cause;
-      } finally {
-        reservations.delete(key);
-      }
-    });
-  });
-
-  const open: ExternalDebug["Service"]["open"] = Effect.fn("ExternalDebug.open")(function* (
-    _actor,
-    input,
-  ) {
-    const endpoint = yield* attempt(async () => debugEndpoint(input.endpoint).href);
-    if (!endpoint.startsWith("mac:")) {
-      return yield* externalDebugFailure(
-        "unsupported",
-        "Only mac://local supports launching applications.",
-      );
-    }
-    if (!transport.open) {
-      return yield* externalDebugFailure("unsupported");
-    }
-    yield* attempt(() => transport.open!(input.bundleId));
-    const discovered = yield* discover({ endpoint: "mac://local" });
-    const targets = discovered.filter(
-      (target) => target.bundleId === input.bundleId || target.url === input.bundleId,
-    );
-    return {
-      opened: true,
-      windows: targets.length > 0,
-      targets,
-    };
-  });
-
-  const read: ExternalDebug["Service"]["read"] = Effect.fn("ExternalDebug.read")(function* (
-    actor,
-    input,
-  ) {
-    return yield* attempt(async () => {
-      const session = getSession(actor, input.sessionId);
-      if (input.after > session.sequence) {
-        throw externalDebugFailure("invalid_command", "after sequence exceeds session sequence.");
-      }
-      if (
-        input.screenshot &&
-        session.view.state === "connected" &&
-        !session.view.capturePaused &&
-        Date.now() - session.frameAt >= (session.view.target.type === "mac-window" ? 250 : 1000)
-      ) {
-        if (!session.framePending) {
-          session.framePending = (async () => {
-            session.frameAt = Date.now();
-            try {
-              const isNative = session.view.target.type === "mac-window";
-              const after = session.awaitFrameAfter;
-              session.awaitFrameAfter = undefined;
-              const value = isNative
-                ? await peerFor(session).call("Native.frame", {
-                    ...(session.image ? { known: session.nativeSequence } : {}),
-                    ...(after === undefined ? {} : { after, waitMs: 600 }),
-                  })
-                : await peerFor(session).call("Page.captureScreenshot", {
-                    format: "jpeg",
-                    quality: 55,
-                    fromSurface: true,
-                    captureBeyondViewport: false,
-                  });
-              if (isNative) {
-                session.nativeSequence = number(value.sequence);
-                const stats = parseFrameStats(value.stats ?? value.frameStats);
-                if (stats) session.frameStats = stats;
-              }
-              if (!(isNative && value.unchanged === true && session.image)) {
-                const image = string(value.data);
-                if (!image || image.length > 800_000 || !/^[A-Za-z0-9+/=]+$/.test(image)) {
-                  throw externalDebugFailure("too_large");
-                }
-                if (session.view.state === "connected") {
-                  if (image !== session.image) session.imageSequence += 1;
-                  session.image = image;
-                }
-              }
-              session.imageUnavailable = false;
-            } catch (cause) {
-              session.image = null;
-              session.imageUnavailable = true;
-              if (isDebugError(cause) && cause.reason === "target_missing") {
-                session.view = { ...session.view, state: "disconnected" };
-                session.peer?.close();
-                session.peer = null;
-                publishSessionsChanged(session.actor);
-              }
-            } finally {
-              session.framePending = null;
-            }
-          })();
+        session.frame.clear();
+        session.imageUnavailable = true;
+        if (isDebugError(cause) && cause.reason === "target_missing") {
+          session.view = { ...session.view, state: "disconnected" };
+          session.peer?.close();
+          session.peer = null;
+          changed = true;
+          publishSessionsChanged(session.actor);
         }
-        await session.framePending;
+      } finally {
+        session.framePending = null;
+        session.frameWaiting = false;
+        if (changed || unavailable !== session.imageUnavailable) wake(session);
       }
-      const first = session.events[0]?.sequence ?? 1;
-      const events = session.events.filter((e) => e.sequence > input.after).slice(0, 100);
-      return {
-        session: session.view,
-        events,
-        nextSequence: events.at(-1)?.sequence ?? session.sequence,
-        dropped: Math.max(0, first - input.after - 1),
-        image:
-          input.screenshot && input.afterImage !== session.imageSequence ? session.image : null,
-        imageSequence: session.imageSequence,
-        imageUnavailable: session.imageUnavailable,
-        ...(session.frameStats === undefined ? {} : { frameStats: session.frameStats }),
-        callFrames: session.frames,
-      };
-    });
-  });
+    })();
+    return session.framePending;
+  };
+  // A paused capture keeps its last picture; nothing new is asked of the helper.
+  const wantsPicture = (session: Session, input: DebugRead) =>
+    input.screenshot && !session.view.capturePaused && session.view.state === "connected";
+  // Whether a held read may start a capture now. A CDP screenshot is taken at most once
+  // a second, and a window that cannot be captured is retried no more often than that.
+  const captureDue = (session: Session) =>
+    (isWindow(session) && !session.imageUnavailable) ||
+    Date.now() - session.frameAt >= FRAME_GAP_MS;
+  // Holds a read until it has something new to return: an event, a disconnect, a changed
+  // picture, or the picture becoming available or unavailable.
+  const awaitNews = async (session: Session, input: DebugRead, waitMs: number) => {
+    const deadline = Date.now() + waitMs;
+    const unavailable = session.imageUnavailable;
+    const ready = () =>
+      session.sequence > input.after ||
+      session.view.state !== "connected" ||
+      (input.screenshot &&
+        ((session.frame.available && input.afterImage !== session.imageSequence) ||
+          session.imageUnavailable !== unavailable));
+    const next = () =>
+      wantsPicture(session, input)
+        ? (session.framePending ??
+          (captureDue(session)
+            ? capture(session, {
+                waitMs: Math.max(0, Math.min(FRAME_WAIT_MS, deadline - Date.now())),
+                ...(input.interactive ? { interactive: true } : {}),
+              })
+            : null))
+        : null;
+    for (let round = 0; ; round++) {
+      const started = Date.now();
+      // Too little time is left for another capture to be worth starting.
+      if (round > 0 && deadline - started < 20) {
+        await delay(deadline - started);
+        return;
+      }
+      let pending = next();
+      // A capture that answers at once belongs to this read: wait for its picture, then
+      // hold out for the one after it.
+      if (pending && !session.frameWaiting) {
+        await pending;
+        if (ready()) return;
+        pending = session.frame.available ? next() : null;
+      }
+      if (ready()) return;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return;
+      const pause = pending
+        ? remaining
+        : Math.min(
+            remaining,
+            wantsPicture(session, input)
+              ? FRAME_GAP_MS - (Date.now() - session.frameAt)
+              : remaining,
+          );
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          clearTimeout(timer);
+          session.waiters.delete(done);
+          resolve();
+        };
+        const timer = setTimeout(done, Math.max(10, pause));
+        session.waiters.add(done);
+        void pending?.then(done);
+      });
+      if (ready()) return;
+      // A capture that answers at once with nothing new must not become a busy loop.
+      if (pending && Date.now() - started < 50) await delay(Math.min(50, deadline - Date.now()));
+    }
+  };
+
+  const read: ExternalDebug["Service"]["read"] = Effect.fn("ExternalDebug.read")(
+    function* (actor, input) {
+      return yield* attempt(async () => {
+        const session = getSession(actor, input.sessionId);
+        if (input.after > session.sequence) {
+          throw externalDebugFailure("invalid_command", "after sequence exceeds session sequence.");
+        }
+        if (input.waitMs !== undefined) await awaitNews(session, input, input.waitMs);
+        else if (wantsPicture(session, input)) {
+          // Another reader's capture may be holding out for a new frame; the picture held
+          // is current until that one arrives, so wait on it only briefly.
+          if (session.framePending && session.frameWaiting && session.frame.available) {
+            await Promise.race([session.framePending, delay(SHARED_FRAME_WAIT_MS)]);
+          } else if (
+            session.framePending ||
+            isWindow(session) ||
+            Date.now() - session.frameAt >= FRAME_GAP_MS
+          ) {
+            await capture(session, input.interactive ? { interactive: true } : {});
+          }
+        }
+        const first = session.events[0]?.sequence ?? 1;
+        const events = session.events.filter((e) => e.sequence > input.after).slice(0, 100);
+        return {
+          session: session.view,
+          events,
+          nextSequence: events.at(-1)?.sequence ?? session.sequence,
+          dropped: Math.max(0, first - input.after - 1),
+          image:
+            input.screenshot && input.afterImage !== session.imageSequence
+              ? session.frame.base64
+              : null,
+          imageSequence: session.imageSequence,
+          ...(session.frame.available && session.frame.at !== null
+            ? { imageAt: session.frame.at }
+            : {}),
+          imageUnavailable: session.imageUnavailable,
+          ...(session.frameStats === undefined ? {} : { frameStats: session.frameStats }),
+          callFrames: session.frames,
+        };
+      });
+    },
+  );
 
   // Native window actions, shared by debug commands and benchmark steps.
   const executeNative = async (session: Session, input: DebugCommand) => {
@@ -771,7 +915,7 @@ const make = Effect.gen(function* () {
         const call = (method: string, params?: Record<string, unknown>) =>
           peer.call(method, params);
 
-        if (session.view.target.type === "mac-window") {
+        if (isWindow(session)) {
           // A running benchmark owns this window's input; observation stays available.
           if (
             [...runs.values()].some(
@@ -906,50 +1050,82 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const probe: ExternalDebug["Service"]["probe"] = Effect.fn("ExternalDebug.probe")(function* (
-    actor,
-    input,
-  ) {
-    return yield* attempt(async () => {
-      let setup = null;
-      switch (input.action) {
-        case "setup":
-          if (!input.projectRoot) {
-            throw externalDebugFailure("invalid_command", "projectRoot is required for probe setup.");
+  const probe: ExternalDebug["Service"]["probe"] = Effect.fn("ExternalDebug.probe")(
+    function* (actor, input) {
+      return yield* attempt(async () => {
+        let setup: ProbeSetup | null = null;
+        let applied: ReadonlyArray<ProbePatch> | undefined;
+        let page: { events: ProbeEvent[]; cursor: number } | undefined;
+        switch (input.action) {
+          case "setup":
+            if (!input.projectRoot) {
+              throw externalDebugFailure(
+                "invalid_command",
+                "projectRoot is required for probe setup.",
+              );
+            }
+            setup = await detectProbeSetup(input.projectRoot, hub.listeningPort);
+            break;
+          case "applySetup":
+          case "removeSetup": {
+            if (!input.projectRoot) {
+              throw externalDebugFailure(
+                "invalid_command",
+                "projectRoot is required for probe setup.",
+              );
+            }
+            const change = input.action === "applySetup" ? applySetup : removeSetup;
+            ({ setup, applied } = await change(input.projectRoot, hub.listeningPort, {
+              patchIds: input.patchIds,
+              expect: input.expect,
+            }));
+            break;
           }
-          setup = await detectProbeSetup(input.projectRoot, hub.listeningPort);
-          break;
-        case "arm": {
-          await hub.ensureListening();
-          hub.arm(actor);
-          const deadline = Date.now() + (input.waitForClientMs ?? 12_000);
-          while (!hub.activity().clients && Date.now() < deadline) {
-            await new Promise((resolve) => setTimeout(resolve, 200));
+          case "arm":
+            await hub.ensureListening();
+            hub.arm(actor);
+            // An idle page checks in every few seconds; return as soon as one does.
+            await hub.waitForClient(input.waitForClientMs ?? 12_000);
+            break;
+          case "disarm":
+            hub.disarm(actor);
+            break;
+          case "reset":
+            hub.reset(actor);
+            break;
+          case "status":
+            // Listening lets an installed probe report itself before anything is armed.
+            await hub.ensureListening().catch(() => undefined);
+            break;
+          case "read": {
+            const limit = input.limit ?? 200;
+            page = hub.read(actor, input.after ?? 0, limit, input.kinds);
+            // With waitMs, an empty read stays open until a matching event arrives.
+            const deadline = Date.now() + (input.waitMs ?? 0);
+            while (!page.events.length && hub.isArmed(actor)) {
+              const remaining = deadline - Date.now();
+              if (remaining <= 0) break;
+              await hub.waitForIngest(remaining);
+              page = hub.read(actor, Math.max(input.after ?? 0, page.cursor), limit, input.kinds);
+            }
+            break;
           }
-          break;
+          case "diagnose":
+            break;
         }
-        case "disarm":
-          hub.disarm(actor);
-          break;
-        case "reset":
-          hub.reset(actor);
-          break;
-        case "status":
-          await hub.ensureListening().catch(() => undefined);
-          break;
-        case "read":
-          break;
-      }
-      return {
-        status: hub.status(actor),
-        events:
-          input.action === "read"
-            ? hub.read(actor, input.after ?? 0, input.limit ?? 200, input.kinds)
-            : [],
-        setup,
-      };
-    });
-  });
+        return {
+          status: hub.status(actor),
+          events: page?.events ?? [],
+          setup,
+          ...(page ? { cursor: page.cursor } : {}),
+          ...(input.action === "diagnose" || input.include?.includes("diagnostics")
+            ? { diagnostics: hub.diagnostics(actor) }
+            : {}),
+          ...(applied ? { applied: applied.slice(0, 10) } : {}),
+        };
+      });
+    },
+  );
 
   const visibleReports = async (actor: string) =>
     (await store.list()).filter((report) =>
@@ -958,6 +1134,215 @@ const make = Effect.gen(function* () {
 
   const filterSamples = (report: BenchmarkReport | null, includeSamples: boolean | undefined) =>
     report && !includeSamples ? { ...report, samples: [] } : report;
+
+  const startBenchmark = async (
+    actor: string,
+    session: Session,
+    input: BenchmarkRequest,
+    steps: NonNullable<BenchmarkRequest["steps"]>,
+  ): Promise<BenchmarkResult> => {
+    const baseline = input.baselineId
+      ? await store.get(input.baselineId)
+      : input.baselineTag
+        ? await store.tagged(input.baselineTag)
+        : null;
+    if (input.baselineId && !baseline) {
+      throw externalDebugFailure("invalid_command", `Baseline ${input.baselineId} not found.`);
+    }
+
+    const warnings: string[] = [];
+    if (input.baselineTag && !input.baselineId && !baseline) {
+      warnings.push(
+        `No completed benchmark is tagged "${input.baselineTag}", so nothing was compared.`,
+      );
+    }
+    await hub.ensureListening().catch(() => {
+      warnings.push(
+        hub.status(actor).unavailable ??
+          "The probe listener is unavailable; Office.js and network metrics are missing.",
+      );
+    });
+    const wasArmed = hub.isArmed(actor);
+    hub.arm(actor);
+    // Give an installed probe a moment to switch from idle polling to streaming.
+    if (!(await hub.waitForClient(3000))) {
+      warnings.push(
+        "No add-in probe is connected, so Office.js, network, mark/measure and console metrics are missing. Use cinderdeck_excel_probe setup to install the development hook, then reload the add-in.",
+      );
+    }
+
+    let paint = true;
+    let processes = 0;
+    try {
+      const enabled = await peerFor(session).call("Native.benchmark", { enabled: true });
+      processes = Math.max(0, Math.round(number(enabled.processes)));
+      if (enabled.grouped === false) {
+        warnings.push(
+          "CPU and memory cover only the app process; its WebKit processes could not be grouped.",
+        );
+      }
+    } catch {
+      paint = false;
+      warnings.push(
+        "Repaint timing and CPU/memory sampling are unavailable for this window; durations use add-in activity only.",
+      );
+    }
+
+    const plan = {
+      iterations: input.iterations ?? 5,
+      warmup: input.warmup ?? 1,
+      setup: input.setup ?? [],
+      steps,
+      region: input.region ?? null,
+      settleMs: input.settleMs ?? 600,
+      timeoutMs: input.timeoutMs ?? 20_000,
+      paint,
+    };
+    const id = `bench-${NodeCrypto.randomUUID()}`;
+    const report: BenchmarkReport = {
+      id,
+      name: input.name?.trim() || `${session.view.target.app || "Excel"} benchmark`,
+      state: "running",
+      createdAt: Date.now(),
+      finishedAt: null,
+      progress: { iteration: 0, iterations: plan.warmup + plan.iterations, step: "" },
+      target: { app: session.view.target.app ?? "", title: session.view.target.title },
+      clients: hub.connectedClients().filter((client) => client.connected).length,
+      iterations: plan.iterations,
+      warmup: plan.warmup,
+      region: plan.region,
+      paintMeasured: paint,
+      processesMeasured: processes,
+      steps: [],
+      samples: [],
+      warnings,
+      error: null,
+      comparison: null,
+      spec: {
+        setup: [...plan.setup],
+        steps: [...plan.steps],
+        settleMs: plan.settleMs,
+        timeoutMs: plan.timeoutMs,
+      },
+      ...(input.tag?.trim() ? { tags: [input.tag.trim()] } : {}),
+    };
+    const run: Run = {
+      actor,
+      sessionId: session.view.sessionId,
+      cancelled: false,
+      report,
+      done: Promise.resolve(),
+    };
+
+    const deps: BenchmarkDeps = {
+      now: () => Date.now(),
+      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+      act: async (step) => {
+        const {
+          label: _label,
+          waitMs: _wait,
+          until: _until,
+          settleMs: _settle,
+          timeoutMs: _timeout,
+          action,
+          ...fields
+        } = step;
+        session.touched = Date.now();
+        if (action === "wait") return Date.now();
+        const result = await executeNative(session, {
+          sessionId: session.view.sessionId,
+          action,
+          ...fields,
+        });
+        return number(result.at) || Date.now();
+      },
+      timeline: async (since) => {
+        const value = await peerFor(session).call("Native.timeline", { since });
+        return {
+          changes: array(value.changes).map((raw) => {
+            const change = record(raw);
+            return {
+              t: number(change.t),
+              area: number(change.area),
+              rects: array(change.rects).map((rect) => array(rect).map(number)),
+            };
+          }),
+          samples: array(value.samples).map((raw) => {
+            const sample = record(raw);
+            return {
+              t: number(sample.t),
+              cpu: number(sample.cpu),
+              memory: number(sample.memory),
+              processes: Math.max(0, Math.round(number(sample.processes))),
+            };
+          }),
+        };
+      },
+      metrics: async () => {
+        try {
+          const raw = await peerFor(session).call("Native.metrics");
+          const m = parseMetrics(raw);
+          return {
+            t: m.sampledAt,
+            cpu: m.cpuPercent,
+            memory: m.memoryMb,
+            processes: m.processCount,
+          };
+        } catch {
+          return null;
+        }
+      },
+      probeEvents: (from, to) => hub.events(actor, from, to),
+      probeActivity: () => hub.activity(),
+      probeClients: () => hub.connectedClients(),
+      waitForActivity: (timeoutMs) => hub.waitForIngest(timeoutMs),
+      flush: () => hub.flush(1000),
+      cancelled: () => run.cancelled || session.view.state !== "connected",
+      progress: (iteration, step) => {
+        run.report = {
+          ...run.report,
+          progress: { ...run.report.progress, iteration, step },
+        };
+      },
+    };
+
+    runs.set(id, run);
+    startingBenchmarks.delete(session.view.sessionId);
+    store.put(report);
+    add(
+      session,
+      "action",
+      `benchmark started (${plan.iterations} iterations, ${plan.steps.length} steps)`,
+    );
+    run.done = runBenchmark(deps, plan, report, (next) => {
+      run.report = next;
+    })
+      .then(async (finished) => {
+        run.report = baseline
+          ? { ...finished, comparison: compareReports(finished.steps, baseline) }
+          : finished;
+        await store.save(run.report).catch(() => {
+          run.report = {
+            ...run.report,
+            warnings: [
+              ...run.report.warnings,
+              "The report could not be saved for later comparison.",
+            ],
+          };
+        });
+        add(session, "action", `benchmark ${run.report.state}`);
+      })
+      .finally(async () => {
+        if (!wasArmed) hub.disarm(actor);
+        if (session.view.state === "connected") {
+          await session.peer?.call("Native.benchmark", { enabled: false }).catch(() => undefined);
+        }
+      });
+    if (input.waitMs) {
+      await Promise.race([run.done, new Promise((resolve) => setTimeout(resolve, input.waitMs))]);
+    }
+    return { report: filterSamples(run.report, input.includeSamples), reports: [] };
+  };
 
   const benchmark: ExternalDebug["Service"]["benchmark"] = Effect.fn("ExternalDebug.benchmark")(
     function* (actor, input) {
@@ -977,14 +1362,35 @@ const make = Effect.gen(function* () {
             activeRun.cancelled = true;
             await activeRun.done;
           }
+          if ((await store.delete(input.runId)) === "running") {
+            throw externalDebugFailure("busy", "The benchmark is still running.");
+          }
           runs.delete(input.runId);
-          await store.delete(input.runId);
           return { report: null, reports: (await visibleReports(actor)).map(listing) };
         }
         if (input.action !== "start") {
           if (!input.runId) throw externalDebugFailure("invalid_command", "runId is required.");
           const run = runs.get(input.runId);
           if (run && run.actor !== actor) throw externalDebugFailure("session_missing");
+          if (input.action === "tag") {
+            // A report still being written is not relabelled.
+            if (run?.report.state === "running") {
+              throw externalDebugFailure("busy", "The benchmark is still running.");
+            }
+            const tagged = await store.tag(input.runId, input.tag ?? "");
+            if (!tagged) throw externalDebugFailure("session_missing");
+            if (run) run.report = tagged;
+            return { report: filterSamples(tagged, input.includeSamples), reports: [] };
+          }
+          if (input.action === "export") {
+            const report = run?.report ?? (await store.get(input.runId));
+            if (!report) throw externalDebugFailure("session_missing");
+            return {
+              report: filterSamples(report, false),
+              reports: [],
+              exported: exportReport(report, input.format ?? "json"),
+            };
+          }
           if (run && input.action === "cancel") run.cancelled = true;
           if (run && input.waitMs) {
             await Promise.race([
@@ -1009,201 +1415,77 @@ const make = Effect.gen(function* () {
           );
         }
         if (
+          startingBenchmarks.has(session.view.sessionId) ||
           [...runs.values()].some(
             (run) => run.sessionId === session.view.sessionId && run.report.state === "running",
           )
         ) {
           throw externalDebugFailure("busy", "A benchmark is already running on this session.");
         }
-        const baseline = input.baselineId ? await store.get(input.baselineId) : null;
-        if (input.baselineId && !baseline) {
-          throw externalDebugFailure("invalid_command", `Baseline ${input.baselineId} not found.`);
-        }
-
-        const warnings: string[] = [];
-        await hub.ensureListening().catch(() => {
-          warnings.push(
-            hub.status(actor).unavailable ??
-              "The probe listener is unavailable; Office.js and network metrics are missing.",
-          );
-        });
-        const wasArmed = hub.isArmed(actor);
-        hub.arm(actor);
-        const deadline = Date.now() + 3000;
-        while (!hub.activity().clients && Date.now() < deadline) {
-          await new Promise((resolve) => setTimeout(resolve, 200));
-        }
-        if (!hub.activity().clients) {
-          warnings.push(
-            "No add-in probe is connected, so Office.js, network, mark/measure and console metrics are missing. Use cinderdeck_excel_probe setup to install the development hook, then reload the add-in.",
-          );
-        }
-
-        let paint = true;
-        let processes = 0;
+        // Claimed before the first await, so two starts cannot both pass the check above.
+        startingBenchmarks.add(session.view.sessionId);
         try {
-          const enabled = await peerFor(session).call("Native.benchmark", { enabled: true });
-          processes = Math.max(0, Math.round(number(enabled.processes)));
-          if (enabled.grouped === false) {
-            warnings.push(
-              "CPU and memory cover only the app process; its WebKit processes could not be grouped.",
-            );
-          }
-        } catch {
-          paint = false;
-          warnings.push(
-            "Repaint timing and CPU/memory sampling are unavailable for this window; durations use add-in activity only.",
-          );
+          return await startBenchmark(actor, session, input, input.steps);
+        } finally {
+          startingBenchmarks.delete(session.view.sessionId);
         }
-
-        const plan = {
-          iterations: input.iterations ?? 5,
-          warmup: input.warmup ?? 1,
-          setup: input.setup ?? [],
-          steps: input.steps,
-          region: input.region ?? null,
-          settleMs: input.settleMs ?? 600,
-          timeoutMs: input.timeoutMs ?? 20_000,
-          paint,
-        };
-        const id = `bench-${NodeCrypto.randomUUID()}`;
-        const report: BenchmarkReport = {
-          id,
-          name: input.name?.trim() || `${session.view.target.app || "Excel"} benchmark`,
-          state: "running",
-          createdAt: Date.now(),
-          finishedAt: null,
-          progress: { iteration: 0, iterations: plan.warmup + plan.iterations, step: "" },
-          target: { app: session.view.target.app ?? "", title: session.view.target.title },
-          clients: hub.connectedClients().filter((client) => client.connected).length,
-          iterations: plan.iterations,
-          warmup: plan.warmup,
-          region: plan.region,
-          paintMeasured: paint,
-          processesMeasured: processes,
-          steps: [],
-          samples: [],
-          warnings,
-          error: null,
-          comparison: null,
-        };
-        const run: Run = {
-          actor,
-          sessionId: session.view.sessionId,
-          cancelled: false,
-          report,
-          done: Promise.resolve(),
-        };
-
-        const deps: BenchmarkDeps = {
-          now: () => Date.now(),
-          sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-          act: async (step) => {
-            const {
-              label: _label,
-              waitMs: _wait,
-              until: _until,
-              settleMs: _settle,
-              timeoutMs: _timeout,
-              action,
-              ...fields
-            } = step;
-            session.touched = Date.now();
-            if (action === "wait") return Date.now();
-            const result = await executeNative(session, {
-              sessionId: session.view.sessionId,
-              action,
-              ...fields,
-            });
-            return number(result.at) || Date.now();
-          },
-          timeline: async (since) => {
-            const value = await peerFor(session).call("Native.timeline", { since });
-            return {
-              changes: array(value.changes).map((raw) => {
-                const change = record(raw);
-                return {
-                  t: number(change.t),
-                  area: number(change.area),
-                  rects: array(change.rects).map((rect) => array(rect).map(number)),
-                };
-              }),
-              samples: array(value.samples).map((raw) => {
-                const sample = record(raw);
-                return {
-                  t: number(sample.t),
-                  cpu: number(sample.cpu),
-                  memory: number(sample.memory),
-                  processes: Math.max(0, Math.round(number(sample.processes))),
-                };
-              }),
-            };
-          },
-          metrics: async () => {
-            try {
-              const raw = await peerFor(session).call("Native.metrics");
-              const m = parseMetrics(raw);
-              return {
-                t: m.sampledAt,
-                cpu: m.cpuPercent,
-                memory: m.memoryMb,
-                processes: m.processCount,
-              };
-            } catch {
-              return null;
-            }
-          },
-          probeEvents: (from, to) => hub.events(actor, from, to),
-          probeActivity: () => hub.activity(),
-          probeClients: () => hub.connectedClients(),
-          cancelled: () => run.cancelled || session.view.state !== "connected",
-          progress: (iteration, step) => {
-            run.report = {
-              ...run.report,
-              progress: { ...run.report.progress, iteration, step },
-            };
-          },
-        };
-
-        runs.set(id, run);
-        store.put(report);
-        add(
-          session,
-          "action",
-          `benchmark started (${plan.iterations} iterations, ${plan.steps.length} steps)`,
-        );
-        run.done = runBenchmark(deps, plan, report, (next) => {
-          run.report = next;
-        })
-          .then(async (finished) => {
-            run.report = baseline
-              ? { ...finished, comparison: compareReports(finished.steps, baseline) }
-              : finished;
-            await store.save(run.report).catch(() => {
-              run.report = {
-                ...run.report,
-                warnings: [
-                  ...run.report.warnings,
-                  "The report could not be saved for later comparison.",
-                ],
-              };
-            });
-            add(session, "action", `benchmark ${run.report.state}`);
-          })
-          .finally(async () => {
-            if (!wasArmed) hub.disarm(actor);
-            if (session.view.state === "connected") {
-              await session.peer?.call("Native.benchmark", { enabled: false }).catch(() => undefined);
-            }
-          });
-        if (input.waitMs) {
-          await Promise.race([
-            run.done,
-            new Promise((resolve) => setTimeout(resolve, input.waitMs)),
-          ]);
-        }
-        return { report: filterSamples(run.report, input.includeSamples), reports: [] };
       });
+    },
+  );
+
+  const workbook: ExternalDebug["Service"]["workbook"] = Effect.fn("ExternalDebug.workbook")(
+    function* (actor, input) {
+      return yield* attempt(async () => {
+        // The add-in reaches the command channel through the probe listener.
+        const wasListening = hub.status(actor).listening;
+        await hub.ensureListening().catch(() => undefined);
+        // A page that was idle while nothing listened needs a moment to check in.
+        if (!wasListening && input.action !== "clients" && !hub.activity().clients) {
+          await hub.waitForClient(2000);
+        }
+        return await runWorkbook(
+          {
+            command: (request) => hub.command(request),
+            clients: () => hub.connectedClients(),
+            audit: (text, level) => {
+              for (const session of sessions.values()) {
+                if (session.actor === actor && session.view.state === "connected") {
+                  add(session, "action", text, level);
+                }
+              }
+            },
+          },
+          input,
+        );
+      });
+    },
+  );
+
+  const doctor: ExternalDebug["Service"]["doctor"] = Effect.fn("ExternalDebug.doctor")(
+    function* (actor, input) {
+      return yield* attempt(() =>
+        runDoctor(
+          systemDoctorDeps({
+            stateDir: Option.match(serverConfig, {
+              onNone: () => null,
+              onSome: (config) => config.stateDir,
+            }),
+            getAppInfo: transport.appInfo ? (bundleId) => transport.appInfo!(bundleId) : null,
+            getPermissions: transport.permissions
+              ? async () => {
+                  const status = await transport.permissions!();
+                  // An unreachable helper cannot say either way: report unknown, not denied.
+                  if (!status.helperAvailable) throw externalDebugFailure("native_unavailable");
+                  return status;
+                }
+              : null,
+            probeStatus: () => hub.status(actor),
+            platform,
+            ...options.doctor,
+          }),
+          input,
+        ),
+      );
     },
   );
 
@@ -1243,24 +1525,23 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const detach: ExternalDebug["Service"]["detach"] = Effect.fn("ExternalDebug.detach")(function* (
-    actor,
-    input,
-  ) {
-    return yield* attempt(async () => {
-      const session = sessions.get(input.sessionId);
-      if (!session) return;
-      if (session.actor !== actor) throw externalDebugFailure("session_missing");
-      for (const run of runs.values()) {
-        if (run.sessionId === input.sessionId) {
-          run.cancelled = true;
-          await run.done;
+  const detach: ExternalDebug["Service"]["detach"] = Effect.fn("ExternalDebug.detach")(
+    function* (actor, input) {
+      return yield* attempt(async () => {
+        const session = sessions.get(input.sessionId);
+        if (!session) return;
+        if (session.actor !== actor) throw externalDebugFailure("session_missing");
+        for (const run of runs.values()) {
+          if (run.sessionId === input.sessionId) {
+            run.cancelled = true;
+            await run.done;
+          }
         }
-      }
-      sessions.delete(input.sessionId);
-      await closeSession(session);
-    });
-  });
+        sessions.delete(input.sessionId);
+        await closeSession(session);
+      });
+    },
+  );
 
   const subscribeSessions: ExternalDebug["Service"]["subscribeSessions"] = (actor) =>
     Stream.callback<ExcelSessionStreamEvent>(
@@ -1309,6 +1590,8 @@ const make = Effect.gen(function* () {
     detach,
     probe,
     benchmark,
+    workbook,
+    doctor,
     permissions,
     subscribeSessions,
     subscribeProbe,
@@ -1322,6 +1605,9 @@ export const layerLive = layer.pipe(
     Layer.succeed(ExternalDebugTransport, {
       open: (bundleId: string) => macWindowTransport.open!(bundleId),
       permissions: () => macPermissions(),
+      ...(macWindowTransport.appInfo
+        ? { appInfo: (bundleId: string) => macWindowTransport.appInfo!(bundleId) }
+        : {}),
       discover: (endpoint: string) =>
         endpoint.startsWith("mac:")
           ? macWindowTransport.discover(endpoint)

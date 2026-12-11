@@ -1,4 +1,4 @@
-import { EXCEL_EXTERNAL_APP } from "@t3tools/contracts";
+import { EXCEL_EXTERNAL_APP, type DoctorRequest } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 
 import * as ExternalDebug from "../../../excel/ExternalDebug.ts";
@@ -13,6 +13,12 @@ const actorForCaller = Effect.gen(function* () {
     "Cinderdeck Excel tools",
   );
   return ExternalDebug.externalDebugThreadOwner(threadScope.thread.threadId);
+});
+
+const doctor = Effect.fn("ExcelToolkit.doctor")(function* (input: DoctorRequest) {
+  const actor = yield* actorForCaller;
+  const debug = yield* ExternalDebug.ExternalDebug;
+  return yield* debug.doctor(actor, input);
 });
 
 const handlers = {
@@ -93,6 +99,29 @@ const handlers = {
       const debug = yield* ExternalDebug.ExternalDebug;
       return yield* debug.benchmark(actor, input);
     }),
+  ),
+
+  cinderdeck_excel_workbook: McpToolAccess.readsAsCaller((input) =>
+    Effect.gen(function* () {
+      const actor = yield* actorForCaller;
+      const debug = yield* ExternalDebug.ExternalDebug;
+      return yield* debug.workbook(actor, input);
+    }),
+  ),
+
+  cinderdeck_excel_eval: McpToolAccess.actsAsCaller((input) =>
+    Effect.gen(function* () {
+      const actor = yield* actorForCaller;
+      const debug = yield* ExternalDebug.ExternalDebug;
+      return yield* debug.workbook(actor, input);
+    }),
+  ),
+
+  // A check only reads; a fix changes the machine and needs a caller who may act.
+  cinderdeck_excel_doctor: McpToolAccess.either(
+    (input: DoctorRequest) => input.action === "fix",
+    McpToolAccess.actsAsCaller(doctor),
+    McpToolAccess.readsAsCaller(doctor),
   ),
 } satisfies McpToolAccess.Handlers<typeof ExcelToolkit.tools>;
 

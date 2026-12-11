@@ -1,73 +1,84 @@
-// Dev-only browser probe served through the add-in's dev-server proxy.
-// Plain browser JS without template literals so it embeds verbatim; never reads bodies or cookies.
-export const EXCEL_PROBE_SCRIPT = `/* Cinderdeck Excel performance probe v2 (development only) */
+// Dev-only probe served through the add-in's dev-server proxy. It never reads request
+// bodies, headers or cookies, and runs commands only on a loopback page or one whose
+// script tag carries data-cinderdeck-commands="allow".
+// Keep this plain ES5 browser JavaScript with no template literals: it embeds verbatim.
+export const EXCEL_PROBE_SCRIPT = String.raw`/* Cinderdeck Excel add-in probe (development only) */
 (function () {
   "use strict";
   var g = typeof globalThis !== "undefined" ? globalThis : self;
   if (g.__cinderdeckProbe) return;
+  var VERSION = 2;
   var perf = g.performance;
   var origin = perf && perf.timeOrigin ? perf.timeOrigin : Date.now() - (perf ? perf.now() : 0);
-  function now() { return perf ? origin + perf.now() : Date.now(); }
+  function now() {
+    if (!perf) return Date.now();
+    var p = perf.now(), wall = Date.now();
+    if (Math.abs(origin + p - wall) > 1000) origin = wall - p;
+    return origin + p;
+  }
   function at(relative) { return origin + relative; }
-  var script = typeof document !== "undefined" ? document.currentScript : null;
+  var doc = typeof document !== "undefined" ? document : null;
+  var script = doc ? doc.currentScript : null;
   var base = script && script.src ? new URL(".", script.src).href : new URL("/__cinderdeck/", g.location.href).href;
-  var endpoint = base + "excel-probe/events";
-  var clientId = g.crypto && g.crypto.randomUUID ? g.crypto.randomUUID() : String(Math.random()).slice(2) + String(Date.now());
+  var eventsEndpoint = base + "excel-probe/events", channelEndpoint = base + "excel-probe/channel";
+  function newId() { return g.crypto && g.crypto.randomUUID ? g.crypto.randomUUID() : String(Math.random()).slice(2) + String(Date.now()); }
+  var clientId = newId();
   var nativeFetch = typeof g.fetch === "function" ? g.fetch.bind(g) : null;
-
-  // Bounded O(1) ring buffer (2000 slots) so idle pages never allocate via Array.shift().
-  var MAX_QUEUE = 2000;
-  var ring = new Array(MAX_QUEUE);
-  var ringHead = 0, ringCount = 0;
   var dropped = 0, armed = false, office = null, loadedAfter = perf ? perf.now() : null;
-  var pendingSyncs = 0, pendingRequests = 0, inflight = false, timer = null, backoff = 1000;
+  var pendingSyncs = 0, pendingRequests = 0, inflight = false, timer = null, timerAt = 0, backoff = 1000;
+  var token = null, channelOn = false, channelBusy = false, channelFailures = 0, channelRetryAt = 0, channelGeneration = 0;
+  var channelController = null, channelWatchdog = null;
+  var results = [], flushWaiters = [], reloadPending = false, api = null;
+  // A fixed ring, so a chatty idle page never shifts or reallocates its buffer.
+  var MAX_QUEUE = 2000, ring = new Array(MAX_QUEUE), ringHead = 0, queued = 0;
+
+  // Commands run only for a page served from this Mac, or by explicit opt-in on the script tag.
+  function loopback(host) { return host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1"; }
+  var commandsAllowed = false;
+  try {
+    commandsAllowed = loopback(String(g.location.hostname).toLowerCase()) ||
+      !!(script && script.getAttribute && script.getAttribute("data-cinderdeck-commands") === "allow") ||
+      !!(doc && doc.querySelector && doc.querySelector("script[data-cinderdeck-commands=\"allow\"]"));
+  } catch (e) {}
 
   function push(event) {
-    if (ringCount >= MAX_QUEUE) {
-      ring[ringHead] = event;
-      ringHead = (ringHead + 1) % MAX_QUEUE;
-      dropped++;
-    } else {
-      ring[(ringHead + ringCount) % MAX_QUEUE] = event;
-      ringCount++;
-    }
-    if (armed && ringCount >= 160) flush();
+    if (queued >= MAX_QUEUE) { ring[ringHead] = event; ringHead = (ringHead + 1) % MAX_QUEUE; dropped++; }
+    else { ring[(ringHead + queued) % MAX_QUEUE] = event; queued++; }
+    if (armed) soon(queued >= 200 ? 0 : 100);
   }
-  function drain(limit) {
-    var take = Math.min(limit, ringCount);
-    var out = new Array(take);
-    for (var i = 0; i < take; i++) {
-      var idx = (ringHead + i) % MAX_QUEUE;
-      out[i] = ring[idx];
-      ring[idx] = undefined;
-    }
-    ringHead = (ringHead + take) % MAX_QUEUE;
-    ringCount -= take;
-    return out;
+  function shift() {
+    var event = ring[ringHead];
+    ring[ringHead] = undefined;
+    ringHead = (ringHead + 1) % MAX_QUEUE;
+    queued--;
+    return event;
   }
+  // Puts an unsent batch back in front. What no longer fits is the oldest, and is dropped.
   function restore(events) {
-    for (var i = events.length - 1; i >= 0; i--) {
-      if (ringCount >= MAX_QUEUE) { dropped++; break; }
+    var skip = Math.max(0, events.length - (MAX_QUEUE - queued));
+    dropped += skip;
+    for (var i = events.length - 1; i >= skip; i--) {
       ringHead = (ringHead - 1 + MAX_QUEUE) % MAX_QUEUE;
       ring[ringHead] = events[i];
-      ringCount++;
+      queued++;
     }
   }
-
   function own(url) { return typeof url === "string" && url.indexOf("/__cinderdeck/") >= 0; }
   function clean(raw) {
-    try {
-      var u = new URL(String(raw), g.location.href);
-      return u.protocol === "http:" || u.protocol === "https:" ? u.origin + u.pathname : u.protocol;
-    } catch (e) {
-      return "";
-    }
+    try { var u = new URL(String(raw), g.location.href); return u.protocol === "http:" || u.protocol === "https:" ? u.origin + u.pathname : u.protocol; }
+    catch (e) { return ""; }
+  }
+  // Common credential forms never leave the page, whatever text they appear in.
+  function scrub(value, limit) {
+    return String(value).slice(0, limit * 2)
+      .replace(/(https?:\/\/[^\s"'<>?#]+)[?#][^\s"'<>]*/gi, "$1")
+      .replace(/\bBearer\s+[^\s"',;}<>]+/gi, "Bearer [redacted]")
+      .replace(/\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, "[redacted token]")
+      .slice(0, limit);
   }
   function describe(value) {
     if (typeof value === "string") return value;
-    if (value && typeof value === "object" && "message" in value) {
-      return (value.name || "Error") + ": " + value.message + (value.code ? " (" + value.code + ")" : "");
-    }
+    if (value && typeof value === "object" && "message" in value) return (value.name || "Error") + ": " + value.message + (value.code ? " (" + value.code + ")" : "");
     try { return JSON.stringify(value); } catch (e) { return String(value); }
   }
   function code(error) {
@@ -76,36 +87,165 @@ export const EXCEL_PROBE_SCRIPT = `/* Cinderdeck Excel performance probe v2 (dev
     return String(error.code || error.name || "Error") + location;
   }
   function settle(result, ok, failed) {
-    return result && typeof result.then === "function"
-      ? result.then(function (value) { ok(); return value; }, function (error) { failed(error); throw error; })
-      : (ok(), result);
+    return result && typeof result.then === "function" ? result.then(function (value) { ok(); return value; }, function (error) { failed(error); throw error; }) : (ok(), result);
   }
-  function extractActionCount(ctx) {
+  // What Office.js recorded about a failed batch: the statement and where it ran.
+  function debugOf(error) {
     try {
-      var req = ctx && (ctx.m_pendingRequest || ctx._pendingRequest || ctx.pendingRequest);
-      if (!req) return undefined;
-      var list = req.m_actions || req._actions || req.actions;
-      if (list && typeof list.length === "number") return list.length;
+      if (!error || typeof error !== "object") return null;
+      var info = error.debugInfo && typeof error.debugInfo === "object" ? error.debugInfo : null;
+      if (!info && !error.code) return null;
+      var out = { code: scrub(error.code || (info && info.code) || error.name || "Error", 160), message: scrub((info && info.message) || error.message || "", 2000) };
+      if (info) {
+        if (info.errorLocation) out.location = scrub(info.errorLocation, 500);
+        if (info.statement) out.statement = scrub(info.statement, 600);
+        if (info.surroundingStatements && info.surroundingStatements.length) {
+          out.surrounding = [];
+          for (var i = 0; i < info.surroundingStatements.length && i < 10; i++) out.surrounding.push(scrub(info.surroundingStatements[i], 400));
+        }
+        if (info.innerError && info.innerError.code) out.innerCode = scrub(info.innerError.code, 160);
+      }
+      return out;
+    } catch (e) { return null; }
+  }
+
+  // The add-in's own call site of a sync: the first stack frame outside this probe and
+  // Office.js, as function@origin+path:line:column. Bounded to 500 lookups a second.
+  var OFFICE_FRAME = /appsforoffice\.microsoft\.com|\.cdn\.office\.net|officeapps\.live\.com|\/office(?:\.debug)?\.js|\/office-js\/|\/(?:excel|word|powerpoint|outlook|onenote|visio)-(?:mac|web|win32|ios|android)-[\d.]+(?:\.debug)?\.js|oteljs|o15apptofilemappingtable/i;
+  var siteBudget = 500, siteWindow = 0;
+  function siteUrl(raw) {
+    try {
+      var u = new URL(raw);
+      if (u.protocol === "http:" || u.protocol === "https:") return (u.origin + u.pathname).slice(0, 200);
     } catch (e) {}
-    return undefined;
+    return String(raw).split(/[?#]/)[0].slice(0, 200);
+  }
+  function parseFrame(line) {
+    var text = String(line).replace(/^\s+|\s+$/g, ""), name = "", where = text, match;
+    if (/^at\s/.test(text)) {
+      // V8: "at name (url:line:column)" or "at url:line:column".
+      var body = text.replace(/^at\s+/, "");
+      match = /^(.*?)\s*\((.*)\)$/.exec(body);
+      if (match) { name = match[1].replace(/^(?:async|new)\s+/, ""); where = match[2]; } else where = body;
+    } else {
+      // JavaScriptCore: "name@url:line:column", or a bare location.
+      var split = text.indexOf("@");
+      if (split >= 0) { name = text.slice(0, split); where = text.slice(split + 1); }
+    }
+    match = /^(.*):(\d+):(\d+)$/.exec(where);
+    if (!match || !match[1] || match[1].indexOf("[native code]") >= 0) return "";
+    if (own(match[1]) || match[1].indexOf("cinderdeck-excel-probe.js") >= 0 || OFFICE_FRAME.test(match[1])) return "";
+    return name.slice(0, 80) + "@" + siteUrl(match[1]) + ":" + match[2] + ":" + match[3];
+  }
+  function callSite() {
+    if (!armed) return "";
+    var current = now();
+    if (current - siteWindow >= 1000) { siteWindow = current; siteBudget = 500; }
+    if (siteBudget <= 0) return "";
+    siteBudget--;
+    var stack = new Error().stack;
+    if (typeof stack !== "string") return "";
+    var lines = stack.split("\n");
+    for (var i = 0; i < lines.length && i < 40; i++) {
+      var site = parseFrame(lines[i]);
+      if (site) return site;
+    }
+    return "";
   }
 
   // Office.js: request batches and their round trips to the host.
-  var contexts = typeof WeakMap === "function" ? new WeakMap() : null, runSequence = 0, officeHooked = false;
+  var contexts = typeof WeakMap === "function" ? new WeakMap() : null, internalContexts = typeof WeakSet === "function" ? new WeakSet() : null;
+  var rawExcelRun = null, runSequence = 0, officeHooked = false;
+  function internalExcelRun(batch) {
+    var runner = rawExcelRun || (g.Excel && g.Excel.run);
+    if (typeof runner !== "function") return Promise.reject(problem("unsupported", "This page does not have the Excel Office.js runtime loaded."));
+    return runner.call(g.Excel, function (context) {
+      try { if (internalContexts && context && typeof context === "object") internalContexts.add(context); } catch (e) {}
+      return batch(context);
+    });
+  }
+  var extendedSet = false, extendedPrevious;
+  // Statement-level error detail costs Office.js time, so it is on only while collecting.
+  function applyExtended() {
+    try {
+      var config = g.OfficeExtension && g.OfficeExtension.config;
+      if (!config) return;
+      if (armed && !extendedSet) { extendedPrevious = config.extendedErrorLogging; config.extendedErrorLogging = true; extendedSet = true; }
+      else if (!armed && extendedSet) { config.extendedErrorLogging = extendedPrevious; extendedSet = false; }
+    } catch (e) {}
+  }
+  function lowerFirst(value) { var name = String(value || "method"); return (name.charAt(0).toLowerCase() + name.slice(1)).slice(0, 120); }
+  // Reads the queued request without changing it. Office.js keeps it in private fields, so
+  // an unfamiliar shape reports only a count.
+  function describeActions(context) {
+    if (!context || !("m_pendingRequest" in context)) return null;
+    var request = context.m_pendingRequest;
+    if (request === null || request === undefined) return { count: 0, summary: armed ? { total: 0, reads: 0, writes: 0, methods: 0, loadAll: 0, top: [] } : null };
+    var list = request.m_actions || request._actions;
+    if (!list || typeof list.length !== "number") return null;
+    var total = list.length;
+    if (!armed) return { count: total, summary: null };
+    var summary = { total: total, reads: 0, writes: 0, methods: 0, loadAll: 0, top: [] }, names = {}, shaped = 0;
+    var paths = request.m_referencedObjectPaths || request.m_instantiatedObjectPaths || null;
+    for (var i = 0; i < total && i < 200; i++) {
+      var action = list[i], info = action && (action.actionInfo || action.m_actionInfo), label = "";
+      if (!info || typeof info.ActionType !== "number") continue;
+      shaped++;
+      if (info.ActionType === 2) {
+        var query = info.QueryInfo;
+        summary.reads++;
+        var sel = query && query.Select, exp = query && query.Expand, wildcard = false;
+        if (sel && sel.length) {
+          for (var si = 0; si < sel.length; si++) if (/^(?:\*|\$all|.*\/\*)$/.test(String(sel[si]))) { wildcard = true; break; }
+        }
+        if (!query || wildcard || !((sel && sel.length) || (exp && exp.length))) summary.loadAll++;
+        label = "load";
+      } else if (info.ActionType === 3) {
+        var operation = typeof action.operationType === "number" ? action.operationType : action.m_operationType;
+        summary.methods++;
+        if (action.isWriteOperation === true || (typeof operation === "number" && operation !== 1)) summary.writes++;
+        label = lowerFirst(info.Name);
+      } else if (info.ActionType === 4 || info.ActionType === 7) {
+        summary.writes++;
+        label = info.ActionType === 4 ? "set " + lowerFirst(info.Name) : "set";
+      } else if (info.ActionType === 1 && paths) {
+        var path = paths[info.ObjectPathId], pathInfo = path && (path.objectPathInfo || path.m_objectPathInfo);
+        if (pathInfo && pathInfo.ObjectPathType === 3 && pathInfo.Name) { summary.methods++; label = lowerFirst(pathInfo.Name); }
+      }
+      if (label) names[label] = (names[label] || 0) + 1;
+    }
+    if (total && !shaped) return { count: total, summary: null };
+    var keys = Object.keys(names).sort(function (a, b) { return names[b] - names[a] || (a < b ? -1 : 1); });
+    for (var k = 0; k < keys.length && k < 8; k++) summary.top.push({ name: keys[k], count: names[keys[k]] });
+    return { count: total, summary: summary };
+  }
   function instrumentOffice() {
     var extension = g.OfficeExtension;
     var proto = extension && extension.ClientRequestContext && extension.ClientRequestContext.prototype;
     if (proto && typeof proto.sync === "function" && !proto.sync.__cinderdeck) {
       var sync = proto.sync;
       var wrappedSync = function () {
-        var actions = extractActionCount(this);
-        var run = contexts ? contexts.get(this) : null;
+        var isInternal = false;
+        try { isInternal = !!(internalContexts && internalContexts.has(this)); } catch (e) {}
+        if (isInternal) return sync.apply(this, arguments);
+        var described = null, site = "";
+        try { described = describeActions(this); } catch (e) {}
+        try { site = callSite(); } catch (e) {}
+        var run = null;
+        try { run = contexts ? contexts.get(this) : null; } catch (e) {}
         if (run) run.syncs++;
         var t0 = now();
         pendingSyncs++;
         var done = function (ok, error) {
           pendingSyncs = Math.max(0, pendingSyncs - 1);
-          push({ k: "sync", t0: t0, t1: now(), n: run ? "run " + run.id : "", c: actions, ok: ok, x: ok ? "" : code(error) });
+          try {
+            var event = { k: "sync", t0: t0, t1: now(), n: run ? "run " + run.id : "", ok: ok, x: ok ? "" : code(error) };
+            if (run) event.r = run.id;
+            if (described) { if (described.count) event.c = described.count; if (described.summary) event.a = described.summary; }
+            if (site) event.st = site;
+            if (!ok) { var debug = debugOf(error); if (debug) event.d = debug; }
+            push(event);
+          } catch (e) {}
         };
         var result;
         try { result = sync.apply(this, arguments); } catch (error) { done(false, error); throw error; }
@@ -118,6 +258,7 @@ export const EXCEL_PROBE_SCRIPT = `/* Cinderdeck Excel performance probe v2 (dev
       var ns = g[host];
       if (!ns || typeof ns.run !== "function" || ns.run.__cinderdeck) return;
       var run = ns.run;
+      if (host === "Excel" && !rawExcelRun) rawExcelRun = run;
       var wrappedRun = function () {
         var args = Array.prototype.slice.call(arguments), index = args.length - 1, batch = args[index];
         if (typeof batch !== "function") return run.apply(this, arguments);
@@ -127,7 +268,7 @@ export const EXCEL_PROBE_SCRIPT = `/* Cinderdeck Excel performance probe v2 (dev
           return batch.apply(this, arguments);
         };
         var finish = function (ok, error) {
-          push({ k: "run", t0: t0, t1: now(), n: host + " run " + info.id, c: info.syncs, ok: ok, x: ok ? "" : code(error) });
+          try { push({ k: "run", t0: t0, t1: now(), n: host + " run " + info.id, r: info.id, c: info.syncs, ok: ok, x: ok ? "" : code(error) }); } catch (e) {}
         };
         var result;
         try { result = run.apply(this, args); } catch (error) { finish(false, error); throw error; }
@@ -136,17 +277,14 @@ export const EXCEL_PROBE_SCRIPT = `/* Cinderdeck Excel performance probe v2 (dev
       wrappedRun.__cinderdeck = true;
       try { ns.run = wrappedRun; } catch (e) {}
     });
+    applyExtended();
     if (g.Office && typeof g.Office.onReady === "function" && !officeHooked) {
       officeHooked = true;
       try {
         g.Office.onReady().then(function (info) {
           var diagnostics = null;
           try { diagnostics = g.Office.context && g.Office.context.diagnostics; } catch (e) {}
-          office = [
-            info && info.host,
-            (info && info.platform) || (diagnostics && diagnostics.platform),
-            diagnostics && diagnostics.version
-          ].filter(Boolean).join(" ");
+          office = [info && info.host, (info && info.platform) || (diagnostics && diagnostics.platform), diagnostics && diagnostics.version].filter(Boolean).join(" ");
           push({ k: "ready", t: now(), x: office });
           instrumentOffice();
         });
@@ -212,15 +350,12 @@ export const EXCEL_PROBE_SCRIPT = `/* Cinderdeck Excel performance probe v2 (dev
       entry.transferSize === 0 && entry.decodedBodySize > 0 ? "cache" : ""
     ].filter(Boolean).join(" ");
   }
-  var hasLongTaskObserver = false;
   function observe(type, handle) {
     try {
       if (typeof PerformanceObserver !== "function") return false;
       new PerformanceObserver(function (list) { list.getEntries().forEach(handle); }).observe({ type: type, buffered: true });
       return true;
-    } catch (e) {
-      return false;
-    }
+    } catch (e) { return false; }
   }
   try { if (perf && perf.setResourceTimingBufferSize) perf.setResourceTimingBufferSize(1000); } catch (e) {}
   observe("resource", function (entry) {
@@ -234,16 +369,31 @@ export const EXCEL_PROBE_SCRIPT = `/* Cinderdeck Excel performance probe v2 (dev
   observe("paint", function (entry) { push({ k: "paint", t: at(entry.startTime), n: entry.name }); });
   observe("mark", function (entry) { push({ k: "mark", t: at(entry.startTime), n: entry.name }); });
   observe("measure", function (entry) { push({ k: "measure", t0: at(entry.startTime), t1: at(entry.startTime + entry.duration), n: entry.name }); });
-  hasLongTaskObserver = observe("longtask", function (entry) {
-    if (entry.duration > 50) push({ k: "jank", t0: at(entry.startTime), t1: at(entry.startTime + entry.duration), x: "longtask" });
+  var hasLongTasks = observe("longtask", function (entry) {
+    if (armed && entry.duration > 50) push({ k: "jank", t0: at(entry.startTime), t1: at(entry.startTime + entry.duration), x: "longtask" });
   });
 
   // Console and failures. Blackbox this script in Web Inspector to keep original call sites.
+  function describeCheap(value) {
+    if (typeof value === "string") return value;
+    if (typeof value === "number" || typeof value === "boolean" || value === null || value === undefined) return String(value);
+    if (value && typeof value === "object" && "message" in value) return (value.name || "Error") + ": " + value.message + (value.code ? " (" + value.code + ")" : "");
+    if (Array.isArray(value)) return value.length <= 8 ? describe(value) : "[Array(" + value.length + ")]";
+    if (value && typeof value === "object") {
+      var tag = value.constructor && value.constructor.name ? value.constructor.name : "Object";
+      if (tag === "Object" && Object.keys(value).length <= 8) return describe(value);
+      return "[" + tag + "]";
+    }
+    return String(value);
+  }
   ["log", "info", "warn", "error", "debug"].forEach(function (level) {
     var original = g.console && g.console[level];
     if (typeof original !== "function") return;
     g.console[level] = function () {
-      try { push({ k: "console", t: now(), l: level, x: Array.prototype.slice.call(arguments, 0, 10).map(describe).join(" ").slice(0, 2000) }); } catch (e) {}
+      try {
+        var fmt = armed || level === "error" || level === "warn" ? describe : describeCheap;
+        push({ k: "console", t: now(), l: level, x: Array.prototype.slice.call(arguments, 0, 10).map(fmt).join(" ").slice(0, 2000) });
+      } catch (e) {}
       return original.apply(this, arguments);
     };
   });
@@ -251,85 +401,608 @@ export const EXCEL_PROBE_SCRIPT = `/* Cinderdeck Excel performance probe v2 (dev
     g.addEventListener("error", function (event) {
       push({ k: "error", t: now(), x: describe(event.error || event.message), n: event.filename ? clean(event.filename) + ":" + event.lineno : "" });
     });
-    g.addEventListener("unhandledrejection", function (event) {
-      push({ k: "error", t: now(), x: "Unhandled rejection: " + describe(event.reason) });
-    });
+    g.addEventListener("unhandledrejection", function (event) { push({ k: "error", t: now(), x: "Unhandled rejection: " + describe(event.reason) }); });
   }
 
-  // Main-thread stalls (WebKit fallback when Long Tasks API is absent): timer/RAF drift > 50 ms while visible.
-  if (!hasLongTaskObserver) {
+  // Main-thread stalls where there is no Long Tasks API (WebKit): timer drift beyond
+  // 50 ms while visible.
+  if (!hasLongTasks) {
     var tick = perf ? perf.now() : 0;
     setInterval(function () {
       if (!perf) return;
       var current = perf.now(), lag = current - tick - 100;
-      if (armed && lag > 50 && (typeof document === "undefined" || document.visibilityState === "visible")) {
-        push({ k: "jank", t0: at(tick + 100), t1: at(current), x: "timer-drift" });
-      }
+      if (armed && lag > 50 && (!doc || doc.visibilityState === "visible")) push({ k: "jank", t0: at(tick + 100), t1: at(current), x: "timer-drift" });
       tick = current;
     }, 100);
   }
 
+  // Delivery. While a collector is armed, events leave shortly after they happen and a
+  // heartbeat keeps delivery times current; idle pages only hold the channel open. Without
+  // the channel the page polls instead.
+  function envelope(events, droppedCount) {
+    var message = {
+      v: VERSION, sent: now(), dropped: droppedCount, events: events,
+      client: { id: clientId, page: clean(g.location.href), title: doc ? String(doc.title).slice(0, 200) : "", office: office, loadedAfter: loadedAfter, pendingSyncs: pendingSyncs, pendingRequests: pendingRequests, visible: !doc || doc.visibilityState !== "hidden", commands: commandsAllowed, version: VERSION }
+    };
+    if (token) message.token = token;
+    return message;
+  }
+  function post(url, body, keepalive, signal) {
+    var options = { method: "POST", body: body, credentials: "omit", cache: "no-store", keepalive: !!keepalive, headers: { "content-type": "text/plain", "x-cinderdeck-probe": "1" } };
+    if (signal) options.signal = signal;
+    return nativeFetch(url, options).then(function (response) {
+      if (response.ok) return response.json();
+      var failure = new Error(String(response.status));
+      failure.reset = response.status === 409;
+      throw failure;
+    });
+  }
+  // Cinderdeck no longer recognizes this page's token: start over as a new client.
+  function rotate() {
+    clientId = newId();
+    token = null;
+    results = [];
+    if (channelWatchdog !== null) { clearTimeout(channelWatchdog); channelWatchdog = null; }
+    if (channelController) { try { channelController.abort(); } catch (e) {} channelController = null; }
+    channelGeneration++;
+    channelBusy = false;
+    if (api) api.clientId = clientId;
+    if (channelOn && !reloadPending) setTimeout(channel, 0);
+  }
+  function setArmed(next) {
+    if (next === armed) return;
+    armed = next;
+    applyExtended();
+    if (armed) soon(0);
+  }
+  function adopt(reply) {
+    if (!reply) return;
+    if (typeof reply.token === "string" && reply.token) token = reply.token;
+    setArmed(!!reply.armed);
+    if (reply.channel === true && !channelOn && now() >= channelRetryAt) { channelOn = true; channelFailures = 0; channel(); }
+  }
+  function soon(delay) {
+    var due = Date.now() + delay;
+    if (timer !== null && timerAt <= due) return;
+    if (timer !== null) clearTimeout(timer);
+    timerAt = due;
+    timer = setTimeout(function () { timer = null; flush(); }, delay);
+  }
   function schedule() {
-    clearTimeout(timer);
-    var delay = armed ? (ringCount > 40 ? 120 : 250) : backoff;
-    timer = setTimeout(flush, delay);
+    if (armed && queued) soon(queued >= 200 ? 0 : 100);
+    else if (!channelOn) soon(armed ? 250 : backoff);
+    else if (armed) soon(2000);
   }
-  function flush() {
-    if (inflight || !nativeFetch) return;
+  function takeBatch() {
+    if (!armed || !queued) return [];
+    var MAX_BATCH_BYTES = 400000;
+    var batch = [], bytes = 1024;
+    while (queued && batch.length < 500) {
+      var next = ring[ringHead], encoded = "";
+      try { encoded = JSON.stringify(next); } catch (e) { shift(); dropped++; continue; }
+      if (encoded.length > MAX_BATCH_BYTES) { shift(); dropped++; continue; }
+      if (batch.length && bytes + encoded.length + 1 > MAX_BATCH_BYTES) break;
+      batch.push(shift());
+      bytes += encoded.length + 1;
+    }
+    return batch;
+  }
+  function flush(done) {
+    if (inflight || !nativeFetch) { if (done) done(); return; }
     inflight = true;
-    var events = armed ? drain(500) : [];
-    var body = JSON.stringify({
-      v: 2,
-      sent: now(),
-      dropped: dropped,
-      events: events,
-      client: {
-        id: clientId,
-        page: clean(g.location.href),
-        title: typeof document !== "undefined" ? String(document.title).slice(0, 200) : "",
-        office: office,
-        loadedAfter: loadedAfter,
-        pendingSyncs: pendingSyncs,
-        pendingRequests: pendingRequests
+    if (timer !== null) { clearTimeout(timer); timer = null; }
+    var events = takeBatch(), reported = dropped;
+    var body = JSON.stringify(envelope(events, reported));
+    post(eventsEndpoint, body, body.length < 60000).then(function (reply) {
+      dropped = Math.max(0, dropped - reported);
+      backoff = 1000;
+      adopt(reply);
+    }, function (error) {
+      if (events.length) restore(events);
+      if (error && error.reset) rotate();
+      else { setArmed(false); backoff = Math.min(backoff * 2, 10000); }
+    }).then(function () {
+      inflight = false;
+      if (done) done();
+      var waiting = flushWaiters;
+      flushWaiters = [];
+      for (var i = 0; i < waiting.length; i++) waiting[i]();
+      schedule();
+    });
+  }
+  // Resolves once everything queued at the call has been sent.
+  function flushNow() {
+    return new Promise(function (resolve) {
+      var attempt = function () {
+        if (inflight) flushWaiters.push(attempt);
+        else flush(resolve);
+      };
+      attempt();
+    });
+  }
+  function channel() {
+    if (channelBusy || !channelOn || !nativeFetch || reloadPending) return;
+    channelBusy = true;
+    var generation = ++channelGeneration, finished = false;
+    var sending = results.splice(0, results.length);
+    var message = envelope([], 0);
+    message.results = sending;
+    message.waitMs = 20000;
+    var controller = typeof AbortController === "function" ? new AbortController() : null;
+    channelController = controller;
+    var failed = function (error) {
+      if (finished || generation !== channelGeneration) return;
+      finished = true;
+      clearTimeout(watchdog);
+      if (channelWatchdog === watchdog) channelWatchdog = null;
+      if (channelController === controller) channelController = null;
+      channelBusy = false;
+      results = sending.concat(results).slice(0, 16);
+      if (error && error.reset) { rotate(); return; }
+      channelFailures++;
+      if (channelFailures >= 3) {
+        // This dev server does not carry the channel: poll, and try it again later.
+        channelOn = false;
+        channelFailures = 0;
+        channelRetryAt = now() + 30000;
+        schedule();
+        return;
       }
-    });
-    nativeFetch(endpoint, {
-      method: "POST",
-      body: body,
-      credentials: "omit",
-      cache: "no-store",
-      keepalive: body.length < 60000,
-      headers: { "content-type": "text/plain", "x-cinderdeck-probe": "1" }
-    })
-      .then(function (response) { if (!response.ok) throw new Error(String(response.status)); return response.json(); })
-      .then(function (reply) {
-        if (events.length) dropped = 0;
-        var wasArmed = armed;
-        armed = !!(reply && reply.armed);
-        backoff = 1000;
-        if (armed && (!wasArmed || ringCount > 0)) setTimeout(flush, 0);
-      }, function () {
-        if (events.length) restore(events);
-        armed = false;
-        backoff = Math.min(backoff * 2, 10000);
-      })
-      .then(function () { inflight = false; schedule(); });
+      setTimeout(channel, Math.min(500 * Math.pow(2, channelFailures), 10000));
+    };
+    var watchdog = setTimeout(function () {
+      if (controller) controller.abort();
+      failed(null);
+    }, 30000);
+    channelWatchdog = watchdog;
+    post(channelEndpoint, JSON.stringify(message), false, controller ? controller.signal : null).then(function (reply) {
+      if (finished || generation !== channelGeneration) return;
+      finished = true;
+      clearTimeout(watchdog);
+      if (channelWatchdog === watchdog) channelWatchdog = null;
+      if (channelController === controller) channelController = null;
+      channelBusy = false;
+      channelFailures = 0;
+      adopt(reply);
+      var commands = reply && reply.commands;
+      if (commands && commands.length) runCommands(commands.slice(0, 4), 0);
+      else channel();
+    }, failed);
   }
-  if (typeof g.addEventListener === "function") {
-    g.addEventListener("pagehide", function () {
-      if (armed) { inflight = false; flush(); }
+
+  // Commands: a fixed set, one at a time, each bounded in time and size.
+  function problem(code, message) { return { probe: true, code: code, message: message }; }
+  function failure(error) {
+    if (error && error.probe === true) return { code: error.code, message: error.message };
+    if (error && error.name === "EvalError") return { code: "eval_blocked", message: "This page's Content Security Policy does not allow evaluating code. Add 'unsafe-eval' to script-src in the development build." };
+    var debug = debugOf(error);
+    var detail = debug && debug.location ? " at " + debug.location : "";
+    return { code: String((error && error.code) || "failed").slice(0, 80), message: scrub(describe(error) + detail, 2000) };
+  }
+  function clampInt(value, minimum, maximum, fallback) {
+    var number = Math.floor(Number(value));
+    return isFinite(number) ? Math.max(minimum, Math.min(maximum, number)) : fallback;
+  }
+  function bounded(value) {
+    var json;
+    try { json = JSON.stringify(value); } catch (e) { throw problem("too_large", "The result could not be serialized."); }
+    if (json !== undefined && json.length > 200000) throw problem("too_large", "The result exceeded 200 KB. Narrow the request.");
+    return value;
+  }
+  function execute(command, next) {
+    var started = now(), finished = false, id = String(command && command.id), name = String(command && command.name);
+    var limit = Math.max(100, Math.min(30000, Number(command && command.timeoutMs) || 5000));
+    var finish = function (ok, value, error) {
+      if (finished) return;
+      finished = true;
+      clearTimeout(watchdog);
+      var result = { id: id, ok: ok, ms: Math.round(now() - started) };
+      if (ok) result.value = value; else result.error = error;
+      results.push(result);
+      next();
+    };
+    var watchdog = setTimeout(function () { finish(false, null, problem("timeout", "The add-in page did not finish " + name + " within " + Math.round(limit) + " ms.")); }, limit);
+    if (!commandsAllowed) return finish(false, null, problem("commands_disabled", "This page is not served from localhost, so it ignores commands. Tag the probe script with data-cinderdeck-commands=\"allow\" to opt in."));
+    var handler = Object.prototype.hasOwnProperty.call(handlers, name) ? handlers[name] : null;
+    if (!handler) return finish(false, null, problem("unsupported", "This probe does not support the " + name + " command."));
+    try {
+      Promise.resolve(handler(command.args && typeof command.args === "object" ? command.args : {})).then(function (value) {
+        var checked;
+        try { checked = bounded(value); } catch (error) { return finish(false, null, failure(error)); }
+        finish(true, checked);
+      }, function (error) { finish(false, null, failure(error)); });
+    } catch (error) { finish(false, null, failure(error)); }
+  }
+  function runCommands(list, index) {
+    if (reloadPending) return deliverThenReload();
+    if (index >= list.length) return channel();
+    execute(list[index], function () { runCommands(list, index + 1); });
+  }
+  // The reload is acknowledged before it happens, so the caller is not left waiting.
+  function deliverThenReload() {
+    var message = envelope([], 0), reloaded = false;
+    message.results = results.splice(0, results.length);
+    message.waitMs = 0;
+    var go = function () { if (reloaded) return; reloaded = true; try { g.location.reload(); } catch (e) {} };
+    setTimeout(go, 1500);
+    post(channelEndpoint, JSON.stringify(message), true).then(go, go);
+  }
+
+  function requireExcel() {
+    if (!g.Excel || typeof g.Excel.run !== "function") throw problem("unsupported", "Excel.run is not available in this page. Open the add-in inside Excel and wait for Office.onReady.");
+  }
+  function supported(version) {
+    try { return !!g.Office.context.requirements.isSetSupported("ExcelApi", version); } catch (e) { return false; }
+  }
+  var API_VERSIONS = ["1.19", "1.18", "1.17", "1.16", "1.15", "1.14", "1.13", "1.12", "1.11", "1.10", "1.9", "1.8", "1.7", "1.6", "1.5", "1.4", "1.3", "1.2", "1.1"];
+  function apiVersion() {
+    for (var i = 0; i < API_VERSIONS.length; i++) if (supported(API_VERSIONS[i])) return API_VERSIONS[i];
+    return "";
+  }
+  function officeContext(key) {
+    try {
+      var context = g.Office && g.Office.context, diagnostics = context && context.diagnostics;
+      return String((diagnostics && diagnostics[key]) || (context && context[key]) || "").slice(0, 100);
+    } catch (e) { return ""; }
+  }
+  function documentName() {
+    try {
+      var url = String(g.Office.context.document.url || "");
+      return url.split(/[\\\/]/).pop().slice(0, 500);
+    } catch (e) { return ""; }
+  }
+  function short(value, limit) { return value === null || value === undefined ? "" : String(value).slice(0, limit || 500); }
+  function cell(value) {
+    if (value === null || value === undefined) return null;
+    if (typeof value === "number") return isFinite(value) ? value : String(value);
+    if (typeof value === "boolean") return value;
+    return String(value).slice(0, 1000);
+  }
+  function cellText(value) { return value === null || value === undefined ? "" : String(value).slice(0, 1000); }
+  function sheetOf(address) {
+    var bang = address.lastIndexOf("!");
+    return bang > 0 ? address.slice(0, bang).replace(/^'|'$/g, "").replace(/''/g, "'") : "";
+  }
+  var RANGE_PROPERTIES = { values: "values", formulas: "formulas", numberFormats: "numberFormat", valueTypes: "valueTypes", text: "text" };
+  function rangeData(range, fields, totalRows, totalColumns) {
+    var address = short(range.address), sheet = sheetOf(address);
+    var data = { address: address, rowCount: range.rowCount, columnCount: range.columnCount, totalRows: totalRows, totalColumns: totalColumns, truncated: range.rowCount < totalRows || range.columnCount < totalColumns };
+    if (sheet) data.sheetName = sheet.slice(0, 500);
+    for (var f = 0; f < fields.length; f++) {
+      var grid = range[RANGE_PROPERTIES[fields[f]]], convert = fields[f] === "values" ? cell : cellText;
+      if (!grid || typeof grid.length !== "number") continue;
+      var rows = [];
+      for (var r = 0; r < grid.length && r < 500; r++) {
+        var row = [];
+        for (var c = 0; grid[r] && c < grid[r].length && c < 100; c++) row.push(convert(grid[r][c]));
+        rows.push(row);
+      }
+      data[fields[f]] = rows;
+    }
+    return data;
+  }
+  // One Excel.run and two round trips: collections first, then what depends on them.
+  function workbookSnapshot(args) {
+    requireExcel();
+    var previewRows = clampInt(args.previewRows, 1, 50, 20), previewColumns = clampInt(args.previewColumns, 1, 26, 12);
+    var attempt = function (withSelection) {
+      return internalExcelRun(function (context) {
+        var workbook = context.workbook, has13 = supported("1.3"), has14 = supported("1.4"), has17 = supported("1.7");
+        if (has17) workbook.load("name");
+        var application = workbook.application;
+        application.load("calculationMode");
+        var sheets = workbook.worksheets;
+        sheets.load("items/name,items/id,items/visibility,items/position");
+        var active = sheets.getActiveWorksheet();
+        active.load("name");
+        var tables = workbook.tables;
+        tables.load(has13 ? "items/name,items/id,items/showHeaders,items/showTotals" : "items/name,items/id");
+        var names = has14 ? workbook.names : null;
+        if (names) names.load(has17 ? "items/name,items/type,items/value,items/formula,items/scope" : "items/name,items/type,items/value,items/scope");
+        var selection = withSelection ? workbook.getSelectedRange() : null;
+        if (selection) selection.load("address,rowCount,columnCount");
+        return context.sync().then(function () {
+          var sheetItems = sheets.items.slice(0, 100), tableItems = tables.items.slice(0, 100), nameItems = names ? names.items.slice(0, 200) : [];
+          var used = sheetItems.map(function (sheet) {
+            var range = has14 ? sheet.getUsedRangeOrNullObject(true) : sheet.getUsedRange(true);
+            range.load("address,rowCount,columnCount");
+            return range;
+          });
+          var tableParts = tableItems.map(function (table) {
+            var range = table.getRange(), sheet = table.worksheet, columns = table.columns;
+            range.load("address,rowCount");
+            sheet.load("name");
+            columns.load("items/name");
+            return { range: range, sheet: sheet, columns: columns };
+          });
+          var nameSheets = nameItems.map(function (item) {
+            if (item.scope !== "Worksheet") return null;
+            var sheet = item.worksheetOrNullObject;
+            sheet.load("name");
+            return sheet;
+          });
+          var preview = null;
+          if (selection) {
+            var rows = Math.min(selection.rowCount, previewRows), columns = Math.min(selection.columnCount, previewColumns);
+            preview = rows < selection.rowCount || columns < selection.columnCount ? selection.getCell(0, 0).getResizedRange(rows - 1, columns - 1) : selection;
+            preview.load("address,rowCount,columnCount,values,formulas");
+          }
+          return context.sync().then(function () {
+            var result = {
+              workbookName: has17 ? short(workbook.name) : documentName(),
+              host: officeContext("host") || "Excel",
+              platform: officeContext("platform"),
+              version: officeContext("version"),
+              excelApiVersion: apiVersion(),
+              calculationMode: short(application.calculationMode, 100),
+              activeSheet: short(active.name),
+              sheets: sheetItems.map(function (sheet, index) {
+                var range = used[index], empty = range.isNullObject === true;
+                var entry = { id: short(sheet.id), name: short(sheet.name), visibility: short(sheet.visibility, 100), position: sheet.position, usedRangeAddress: empty ? null : short(range.address) };
+                if (!empty) { entry.rowCount = range.rowCount; entry.columnCount = range.columnCount; }
+                return entry;
+              }),
+              selection: preview ? rangeData(preview, ["values", "formulas"], selection.rowCount, selection.columnCount) : null,
+              tables: tableItems.map(function (table, index) {
+                var part = tableParts[index], header = has13 && table.showHeaders === false ? 0 : 1, totals = has13 && table.showTotals === true ? 1 : 0;
+                return {
+                  id: short(table.id), name: short(table.name), sheetName: short(part.sheet.name), address: short(part.range.address),
+                  rowCount: Math.max(0, part.range.rowCount - header - totals), headerCount: header,
+                  columns: part.columns.items.slice(0, 64).map(function (column) { return short(column.name); })
+                };
+              }),
+              namedItems: nameItems.map(function (item, index) {
+                var entry = { name: short(item.name), type: short(item.type, 100), scope: short(item.scope, 100) };
+                if (has17 && item.formula !== undefined && item.formula !== null) entry.formula = short(typeof item.formula === "string" ? item.formula : describe(item.formula), 4000);
+                if (item.value !== undefined && item.value !== null) entry.value = short(typeof item.value === "string" ? item.value : describe(item.value), 4000);
+                var sheet = nameSheets[index];
+                if (sheet && sheet.isNullObject !== true) entry.sheetName = short(sheet.name);
+                return entry;
+              }),
+              capturedAt: now()
+            };
+            // Keep the shape and drop the bulkiest parts until it fits.
+            if (JSON.stringify(result).length > 200000 && result.selection) { delete result.selection.values; delete result.selection.formulas; result.selection.truncated = true; }
+            if (JSON.stringify(result).length > 200000) result.namedItems = result.namedItems.slice(0, 40);
+            if (JSON.stringify(result).length > 200000) result.tables = result.tables.map(function (table) { table.columns = table.columns.slice(0, 8); return table; });
+            return result;
+          });
+        });
+      });
+    };
+    // A chart or shape selection has no range; the rest of the snapshot is still useful.
+    return attempt(true).then(null, function (error) {
+      if (error && error.probe === true) throw error;
+      return attempt(false).then(null, function () { throw error; });
     });
   }
-  push({ k: "probe", t: now(), x: "Probe v2 loaded " + Math.round(loadedAfter || 0) + " ms after navigation start" });
-  g.__cinderdeckProbe = {
-    version: 2,
+  function readRange(args) {
+    requireExcel();
+    var fields = [], requested = Array.isArray(args.include) && args.include.length ? args.include : ["values"];
+    for (var i = 0; i < requested.length; i++) if (Object.prototype.hasOwnProperty.call(RANGE_PROPERTIES, requested[i]) && fields.indexOf(requested[i]) < 0) fields.push(requested[i]);
+    var maxRows = clampInt(args.previewRows, 1, 500, 500), maxColumns = clampInt(args.previewColumns, 1, 100, 100);
+    return internalExcelRun(function (context) {
+      var workbook = context.workbook, range, sheetName = typeof args.sheetName === "string" ? args.sheetName : "";
+      if (typeof args.name === "string" && args.name) {
+        range = (sheetName ? workbook.worksheets.getItem(sheetName).names : workbook.names).getItem(args.name).getRange();
+      } else if (typeof args.address === "string" && args.address) {
+        var address = args.address, bang = address.lastIndexOf("!");
+        if (bang > 0) { sheetName = sheetName || sheetOf(address); address = address.slice(bang + 1); }
+        range = (sheetName ? workbook.worksheets.getItem(sheetName) : workbook.worksheets.getActiveWorksheet()).getRange(address);
+      } else range = workbook.getSelectedRange();
+      range.load("address,rowCount,columnCount");
+      return context.sync().then(function () {
+        // At most 5,000 cells (and within requested preview bounds), kept from the top-left corner.
+        var totalRows = range.rowCount, totalColumns = range.columnCount;
+        var columns = Math.min(totalColumns, maxColumns), rows = Math.min(totalRows, maxRows, Math.max(1, Math.floor(5000 / Math.max(1, columns))));
+        var clipped = rows < totalRows || columns < totalColumns ? range.getCell(0, 0).getResizedRange(rows - 1, columns - 1) : range;
+        clipped.load(["address", "rowCount", "columnCount"].concat(fields.map(function (field) { return RANGE_PROPERTIES[field]; })).join(","));
+        return context.sync().then(function () {
+          var data = rangeData(clipped, fields, totalRows, totalColumns);
+          var droppable = ["text", "valueTypes", "numberFormats", "formulas"];
+          for (var d = 0; d < droppable.length && JSON.stringify(data).length > 195000; d++) {
+            if (data[droppable[d]]) { delete data[droppable[d]]; data.truncated = true; }
+          }
+          return data;
+        });
+      });
+    });
+  }
+
+  var INTERESTING = "button,a[href],input,select,textarea,label,h1,h2,h3,h4,h5,h6,p,li,td,th,img,form,dialog,summary,[role],[aria-label],[data-testid]";
+  var STRIPPED = "script,style,noscript,template,iframe,object,embed,link,input[type=password]";
+  function tagOf(element) { return String((element && element.tagName) || "").toLowerCase(); }
+  function elementText(element) {
+    var tag = tagOf(element);
+    if (tag === "input" || tag === "textarea" || tag === "select") {
+      // Field values can be credentials or workbook data; describe the field instead.
+      if (String(element.type || "").toLowerCase() === "password") return "";
+      return scrub(element.getAttribute("aria-label") || element.getAttribute("placeholder") || element.getAttribute("name") || "", 300);
+    }
+    if (tag === "img") return scrub(element.getAttribute("alt") || "", 300);
+    return scrub(String(element.innerText || element.textContent || "").replace(/\s+/g, " ").replace(/^ | $/g, ""), 300);
+  }
+  function shown(element, rect) {
+    if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+    try {
+      var style = typeof g.getComputedStyle === "function" ? g.getComputedStyle(element) : null;
+      return !style || (style.visibility !== "hidden" && style.display !== "none");
+    } catch (e) { return true; }
+  }
+  function sanitizedHtml(root) {
+    if (!root || typeof root.cloneNode !== "function") return "";
+    var tag = tagOf(root);
+    if (STRIPPED.split(",").indexOf(tag) >= 0 || (tag === "input" && String(root.type || "").toLowerCase() === "password")) return "";
+    var copy = root.cloneNode(true), i;
+    var removed = copy.querySelectorAll(STRIPPED);
+    for (i = 0; i < removed.length; i++) if (removed[i].parentNode) removed[i].parentNode.removeChild(removed[i]);
+    var all = [copy], nested = copy.querySelectorAll("*");
+    for (i = 0; i < nested.length; i++) all.push(nested[i]);
+    for (i = 0; i < all.length; i++) {
+      var element = all[i], attributes = element.attributes ? Array.prototype.slice.call(element.attributes) : [];
+      if (tagOf(element) === "textarea") element.textContent = "";
+      for (var a = 0; a < attributes.length; a++) {
+        var name = String(attributes[a].name).toLowerCase(), value = String(attributes[a].value);
+        if (name === "value" || name === "srcdoc" || name.indexOf("on") === 0) element.removeAttribute(attributes[a].name);
+        else if (/^\s*(?:data|javascript):/i.test(value)) element.setAttribute(attributes[a].name, value.replace(/^\s*(data|javascript):[\s\S]*$/i, "$1:"));
+      }
+    }
+    return scrub(String(copy.outerHTML || ""), 20000);
+  }
+  function domSummary(args) {
+    if (!doc || typeof doc.querySelectorAll !== "function") throw problem("unsupported", "This page has no document to inspect.");
+    var selector = typeof args.selector === "string" && args.selector ? args.selector : "", matched;
+    try { matched = doc.querySelectorAll(selector || INTERESTING); } catch (e) { throw problem("invalid_selector", "The selector is not valid CSS for this page."); }
+    var elements = [];
+    for (var i = 0; i < matched.length && elements.length < 150; i++) {
+      var element = matched[i], rect = typeof element.getBoundingClientRect === "function" ? element.getBoundingClientRect() : null;
+      // An explicit selector lists what it matched; the default lists what is on screen.
+      if (!selector && !shown(element, rect)) continue;
+      var entry = { tag: tagOf(element).slice(0, 64) };
+      if (element.id) entry.id = short(element.id);
+      var classes = typeof element.className === "string" ? element.className.replace(/\s+/g, " ").replace(/^ | $/g, "") : "";
+      if (classes) entry.classes = classes.slice(0, 500);
+      var role = element.getAttribute && element.getAttribute("role");
+      if (role) entry.role = String(role).slice(0, 64);
+      var label = elementText(element);
+      if (label) entry.text = label;
+      if (rect) entry.rect = { x: Math.round(rect.left), y: Math.round(rect.top), width: Math.round(rect.width), height: Math.round(rect.height) };
+      elements.push(entry);
+    }
+    var result = {
+      title: short(doc.title), url: clean(g.location.href),
+      viewport: { width: Math.max(0, Math.round(g.innerWidth || 0)), height: Math.max(0, Math.round(g.innerHeight || 0)) },
+      elementCount: matched.length, elements: elements
+    };
+    if (args.html === true) result.html = sanitizedHtml(selector ? matched[0] : doc.body);
+    return result;
+  }
+
+  // Development evaluation. The guard below catches accidental credential reads; it is
+  // not a sandbox, which is why the page-level gate above decides whether commands run.
+  var LEAK = /document\s*\.\s*cookie|\blocalStorage\b|\bsessionStorage\b|\bindexedDB\b|\bgetAccessToken(?:Async)?\b|\bgetAuthContext\b/;
+  function typeName(value) { return value === null ? "null" : Array.isArray(value) ? "array" : typeof value; }
+  // Cycle-safe and bounded: depth 6, 200 keys, 500 items, 4,000-character strings.
+  function serialize(root) {
+    var ancestors = [], budget = 200000;
+    function walk(value, depth) {
+      var type = typeof value;
+      if (budget <= 0) return "[truncated]";
+      if (value === null || type === "boolean") { budget -= 5; return value; }
+      if (type === "number") { budget -= 10; return isFinite(value) ? value : String(value); }
+      if (type === "string") { var text = value.length > 4000 ? value.slice(0, 4000) + "..." : value; budget -= text.length + 2; return text; }
+      if (type === "undefined") return "[undefined]";
+      if (type === "function") return "[Function" + (value.name ? " " + value.name : "") + "]";
+      if (type !== "object") return String(value).slice(0, 200);
+      if (ancestors.indexOf(value) >= 0) return "[Circular]";
+      if (depth >= 6) return Array.isArray(value) ? "[Array]" : "[Object]";
+      ancestors.push(value);
+      try {
+        var out, i;
+        if (value instanceof Date) return isNaN(value.getTime()) ? "Invalid Date" : value.toISOString();
+        if (typeof value.nodeType === "number" && typeof value.nodeName === "string") return "[" + value.nodeName + "]";
+        if (value instanceof Error || (typeof value.message === "string" && typeof value.stack === "string")) {
+          out = { name: String(value.name || "Error"), message: scrub(value.message, 4000) };
+          if (value.code) out.code = String(value.code).slice(0, 160);
+          var debug = debugOf(value);
+          if (debug) out.debugInfo = debug;
+          return out;
+        }
+        // Office API objects expose their loaded properties through toJSON.
+        if (typeof value.toJSON === "function") {
+          var json = value.toJSON();
+          if (json !== value) return walk(json, depth + 1);
+        }
+        if (Array.isArray(value) || (typeof value.length === "number" && typeof value.BYTES_PER_ELEMENT === "number")) {
+          out = [];
+          for (i = 0; i < value.length && i < 500; i++) out.push(walk(value[i], depth + 1));
+          if (value.length > 500) out.push("[" + (value.length - 500) + " more]");
+          return out;
+        }
+        var keys = Object.keys(value);
+        out = {};
+        for (i = 0; i < keys.length && i < 200; i++) {
+          var item;
+          try { item = value[keys[i]]; } catch (e) { item = "[unreadable]"; }
+          if (item === undefined) continue;
+          budget -= keys[i].length + 3;
+          out[keys[i].slice(0, 200)] = walk(item, depth + 1);
+        }
+        if (keys.length > 200) out["[truncated]"] = (keys.length - 200) + " more keys";
+        return out;
+      } catch (e) {
+        return "[unserializable]";
+      } finally {
+        ancestors.pop();
+      }
+    }
+    return walk(root, 0);
+  }
+  function compile(parameters, body) {
+    try { return { run: Function.apply(null, parameters.concat([body])) }; }
+    catch (error) {
+      if (error && error.name === "SyntaxError") return { syntax: error };
+      throw error;
+    }
+  }
+  function evaluate(args) {
+    var source = typeof args.code === "string" ? args.code : "", excel = args.mode === "excel";
+    if (!source.replace(/\s+/g, "")) throw problem("invalid_request", "Code is required.");
+    if (LEAK.test(source)) throw problem("blocked", "The development evaluator refuses code that reads cookies, web storage or access tokens.");
+    if (excel) requireExcel();
+    var parameters = excel ? ["context", "Excel", "Office"] : ["Excel", "Office"];
+    var statements = "return (async function () {\n" + source + "\n}).call(this);";
+    var compiled = excel ? compile(parameters, statements) : compile(parameters, "return (async function () { return (\n" + source + "\n); }).call(this);");
+    // Statements are accepted where an expression was expected, as in a console.
+    if (compiled.syntax && !excel) { var retry = compile(parameters, statements); if (retry.run) compiled = retry; }
+    var started = now();
+    var answer = function (result) { result.durationMs = Math.round(now() - started); return result; };
+    var report = function (error) {
+      var result = { resultType: "error", preview: scrub(describe(error), 2000), isError: true, errorMessage: scrub(describe(error), 4000) };
+      var debug = debugOf(error);
+      if (debug) result.debugInfo = debug;
+      return answer(result);
+    };
+    if (!compiled.run) return report(compiled.syntax);
+    var runner = compiled.run, outcome;
+    try {
+      outcome = excel ? g.Excel.run(function (context) { return runner.call(g, context, g.Excel, g.Office); }) : runner.call(g, g.Excel, g.Office);
+    } catch (error) { return report(error); }
+    return Promise.resolve(outcome).then(function (value) {
+      var data = serialize(value), preview;
+      try { preview = typeof data === "string" ? data : JSON.stringify(data); } catch (e) { preview = String(data); }
+      var result = { resultType: typeName(value), preview: String(preview === undefined ? "undefined" : preview).slice(0, 2000) };
+      if (value !== undefined) result.value = data;
+      return answer(result);
+    }, report);
+  }
+
+  var handlers = {
+    ping: function () { return { pong: true, at: now(), version: VERSION, office: office, armed: armed, pendingSyncs: pendingSyncs, pendingRequests: pendingRequests }; },
+    flush: function () { return flushNow().then(function () { return { flushed: true, at: now() }; }); },
+    workbookSnapshot: workbookSnapshot,
+    readRange: readRange,
+    domSummary: domSummary,
+    reload: function (args) {
+      if (pendingSyncs > 0 && args.force !== true) throw problem("busy", pendingSyncs + " Office sync" + (pendingSyncs === 1 ? " is" : "s are") + " still running. Retry when finished, or pass force to reload anyway.");
+      reloadPending = true;
+      return { reloading: true };
+    },
+    eval: evaluate
+  };
+
+  if (typeof g.addEventListener === "function") g.addEventListener("pagehide", function () { if (armed) { inflight = false; flush(); } });
+  if (doc && typeof doc.addEventListener === "function") doc.addEventListener("visibilitychange", function () { soon(0); });
+  push({ k: "probe", t: now(), x: "Probe loaded " + Math.round(loadedAfter || 0) + " ms after navigation start" });
+  api = {
+    version: VERSION,
     clientId: clientId,
     mark: function (name) { if (perf && perf.mark) perf.mark(String(name)); },
     measure: function (name, startMark, endMark) {
       if (!perf || !perf.measure) return;
       try {
-        if (typeof endMark !== "undefined") perf.measure(String(name), String(startMark), String(endMark));
-        else if (typeof startMark !== "undefined") perf.measure(String(name), String(startMark));
+        if (endMark !== undefined) perf.measure(String(name), String(startMark), String(endMark));
+        else if (startMark !== undefined) perf.measure(String(name), String(startMark));
         else perf.measure(String(name));
       } catch (e) {}
     },
@@ -340,6 +1013,7 @@ export const EXCEL_PROBE_SCRIPT = `/* Cinderdeck Excel performance probe v2 (dev
       try { return settle(task(), finish, finish); } catch (error) { finish(); throw error; }
     }
   };
+  g.__cinderdeckProbe = api;
   flush();
 })();
 //# sourceURL=cinderdeck-excel-probe.js

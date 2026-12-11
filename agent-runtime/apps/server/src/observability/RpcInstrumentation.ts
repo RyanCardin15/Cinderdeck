@@ -297,6 +297,8 @@ const RPC_AGGREGATES = {
   [WS_METHODS.excelProbe]: "excel",
   [WS_METHODS.excelBenchmark]: "excel",
   [WS_METHODS.excelPermissions]: "excel",
+  [WS_METHODS.excelWorkbook]: "excel",
+  [WS_METHODS.excelDoctor]: "excel",
   [WS_METHODS.subscribeExcelSessions]: "excel",
   [WS_METHODS.subscribeExcelProbe]: "excel",
 } as const satisfies Readonly<Record<WsRpcMethod, string>>;

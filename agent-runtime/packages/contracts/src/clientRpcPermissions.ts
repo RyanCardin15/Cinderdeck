@@ -120,6 +120,8 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.excelDetach]: AuthOrchestrationOperateScope,
   [WS_METHODS.excelProbe]: AuthOrchestrationOperateScope,
   [WS_METHODS.excelBenchmark]: AuthOrchestrationOperateScope,
+  [WS_METHODS.excelWorkbook]: AuthOrchestrationOperateScope,
+  [WS_METHODS.excelDoctor]: AuthOrchestrationOperateScope,
 } as const;
 export type ClientGuardedRpcTag = keyof typeof CLIENT_GUARDED_RPC_SCOPES;
 

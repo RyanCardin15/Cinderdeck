@@ -29,7 +29,15 @@ export const MAC_SCREEN_RECORDING_URL =
 export const MAC_ACCESSIBILITY_URL =
   "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
 
-export type ExcelPanelTab = "window" | "inspector" | "split" | "performance" | "setup";
+export type ExcelPanelTab =
+  | "window"
+  | "inspector"
+  | "split"
+  | "workbook"
+  | "console"
+  | "telemetry"
+  | "performance"
+  | "setup";
 
 export type ExcelZoomMode = "fit" | "width" | "100" | "150" | "200" | "300";
 
@@ -203,7 +211,9 @@ export function pickUnambiguousInspector(
   profile: ExternalAppProfile,
 ): DebugTarget | null {
   if (!profile.includeInspector) return null;
-  const inspectors = targets.filter((target) => classifyExcelTarget(target, profile) === "inspector");
+  const inspectors = targets.filter(
+    (target) => classifyExcelTarget(target, profile) === "inspector",
+  );
   return inspectors.length === 1 ? (inspectors[0] ?? null) : null;
 }
 
