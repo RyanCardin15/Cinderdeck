@@ -146,16 +146,27 @@ if [[ "$RUN_TESTS" == "1" ]]; then
   export PATH="$(dirname "$NODE_BINARY"):$RUNTIME_SOURCE/node_modules/.bin:$PATH"
   (
     cd "$RUNTIME_SOURCE"
-    vp run --filter @t3tools/contracts --filter @t3tools/shared --filter @t3tools/client-runtime --filter t3 --filter @t3tools/desktop --filter @t3tools/web typecheck
+    effect-tsgo vp check --no-fmt --no-lint packages/contracts packages/shared packages/client-runtime apps/server apps/desktop apps/web
     vp test run apps/desktop/src/cinderdeck/CinderdeckHost.test.ts \
       apps/desktop/src/cinderdeck/capturePrompt.test.ts \
       apps/web/src/components/capturePrompt/capturePromptModels.test.ts \
-      apps/server/src/excel/ExcelProbe.test.ts \
       apps/server/src/excel/ExcelBenchmark.test.ts \
-      apps/server/src/excel/ExternalDebugCDP.test.ts \
+      apps/server/src/excel/ExcelDiagnostics.test.ts \
+      apps/server/src/excel/ExcelDoctor.test.ts \
+      apps/server/src/excel/ExcelManifest.test.ts \
+      apps/server/src/excel/ExcelProbe.test.ts \
+      apps/server/src/excel/ExcelProbeScript.test.ts \
+      apps/server/src/excel/ExcelProbeSetup.test.ts \
+      apps/server/src/excel/ExcelProbeStore.test.ts \
+      apps/server/src/excel/ExcelWorkbook.test.ts \
+      apps/server/src/excel/ExcelXml.test.ts \
       apps/server/src/excel/ExternalDebug.test.ts \
+      apps/server/src/excel/ExternalDebugCDP.test.ts \
+      apps/server/src/excel/ExternalDebugMac.test.ts \
       apps/server/src/mcp/toolkits/excel/excel.test.ts \
-      apps/web/src/components/excel/ExcelPanel.test.tsx
+      apps/web/src/components/excel/ExcelPanel.test.tsx \
+      apps/web/src/components/excel/ExcelStudio.test.tsx \
+      apps/web/src/components/excel/analyzeOfficeBatching.test.ts
   )
 fi
 

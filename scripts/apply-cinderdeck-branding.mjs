@@ -151,6 +151,7 @@ function applyCoreBranding() {
       [/<title>T3 Code<\/title>/g, "<title>Cinderdeck</title>"],
       [/aria-label="T3 Code splash screen"/g, 'aria-label="Cinderdeck splash screen"'],
       [/alt="T3 Code"/g, 'alt="Cinderdeck"'],
+      [/T3 Code opens when it's done\./g, "Cinderdeck opens when it's done."],
     ])
   ) {
     touched.push("apps/web/index.html");
