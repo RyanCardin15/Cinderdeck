@@ -7,7 +7,7 @@ import {
   type MacPermissionsStatus,
   type SystemSettingsPane,
 } from "@t3tools/contracts";
-import { T, useGT } from "gt-react";
+import { T, useGT, useMessages } from "gt-react";
 import {
   Check,
   Copy,
@@ -31,7 +31,6 @@ import {
   SettingsSection,
 } from "~/components/settings/settingsLayout";
 import { updateClientSettings, useClientSettings } from "~/hooks/useSettings";
-import { m } from "~/i18n/messages";
 import { cn } from "~/lib/utils";
 import { readLocalApi } from "~/localApi";
 import { usePrimaryEnvironmentId } from "~/state/environments";
@@ -59,6 +58,7 @@ function makeProfileId(name: string, existingIds: ReadonlySet<string>): string {
 
 export function ExcelSettingsPanel() {
   const gt = useGT();
+  const m = useMessages();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const rawProfiles = useClientSettings((settings) => settings.externalAppProfiles);
   const profiles = resolveExternalAppProfiles(rawProfiles);

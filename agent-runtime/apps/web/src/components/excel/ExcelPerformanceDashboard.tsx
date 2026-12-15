@@ -45,7 +45,6 @@ import {
   SelectValue,
 } from "~/components/ui/select";
 import type { ComposerThreadTarget } from "~/composerDraftStore";
-import { m } from "~/i18n/messages";
 import { cn } from "~/lib/utils";
 import { excelEnvironment } from "~/state/excel";
 import { useAtomCommand } from "~/state/use-atom-command";
@@ -345,7 +344,7 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
     if (result._tag === "Failure") {
       const err = squashAtomCommandFailure(result);
       setActionError(
-        (err instanceof Error ? errorDisplayMessage(err, m) : null) ??
+        (err instanceof Error ? errorDisplayMessage(err, resolve) : null) ??
           gt`Probe ${{ action }} request failed.`,
       );
       return;
@@ -379,7 +378,7 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
     if (result._tag === "Failure") {
       const err = squashAtomCommandFailure(result);
       setActionError(
-        (err instanceof Error ? errorDisplayMessage(err, m) : null) ??
+        (err instanceof Error ? errorDisplayMessage(err, resolve) : null) ??
           gt`Failed to cancel benchmark.`,
       );
       return;
@@ -400,7 +399,7 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
     if (result._tag === "Failure") {
       const err = squashAtomCommandFailure(result);
       setActionError(
-        (err instanceof Error ? errorDisplayMessage(err, m) : null) ??
+        (err instanceof Error ? errorDisplayMessage(err, resolve) : null) ??
           gt`Failed to delete benchmark.`,
       );
       return;
@@ -420,7 +419,7 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
   const connectedClient =
     status?.clients.find((client) => client.connected) ?? status?.clients[0] ?? null;
   const summary = status?.summary ?? null;
-  const diagnostics = analyzeOfficeDiagnostics(events, studio.diagnostics);
+  const diagnostics = analyzeOfficeDiagnostics(events, studio.diagnostics, resolve);
   const filteredEvents = filterProbeEvents(events, levelFilter, categoryFilter);
   const visibleEvents = filteredEvents.slice(-MAX_DISPLAY_EVENTS).toReversed();
 

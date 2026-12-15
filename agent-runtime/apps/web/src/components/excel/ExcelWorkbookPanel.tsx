@@ -1,6 +1,6 @@
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import type { DomSummaryData, ScopedThreadRef } from "@t3tools/contracts";
-import { msg, T, useGT, Var } from "gt-react";
+import { type M, mSource, msg, T, useGT, useMessages, Var } from "gt-react";
 import {
   ChevronDownIcon,
   ChevronRightIcon,
@@ -18,7 +18,6 @@ import { type FormEvent, useEffect, useEffectEvent, useState } from "react";
 
 import { Button } from "~/components/ui/button";
 import type { ComposerThreadTarget } from "~/composerDraftStore";
-import { m } from "~/i18n/messages";
 import { excelEnvironment } from "~/state/excel";
 import { useAtomCommand } from "~/state/use-atom-command";
 
@@ -35,7 +34,7 @@ export const A1_REFERENCE_RE = new RegExp(
   "u",
 );
 
-const failureText = (value: unknown) =>
+const failureText = (value: unknown, m: M = mSource) =>
   typeof value === "object" && value !== null && "message" in value
     ? String(value.message)
     : m(msg("Couldn't reach the Excel add-in workbook bridge."));
@@ -52,6 +51,7 @@ export function ExcelWorkbookPanel({
   readonly onOpenDoctor: () => void;
 }) {
   const gt = useGT();
+  const m = useMessages();
   const workbook = useAtomCommand(excelEnvironment.workbook, { reportFailure: false });
   const probe = useAtomCommand(excelEnvironment.probe, { reportFailure: false });
   const studio = useExcelStudioStore((state) => selectExcelStudioThread(state, threadRef));
@@ -100,7 +100,7 @@ export function ExcelWorkbookPanel({
       store.setWorkbookSnapshot(threadRef, result.value.snapshot, result.value.clients);
       if (!sheetInput) setSheetInput(result.value.snapshot.activeSheet);
     } catch (cause) {
-      setError(failureText(cause));
+      setError(failureText(cause, m));
     } finally {
       setLoading(false);
     }
@@ -122,6 +122,10 @@ export function ExcelWorkbookPanel({
     ),
   );
 
+  const reportInitialFailure = useEffectEvent((cause: unknown) => {
+    setError(failureText(cause, m));
+  });
+
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- fetches the initial live workbook snapshot over RPC when the Workbook tab first becomes visible
   useEffect(() => {
     if (!visible || snapshot) return;
@@ -129,7 +133,7 @@ export function ExcelWorkbookPanel({
     void fetchInitialSnapshot(selectedClientId, controller.signal).then((result) => {
       if (controller.signal.aborted) return;
       if (result._tag === "Failure") {
-        setError(failureText(squashAtomCommandFailure(result)));
+        reportInitialFailure(squashAtomCommandFailure(result));
         return;
       }
       const store = useExcelStudioStore.getState();
@@ -186,7 +190,7 @@ export function ExcelWorkbookPanel({
       );
       setAddressInput(opts.address ?? opts.name ?? result.value.range.address);
     } catch (cause) {
-      setError(failureText(cause));
+      setError(failureText(cause, m));
     } finally {
       setRangeLoading(false);
     }
@@ -215,7 +219,7 @@ export function ExcelWorkbookPanel({
         setError(result.value.error?.message ?? gt`Couldn't read taskpane DOM summary.`);
       }
     } catch (cause) {
-      setError(failureText(cause));
+      setError(failureText(cause, m));
     }
   }
 
@@ -232,7 +236,7 @@ export function ExcelWorkbookPanel({
       },
     });
     if (result._tag === "Failure") {
-      setError(failureText(squashAtomCommandFailure(result)));
+      setError(failureText(squashAtomCommandFailure(result), m));
     } else if (!result.value.ok) {
       setError(result.value.error?.message ?? gt`Reload failed.`);
     } else {
@@ -256,7 +260,7 @@ export function ExcelWorkbookPanel({
         setNotice(gt`Probe armed, waiting for the Excel taskpane to report in.`);
       }
     } catch (cause) {
-      setError(failureText(cause));
+      setError(failureText(cause, m));
     } finally {
       setLoading(false);
     }

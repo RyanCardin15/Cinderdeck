@@ -46,7 +46,6 @@ import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
 import { Switch } from "~/components/ui/switch";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
-import { m } from "~/i18n/messages";
 import { cn } from "~/lib/utils";
 import { excelEnvironment } from "~/state/excel";
 import { useAtomCommand } from "~/state/use-atom-command";
@@ -463,7 +462,7 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
 
   const handleSessionErrorMessage = useEffectEvent((failure: unknown) => {
     return (
-      (failure instanceof Error ? errorDisplayMessage(failure, m) : null) ??
+      (failure instanceof Error ? errorDisplayMessage(failure, resolve) : null) ??
       gt`Window connection unavailable.`
     );
   });
@@ -693,7 +692,7 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
     if (result._tag === "Failure") {
       const error = squashAtomCommandFailure(result);
       const message =
-        (error instanceof Error ? errorDisplayMessage(error, m) : null) ??
+        (error instanceof Error ? errorDisplayMessage(error, resolve) : null) ??
         gt`Window command failed. Control has been disarmed.`;
       setControlError(message);
       setControlArmed(false);

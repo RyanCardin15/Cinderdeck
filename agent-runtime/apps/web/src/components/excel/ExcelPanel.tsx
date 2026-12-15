@@ -61,7 +61,6 @@ import {
 import { Switch } from "~/components/ui/switch";
 import type { DraftId } from "~/composerDraftStore";
 import { useClientSettings } from "~/hooks/useSettings";
-import { m } from "~/i18n/messages";
 import { observeResize } from "~/lib/observeResize";
 import { cn } from "~/lib/utils";
 import { readLocalApi } from "~/localApi";
@@ -424,7 +423,7 @@ export function ExcelPanel(props: ExcelPanelProps) {
       }
     }
     setErrorMessage(
-      (err instanceof Error ? errorDisplayMessage(err, m) : null) ??
+      (err instanceof Error ? errorDisplayMessage(err, resolve) : null) ??
         gt`Failed to attach to "${{ title: target.title }}".`,
     );
     return false;
@@ -464,7 +463,7 @@ export function ExcelPanel(props: ExcelPanelProps) {
       setConnecting(false);
       setStatusMessage(null);
       setErrorMessage(
-        (err instanceof Error ? errorDisplayMessage(err, m) : null) ??
+        (err instanceof Error ? errorDisplayMessage(err, resolve) : null) ??
           gt`Could not discover Mac windows. Check macOS permissions and helper availability.`,
       );
       return;
@@ -492,7 +491,7 @@ export function ExcelPanel(props: ExcelPanelProps) {
         setConnecting(false);
         setStatusMessage(null);
         setErrorMessage(
-          (err instanceof Error ? errorDisplayMessage(err, m) : null) ??
+          (err instanceof Error ? errorDisplayMessage(err, resolve) : null) ??
             gt`Could not launch Microsoft Excel.`,
         );
         return;
@@ -537,7 +536,7 @@ export function ExcelPanel(props: ExcelPanelProps) {
     if (result._tag === "Failure") {
       const err = squashAtomCommandFailure(result);
       setErrorMessage(
-        (err instanceof Error ? errorDisplayMessage(err, m) : null) ??
+        (err instanceof Error ? errorDisplayMessage(err, resolve) : null) ??
           gt`Failed to refresh Mac windows.`,
       );
       return;
@@ -558,7 +557,7 @@ export function ExcelPanel(props: ExcelPanelProps) {
     if (result._tag === "Failure") {
       const err = squashAtomCommandFailure(result);
       setErrorMessage(
-        (err instanceof Error ? errorDisplayMessage(err, m) : null) ??
+        (err instanceof Error ? errorDisplayMessage(err, resolve) : null) ??
           gt`Failed to detach window session.`,
       );
     }

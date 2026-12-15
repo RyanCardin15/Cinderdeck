@@ -291,25 +291,23 @@ vi.mock("gt-react", () => {
     if (Array.isArray(first)) return formatGt(first as unknown as TemplateStringsArray, ...rest);
     return (strings: TemplateStringsArray, ...values: unknown[]) => formatGt(strings, ...values);
   };
-  return {
-    T: ({ children }: { children?: ReactNode }) => children ?? null,
-    Var: ({ children }: { children?: ReactNode }) => children ?? null,
-    msg: msgMock,
-    useGT: () => formatGt,
-    useMessages: () => (text: string) => text,
-  };
-});
-
-vi.mock("~/i18n/messages", () => ({
-  m: (text: string, vars?: Record<string, unknown>) => {
+  const resolveMsg = (text: string, vars?: Record<string, unknown>) => {
     if (!vars) return text;
     let out = text;
     for (const [k, v] of Object.entries(vars)) {
       out = out.replaceAll(`{${k}}`, String(v));
     }
     return out;
-  },
-}));
+  };
+  return {
+    T: ({ children }: { children?: ReactNode }) => children ?? null,
+    Var: ({ children }: { children?: ReactNode }) => children ?? null,
+    msg: msgMock,
+    mSource: resolveMsg,
+    useGT: () => formatGt,
+    useMessages: () => resolveMsg,
+  };
+});
 
 vi.mock("~/components/ui/button", () => ({
   Button: ({

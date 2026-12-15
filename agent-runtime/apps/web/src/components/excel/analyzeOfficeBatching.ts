@@ -9,9 +9,9 @@ import type {
   WorkbookCellValue,
   WorkbookRangeData,
 } from "@t3tools/contracts";
-import { msg } from "gt-react";
+import { mSource, msg } from "gt-react";
 
-import { m } from "~/i18n/messages";
+import type { MessageResolver } from "~/i18n/messages";
 
 export interface OfficeSyncSpan {
   readonly sequence: number;
@@ -197,6 +197,7 @@ export function correlateOfficeRuns(events: ReadonlyArray<ProbeEvent>): OfficeRu
 export function analyzeOfficeDiagnostics(
   events: ReadonlyArray<ProbeEvent>,
   serverDiagnostics?: ProbeDiagnostics | null,
+  m: MessageResolver = mSource,
 ): ProbeDiagnostics {
   if (
     serverDiagnostics &&

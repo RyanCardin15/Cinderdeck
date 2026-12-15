@@ -7,7 +7,7 @@ import {
   type ScopedThreadRef,
   type SystemSettingsPane,
 } from "@t3tools/contracts";
-import { msg, T, useGT, Var } from "gt-react";
+import { type M, mSource, msg, T, useGT, useMessages, Var } from "gt-react";
 import {
   AlertTriangleIcon,
   CheckCircle2Icon,
@@ -37,7 +37,6 @@ import { Switch } from "~/components/ui/switch";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
 import type { ComposerThreadTarget } from "~/composerDraftStore";
 import { useComposerHandleContext } from "~/composerHandleContext";
-import { m } from "~/i18n/messages";
 import { readLocalApi } from "~/localApi";
 import { excelEnvironment } from "~/state/excel";
 import { useAtomCommand } from "~/state/use-atom-command";
@@ -61,14 +60,14 @@ const BUNDLER_OPTIONS: ReadonlyArray<{
   { id: "html", label: "HTML" },
 ];
 
-const formatBytes = (value: number | null) => {
+const formatBytes = (value: number | null, m: M = mSource) => {
   if (value === null) return m(msg("Unknown"));
   if (value >= 1_048_576) return `${(value / 1_048_576).toFixed(1)} MB`;
   if (value >= 1024) return `${Math.round(value / 1024)} KB`;
   return `${value} B`;
 };
 
-const failureText = (value: unknown) =>
+const failureText = (value: unknown, m: M = mSource) =>
   typeof value === "object" && value !== null && "message" in value
     ? String(value.message)
     : m(msg("Doctor command failed."));
@@ -110,6 +109,7 @@ export function ExcelDoctorSheet({
   readonly workspaceRoot?: string | null | undefined;
 }) {
   const gt = useGT();
+  const m = useMessages();
   const composerRef = useComposerHandleContext();
   const doctorCmd = useAtomCommand(excelEnvironment.doctor, { reportFailure: false });
   const probeCmd = useAtomCommand(excelEnvironment.probe, { reportFailure: false });
@@ -143,7 +143,7 @@ export function ExcelDoctorSheet({
       if (result._tag === "Failure") throw squashAtomCommandFailure(result);
       useExcelStudioStore.getState().setDoctorResult(threadRef, result.value);
     } catch (cause) {
-      setError(failureText(cause));
+      setError(failureText(cause, m));
     } finally {
       setLoading(false);
     }
@@ -163,6 +163,10 @@ export function ExcelDoctorSheet({
     ),
   );
 
+  const reportInitialFailure = useEffectEvent((cause: unknown) => {
+    setError(failureText(cause, m));
+  });
+
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- refreshes Excel Doctor diagnostics from the server whenever the Doctor sheet opens
   useEffect(() => {
     if (!open) return;
@@ -170,7 +174,7 @@ export function ExcelDoctorSheet({
     void runInitialCheck(workspaceRoot, controller.signal).then((result) => {
       if (controller.signal.aborted) return;
       if (result._tag === "Failure") {
-        setError(failureText(squashAtomCommandFailure(result)));
+        reportInitialFailure(squashAtomCommandFailure(result));
         return;
       }
       useExcelStudioStore.getState().setDoctorResult(threadRef, result.value);
@@ -222,7 +226,7 @@ export function ExcelDoctorSheet({
       }
       setConfirmCacheClear(false);
     } catch (cause) {
-      setError(failureText(cause));
+      setError(failureText(cause, m));
     } finally {
       setBusyFix("");
     }
@@ -248,7 +252,7 @@ export function ExcelDoctorSheet({
         setBundler(detected);
       }
     } catch (cause) {
-      setError(failureText(cause));
+      setError(failureText(cause, m));
     } finally {
       setSetupBusy(false);
     }
@@ -293,7 +297,7 @@ export function ExcelDoctorSheet({
         );
       }
     } catch (cause) {
-      setError(failureText(cause));
+      setError(failureText(cause, m));
     } finally {
       setSetupBusy(false);
     }
@@ -687,12 +691,12 @@ export function ExcelDoctorSheet({
                     <T>Cache directory access is restricted by macOS privacy permissions.</T>
                   ) : excelRunning ? (
                     <T>
-                      <Var>{formatBytes(doctor?.cache.totalBytes ?? null)}</Var> across{" "}
+                      <Var>{formatBytes(doctor?.cache.totalBytes ?? null, m)}</Var> across{" "}
                       <Var>{doctor?.cache.fileCount ?? "?"}</Var> files. Quit Excel before clearing.
                     </T>
                   ) : (
                     <T>
-                      <Var>{formatBytes(doctor?.cache.totalBytes ?? null)}</Var> across{" "}
+                      <Var>{formatBytes(doctor?.cache.totalBytes ?? null, m)}</Var> across{" "}
                       <Var>{doctor?.cache.fileCount ?? "?"}</Var> files.
                     </T>
                   )}

@@ -7,7 +7,7 @@ import type {
   DebugKey,
   ScopedThreadRef,
 } from "@t3tools/contracts";
-import { msg, T, useGT, useMessages } from "gt-react";
+import { type M, mSource, msg, T, useGT, useMessages } from "gt-react";
 import {
   CopyIcon,
   MessageSquarePlusIcon,
@@ -24,7 +24,6 @@ import { type FormEvent, useState } from "react";
 import { Button } from "~/components/ui/button";
 import type { ComposerThreadTarget } from "~/composerDraftStore";
 import { useComposerHandleContext } from "~/composerHandleContext";
-import { m } from "~/i18n/messages";
 import { excelEnvironment } from "~/state/excel";
 import { useAtomCommand } from "~/state/use-atom-command";
 
@@ -43,25 +42,25 @@ const PRESETS: ReadonlyArray<{
     id: "recalc",
     label: msg("Recalc (F9)"),
     name: "Workbook Recalc (F9)",
-    steps: [{ label: m(msg("Recalc")), action: "key", key: "F9" }],
+    steps: [{ label: msg("Recalc"), action: "key", key: "F9" }],
   },
   {
     id: "taskpane-click",
     label: msg("Taskpane click"),
     name: "Taskpane Interaction",
-    steps: [{ label: m(msg("Click taskpane")), action: "click", x: 0.85, y: 0.5 }],
+    steps: [{ label: msg("Click taskpane"), action: "click", x: 0.85, y: 0.5 }],
   },
   {
     id: "scroll-grid",
     label: msg("Scroll grid"),
     name: "Worksheet Scroll",
-    steps: [{ label: m(msg("Scroll sheet")), action: "scroll", x: 0.4, y: 0.5, deltaY: 320 }],
+    steps: [{ label: msg("Scroll sheet"), action: "scroll", x: 0.4, y: 0.5, deltaY: 320 }],
   },
 ];
 
 const BENCHMARK_KEYS = ["F9", "Enter", "F2", "Tab", "Escape", "ArrowDown"] as const;
 
-const failureText = (value: unknown) =>
+const failureText = (value: unknown, m: M = mSource) =>
   typeof value === "object" && value !== null && "message" in value
     ? String(value.message)
     : m(msg("Benchmark action failed."));
@@ -99,7 +98,7 @@ export function ExcelBenchmarkLauncher({
     setName(preset.name);
     const first = preset.steps[0];
     if (first) {
-      setStepLabel(first.label);
+      setStepLabel(resolve(first.label));
       if (
         first.action === "key" ||
         first.action === "click" ||
@@ -159,7 +158,7 @@ export function ExcelBenchmarkLauncher({
       const startedName = result.value.report?.name ?? name;
       onNotice(gt`Started benchmark "${{ name: startedName }}".`);
     } catch (cause) {
-      onError(failureText(cause));
+      onError(failureText(cause, resolve));
     } finally {
       setStarting(false);
     }
@@ -327,6 +326,7 @@ export function ExcelBenchmarkActions({
   readonly onError: (message: string) => void;
 }) {
   const gt = useGT();
+  const resolve = useMessages();
   const composerRef = useComposerHandleContext();
   const benchmark = useAtomCommand(excelEnvironment.benchmark, { reportFailure: false });
   const studio = useExcelStudioStore((state) => selectExcelStudioThread(state, threadRef));
@@ -348,7 +348,7 @@ export function ExcelBenchmarkActions({
       if (result.value.report) onReportUpdated(result.value.report);
       onNotice(gt`Benchmark cancelled.`);
     } catch (cause) {
-      onError(failureText(cause));
+      onError(failureText(cause, resolve));
     } finally {
       setBusy("");
     }
@@ -366,7 +366,7 @@ export function ExcelBenchmarkActions({
       onReportDeleted(report.id);
       onNotice(gt`Deleted benchmark "${{ name: report.name }}".`);
     } catch (cause) {
-      onError(failureText(cause));
+      onError(failureText(cause, resolve));
     } finally {
       setBusy("");
     }
@@ -392,7 +392,7 @@ export function ExcelBenchmarkActions({
           : gt`Copied JSON report to clipboard.`,
       );
     } catch (cause) {
-      onError(failureText(cause));
+      onError(failureText(cause, resolve));
     } finally {
       setBusy("");
     }
@@ -414,7 +414,7 @@ export function ExcelBenchmarkActions({
       setTagOpen(false);
       onNotice(gt`Tagged run as "${{ tag }}".`);
     } catch (cause) {
-      onError(failureText(cause));
+      onError(failureText(cause, resolve));
     } finally {
       setBusy("");
     }

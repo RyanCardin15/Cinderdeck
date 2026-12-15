@@ -84,14 +84,16 @@ fi
 PATCH_FILE="$(mktemp "${TMPDIR:-/tmp}/cinderdeck-upstream-sync.XXXXXX.patch")"
 trap 'rm -f "$PATCH_FILE"' EXIT
 
-# Generate upstream diff excluding non-product directories.
+# Generate upstream diff excluding non-product directories and unused alchemy patches.
 git diff --binary "$OLD_SHA" "$NEW_SHA" -- \
   ':(exclude).github' \
   ':(exclude).repos' \
   ':(exclude)apps/marketing' \
   ':(exclude)apps/docs' \
   ':(exclude)infra' \
-  ':(exclude)packaging' > "$PATCH_FILE"
+  ':(exclude)packaging' \
+  ':(exclude)patches/@alchemy.run__test@*.patch' \
+  ':(exclude)patches/alchemy@*.patch' > "$PATCH_FILE"
 
 printf 'Applying upstream diff into agent-runtime/ (3-way)...\n'
 if ! git apply --3way --directory=agent-runtime "$PATCH_FILE"; then

@@ -7,7 +7,7 @@ import {
   type ProbeSetup,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
-import { T, useGT, Var } from "gt-react";
+import { T, useGT, useMessages, Var } from "gt-react";
 import {
   AlertTriangle,
   Bot,
@@ -25,7 +25,6 @@ import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { type DraftId, useComposerDraftStore } from "~/composerDraftStore";
 import { useComposerHandleContext } from "~/composerHandleContext";
-import { m } from "~/i18n/messages";
 import { cn } from "~/lib/utils";
 import { excelEnvironment } from "~/state/excel";
 import { useAtomCommand } from "~/state/use-atom-command";
@@ -59,6 +58,7 @@ export interface ExcelProbeSetupWizardProps {
 export function ExcelProbeSetupWizard(props: ExcelProbeSetupWizardProps) {
   const { threadRef, composerDraftTarget, workspaceRoot } = props;
   const gt = useGT();
+  const m = useMessages();
   const probeCommand = useAtomCommand(excelEnvironment.probe, { reportFailure: false });
   const composerRef = useComposerHandleContext();
 
