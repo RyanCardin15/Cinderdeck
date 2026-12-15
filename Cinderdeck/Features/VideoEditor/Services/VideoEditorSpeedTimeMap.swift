@@ -18,9 +18,9 @@ import Foundation
 ///
 /// `scaleTimeRange` semantics: a span of original duration `d` at rate `r` becomes `d / r`
 /// on the scaled timeline (`r > 1` shortens → faster, `r < 1` lengthens → slower).
-struct SpeedTimeMap: Equatable {
+nonisolated struct SpeedTimeMap: Equatable, Sendable {
   /// A contiguous span on the ORIGINAL trim-relative timeline with a single playback rate.
-  struct Span: Equatable {
+  struct Span: Equatable, Sendable {
     let origStart: TimeInterval
     let origDuration: TimeInterval
     let rate: Double
@@ -28,6 +28,31 @@ struct SpeedTimeMap: Equatable {
     var origEnd: TimeInterval { origStart + origDuration }
     var scaledDuration: TimeInterval { origDuration / rate }
   }
+
+  /// Lightweight Sendable input descriptor for building a SpeedTimeMap from nonisolated contexts.
+  struct RateInterval: Equatable, Sendable {
+    let startTime: TimeInterval
+    let endTime: TimeInterval
+    let rate: Double
+    let isEnabled: Bool
+
+    init(startTime: TimeInterval, duration: TimeInterval, rate: Double, isEnabled: Bool = true) {
+      self.startTime = max(0, startTime)
+      self.endTime = self.startTime + max(0, duration)
+      self.rate = rate
+      self.isEnabled = isEnabled
+    }
+
+    init(startTime: TimeInterval, endTime: TimeInterval, rate: Double, isEnabled: Bool = true) {
+      self.startTime = max(0, startTime)
+      self.endTime = max(self.startTime, endTime)
+      self.rate = rate
+      self.isEnabled = isEnabled
+    }
+  }
+
+  private static let minRate: Double = 0.25
+  private static let maxRate: Double = 8.0
 
   /// Contiguous, sorted spans covering `[0, originalDuration]` (1x gaps included).
   let spans: [Span]
@@ -44,23 +69,39 @@ struct SpeedTimeMap: Equatable {
   // MARK: - Build
 
   /// Build from absolute speed segments + the trim window (absolute seconds).
+  @MainActor
   init(speedSegments: [SpeedSegment], trimStart: TimeInterval, trimEnd: TimeInterval) {
+    let intervals = speedSegments.map {
+      RateInterval(
+        startTime: $0.startTime,
+        endTime: $0.endTime,
+        rate: $0.rate,
+        isEnabled: $0.isEnabled
+      )
+    }
+    self.init(intervals: intervals, trimStart: trimStart, trimEnd: trimEnd)
+  }
+
+  /// Build from nonisolated rate intervals + the trim window (absolute seconds).
+  init(intervals: [RateInterval], trimStart: TimeInterval, trimEnd: TimeInterval) {
     let originalDuration = max(0, trimEnd - trimStart)
     self.originalDuration = originalDuration
 
     // 1. enabled, non-1x, clamped to trim window, converted to trim-relative, sorted.
-    let effective: [(start: TimeInterval, end: TimeInterval, rate: Double)] = speedSegments
+    let effective: [(start: TimeInterval, end: TimeInterval, rate: Double)] = intervals
       .filter { $0.isEnabled && $0.rate != 1.0 }
       .map { seg -> (TimeInterval, TimeInterval, Double) in
         let s = max(trimStart, min(seg.startTime, trimEnd))
         let e = max(trimStart, min(seg.endTime, trimEnd))
-        return (s - trimStart, e - trimStart, SpeedSegment.clampRate(seg.rate))
+        let clampedRate = min(max(seg.rate, Self.minRate), Self.maxRate)
+        return (s - trimStart, e - trimStart, clampedRate)
       }
       .filter { $0.1 - $0.0 > 0.0001 }
       .sorted { $0.0 < $1.0 }
 
     // 2. tile [0, originalDuration]; clamp defensively against any residual overlap.
     var spans: [Span] = []
+    spans.reserveCapacity(effective.count * 2 + 1)
     var cursor: TimeInterval = 0
     for seg in effective {
       let start = max(seg.start, cursor) // defensive: skip already-covered region

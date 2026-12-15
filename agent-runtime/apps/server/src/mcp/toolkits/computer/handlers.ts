@@ -19,15 +19,18 @@ const caller = McpInvocationContext.requireMcpCapability("computer").pipe(
       .map(encodeURIComponent)
       .join(":"),
   ),
-  Effect.mapError(() => new ComputerUseError({ code: "disabled" })),
+  Effect.mapError((cause) => new ComputerUseError({ code: "disabled", cause })),
 );
 
 // ComputerUse checks the live computer-use settings before every operation and batch step.
 export const layer = McpToolAccess.toLayer(ComputerToolkit, {
-  computer_status: McpToolAccess.readsAsCaller(() =>
+  computer_status: McpToolAccess.readsAsCaller((input) =>
     Effect.gen(function* () {
       yield* caller;
-      return yield* (yield* ComputerUse.ComputerUse).status;
+      const computer = yield* ComputerUse.ComputerUse;
+      return input.includeWindows
+        ? yield* computer.statusWith({ includeWindows: true })
+        : yield* computer.status;
     }),
   ),
 });

@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Exercise the real isolated worker transport.
+// oxlint-disable effecttsgo/node-builtin-import -- Exercise the real isolated worker transport.
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -180,6 +180,15 @@ it("validates worker responses strictly without leaking malformed input", () => 
     sentBack: true,
     via: "accessibility",
     permissions: { accessibility: true, screenRecording: false },
+    windows: [
+      {
+        id: 9,
+        app: "Calculator",
+        title: "Calculator",
+        bounds: { x: 10, y: 20, width: 100, height: 80 },
+      },
+    ],
+    targetBounds: { x: 0, y: 0, width: 30, height: 30 },
     snapshot: {
       app: "Calculator",
       pid: 42,
@@ -217,6 +226,17 @@ it("validates worker responses strictly without leaking malformed input", () => 
   };
   expect(Driver.parseWorkerResponse(JSON.stringify(validSnapshot))).toEqual(validSnapshot);
 
+  // Accepts image/jpeg captures and wait_for delivery.
+  const validJpegSnapshot = {
+    ...validSnapshot,
+    via: "wait_for",
+    snapshot: {
+      ...validSnapshot.snapshot,
+      image: { ...validSnapshot.snapshot.image, mimeType: "image/jpeg" },
+    },
+  };
+  expect(Driver.parseWorkerResponse(JSON.stringify(validJpegSnapshot))).toEqual(validJpegSnapshot);
+
   const validError = {
     ok: false,
     sentBack: true,
@@ -249,8 +269,18 @@ it("validates worker responses strictly without leaking malformed input", () => 
       ok: true,
       snapshot: {
         ...validSnapshot.snapshot,
-        image: { ...validSnapshot.snapshot.image, mimeType: "image/jpeg" },
+        image: { ...validSnapshot.snapshot.image, mimeType: "image/webp" },
       },
+    }),
+    JSON.stringify({
+      ok: true,
+      windows: [
+        { id: "bad", app: "Calculator", title: null, bounds: { x: 0, y: 0, width: 1, height: 1 } },
+      ],
+    }),
+    JSON.stringify({
+      ok: true,
+      targetBounds: { x: 0, y: 0, width: "bad", height: 10 },
     }),
     JSON.stringify({
       ok: true,

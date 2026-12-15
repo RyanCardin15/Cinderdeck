@@ -11,21 +11,41 @@ const PixelCoordinate = Schema.Number.check(
   Schema.isFinite(),
   Schema.isBetween({ minimum: 0, maximum: 100_000 }),
 );
+const StageCoordinate = Schema.Number.check(
+  Schema.isFinite(),
+  Schema.isBetween({ minimum: -20_000, maximum: 100_000 }),
+);
+const WindowDimension = Schema.Int.check(Schema.isBetween({ minimum: 100, maximum: 10_000 }));
 /** A pixel in the latest window capture of the app (includeImage=true). */
 const ImagePoint = Schema.Struct({ x: PixelCoordinate, y: PixelCoordinate });
 const ElementName = Schema.String.check(Schema.isMaxLength(500));
 const ElementRole = Schema.String.check(Schema.isMaxLength(64));
+export const DynamicTargetQuery = Schema.Struct({
+  name: ElementName,
+  role: Schema.optionalKey(ElementRole),
+});
+export type DynamicTargetQuery = typeof DynamicTargetQuery.Type;
 /** An element of the same snapshot, by ref or exact name (plus role when names repeat). */
-const ElementRef = Schema.Union([
-  Schema.Struct({ ref: Schema.Int }),
-  Schema.Struct({ name: ElementName, role: Schema.optionalKey(ElementRole) }),
-]);
+const ElementRef = Schema.Union([Schema.Struct({ ref: Schema.Int }), DynamicTargetQuery]);
 const KeySpec = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(64));
 const KeyRepeat = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 50 }));
 const MenuPath = Schema.Array(
   Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(200)),
 ).check(Schema.isMinLength(1), Schema.isMaxLength(6));
 const WaitMs = Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 5000 }));
+export const TypingDelayMs = Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 120 }));
+export const WaitForTimeoutMs = Schema.Int.check(
+  Schema.isBetween({ minimum: 100, maximum: 10_000 }),
+);
+export const ImageFormat = Schema.Literals(["png", "jpeg"]);
+export type ImageFormat = typeof ImageFormat.Type;
+export const ImageQuality = Schema.Number.check(
+  Schema.isFinite(),
+  Schema.isBetween({ minimum: 0.1, maximum: 1 }),
+);
+export const MaxImageSide = Schema.Int.check(Schema.isBetween({ minimum: 320, maximum: 2400 }));
+export const SnapshotMode = Schema.Literals(["diff", "full", "none"]);
+export type SnapshotMode = typeof SnapshotMode.Type;
 /**
  * Pointer steps reach the app in the background by default. `foreground: true`
  * instead moves the user's real pointer when the app is already frontmost and
@@ -50,27 +70,36 @@ export const ComputerStep = Schema.Struct({
     "perform",
     "menu",
     "wait",
+    "wait_for",
+    "stage",
   ]),
   ref: Schema.optionalKey(Schema.Int),
   name: Schema.optionalKey(ElementName),
   role: Schema.optionalKey(ElementRole),
-  x: Schema.optionalKey(PixelCoordinate),
-  y: Schema.optionalKey(PixelCoordinate),
+  x: Schema.optionalKey(StageCoordinate),
+  y: Schema.optionalKey(StageCoordinate),
   button: Schema.optionalKey(Schema.Literals(["left", "right"])),
   clickCount: Schema.optionalKey(Schema.Literals([1, 2])),
   text: Schema.optionalKey(BoundedText),
   clear: Schema.optionalKey(Schema.Boolean),
+  typingDelayMs: Schema.optionalKey(TypingDelayMs),
   key: Schema.optionalKey(KeySpec),
   modifiers: Schema.optionalKey(Schema.Array(Schema.Literals(["Alt", "Control", "Meta", "Shift"]))),
   repeat: Schema.optionalKey(KeyRepeat),
   deltaX: Schema.optionalKey(ScrollDelta),
   deltaY: Schema.optionalKey(ScrollDelta),
+  smooth: Schema.optionalKey(Schema.Boolean),
   /** Where a drag drops. */
   target: Schema.optionalKey(Schema.Union([ImagePoint, ElementRef])),
   /** An accessibility action the element lists, such as expand or raise. */
   perform: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(128))),
   path: Schema.optionalKey(MenuPath),
   ms: Schema.optionalKey(WaitMs),
+  disappear: Schema.optionalKey(Schema.Boolean),
+  timeoutMs: Schema.optionalKey(WaitForTimeoutMs),
+  width: Schema.optionalKey(WindowDimension),
+  height: Schema.optionalKey(WindowDimension),
+  center: Schema.optionalKey(Schema.Boolean),
   ...Foreground,
 });
 export type ComputerStep = typeof ComputerStep.Type;
@@ -89,9 +118,15 @@ export const ComputerAction = Schema.Union([
     kind: Schema.Literal("scroll"),
     dx: ScrollDelta,
     dy: ScrollDelta,
+    smooth: Schema.optionalKey(Schema.Boolean),
     ...Foreground,
   }),
-  Schema.Struct({ kind: Schema.Literal("type"), text: BoundedText, replace: Schema.Boolean }),
+  Schema.Struct({
+    kind: Schema.Literal("type"),
+    text: BoundedText,
+    replace: Schema.Boolean,
+    typingDelayMs: Schema.optionalKey(TypingDelayMs),
+  }),
   Schema.Struct({
     kind: Schema.Literal("perform"),
     // The raw descriptor of a custom action runs longer than the title agents see.
@@ -123,6 +158,24 @@ export const ComputerAction = Schema.Union([
     to: Schema.Union([ImagePoint, ElementRef]),
     ...Foreground,
   }),
+  // Polls the live accessibility tree until a matching element appears or disappears.
+  Schema.Struct({
+    kind: Schema.Literal("wait_for"),
+    name: Schema.optionalKey(ElementName),
+    role: Schema.optionalKey(ElementRole),
+    text: Schema.optionalKey(BoundedText),
+    disappear: Schema.optionalKey(Schema.Boolean),
+    timeoutMs: WaitForTimeoutMs,
+  }),
+  // Sizes and/or positions the app's primary window cleanly before recording or acting.
+  Schema.Struct({
+    kind: Schema.Literal("stage"),
+    width: Schema.optionalKey(WindowDimension),
+    height: Schema.optionalKey(WindowDimension),
+    x: Schema.optionalKey(StageCoordinate),
+    y: Schema.optionalKey(StageCoordinate),
+    center: Schema.optionalKey(Schema.Boolean),
+  }),
 ]);
 export type ComputerAction = typeof ComputerAction.Type;
 
@@ -132,6 +185,13 @@ const Bounds = Schema.Struct({
   width: Schema.Number,
   height: Schema.Number,
 });
+export const ListedWindowInfo = Schema.Struct({
+  id: Schema.Int,
+  app: Schema.String,
+  title: Schema.NullOr(Schema.String),
+  bounds: Bounds,
+});
+export type ListedWindowInfo = typeof ListedWindowInfo.Type;
 /** The window an image shows, in the screen's logical points. */
 const CaptureWindow = Schema.Struct({ id: Schema.Int, bounds: Bounds });
 const ScreenPoint = Schema.Struct({ x: Schema.Number, y: Schema.Number });
@@ -177,6 +237,11 @@ export const WorkerRequest = Schema.Union([
     kind: Schema.Literal("snapshot"),
     app: Schema.String,
     includeImage: Schema.Boolean,
+    imageFormat: Schema.optionalKey(ImageFormat),
+    imageQuality: Schema.optionalKey(ImageQuality),
+    maxImageSide: Schema.optionalKey(MaxImageSide),
+    /** Skip AX tree walk and return window image only (used with snapshot: "none" + includeImage). */
+    imageOnly: Schema.optionalKey(Schema.Boolean),
     options: SnapshotOptions,
   }),
   Schema.Struct({
@@ -184,9 +249,13 @@ export const WorkerRequest = Schema.Union([
     app: Schema.String,
     pid: Schema.Int,
     target: Schema.NullOr(ElementTarget),
+    /** Dynamic { name, role? } lookup against the live AX tree for intra-batch targets. */
+    targetQuery: Schema.optionalKey(DynamicTargetQuery),
     action: ComputerAction,
     /** Where an element drag drops. */
     drop: Schema.optionalKey(ElementTarget),
+    /** Dynamic { name, role? } drop lookup for intra-batch drags. */
+    dropQuery: Schema.optionalKey(DynamicTargetQuery),
     /** Capture pixels mapped to screen points: `to` is where click_at, move_at or a drag ends. */
     screen: Schema.optionalKey(
       Schema.Struct({
@@ -197,7 +266,10 @@ export const WorkerRequest = Schema.Union([
     ),
   }),
   Schema.Struct({ kind: Schema.Literal("open"), app: Schema.String, activate: Schema.Boolean }),
-  Schema.Struct({ kind: Schema.Literal("permissions") }),
+  Schema.Struct({
+    kind: Schema.Literal("permissions"),
+    includeWindows: Schema.optionalKey(Schema.Boolean),
+  }),
 ]);
 export type WorkerRequest = typeof WorkerRequest.Type;
 
@@ -216,7 +288,7 @@ const NativeSnapshot = Schema.Struct({
   image: Schema.optionalKey(
     Schema.Struct({
       data: Schema.String,
-      mimeType: Schema.Literal("image/png"),
+      mimeType: Schema.Literals(["image/png", "image/jpeg"]),
       width: Schema.Int,
       height: Schema.Int,
       /** The captured window, so capture pixels can be mapped back to the screen. */
@@ -264,6 +336,10 @@ export const WorkerResponse = Schema.Union([
     permissions: Schema.optionalKey(
       Schema.Struct({ accessibility: Schema.Boolean, screenRecording: Schema.Boolean }),
     ),
+    /** Visible on-screen windows, returned when permissions request asks for includeWindows. */
+    windows: Schema.optionalKey(Schema.Array(ListedWindowInfo)),
+    /** Bounds of dynamically resolved or staged element/window, for telemetry & cursor sync. */
+    targetBounds: Schema.optionalKey(Bounds),
     /** How an action was delivered. */
     via: Schema.optionalKey(
       Schema.Literals([
@@ -273,6 +349,7 @@ export const WorkerResponse = Schema.Union([
         "pointer_event",
         "pointer",
         "launch_services",
+        "wait_for",
       ]),
     ),
   }),
@@ -299,8 +376,8 @@ export const WorkerResponse = Schema.Union([
 export type WorkerResponse = typeof WorkerResponse.Type;
 
 /** A window capture the worker writes in the temp directory and deletes once read. */
-export const captureFileName = (workerPid: number, windowId: number) =>
-  `t3-computer-${workerPid}-${windowId}.png`;
+export const captureFileName = (workerPid: number, windowId: number, ext: "png" | "jpg" = "png") =>
+  `t3-computer-${workerPid}-${windowId}.${ext}`;
 /** Every capture name of one worker, so the driver can delete what a killed worker left. */
 export const captureFilePrefix = (workerPid: number) => `t3-computer-${workerPid}-`;
 

@@ -55,47 +55,35 @@ enum WindowSelectionQueryService {
   ) async -> WindowSelectionSnapshot? {
     do {
       let content = try await loadShareableContent(prefetchedContentTask: prefetchedContentTask)
+      return await buildSnapshot(from: content, excludeOwnApplication: excludeOwnApplication)
+    } catch {
+      DiagnosticLogger.shared.logError(
+        .capture,
+        error,
+        "Failed to prepare application mode window candidates"
+      )
+      return nil
+    }
+  }
+
+  static func prepareSnapshot(
+    content: SCShareableContent,
+    excludeOwnApplication: Bool
+  ) async -> WindowSelectionSnapshot {
+    await buildSnapshot(from: content, excludeOwnApplication: excludeOwnApplication)
+  }
+
+  private static func buildSnapshot(
+    from content: SCShareableContent,
+    excludeOwnApplication: Bool
+  ) async -> WindowSelectionSnapshot {
       let shareableWindowsByID = Dictionary(
         uniqueKeysWithValues: content.windows.filter { $0.isOnScreen }.map { ($0.windowID, $0) }
       )
       let ownBundleIdentifier = Bundle.main.bundleIdentifier
 
       let rawWindowInfoList = await Task.detached {
-        guard
-          let rawWindowInfo = CGWindowListCopyWindowInfo(
-            [.optionOnScreenOnly, .excludeDesktopElements],
-            kCGNullWindowID
-          ) as? [[String: Any]]
-        else {
-          return [RawWindowInfo]()
-        }
-
-        return rawWindowInfo.compactMap { windowInfo -> RawWindowInfo? in
-          guard let number = windowInfo[kCGWindowNumber as String] as? NSNumber else { return nil }
-          let windowID = CGWindowID(number.uint32Value)
-          
-          let layer = (windowInfo[kCGWindowLayer as String] as? NSNumber)?.intValue
-          
-          var quartzBounds: CGRect? = nil
-          if let boundsDictionary = windowInfo[kCGWindowBounds as String] as? NSDictionary {
-            quartzBounds = CGRect(dictionaryRepresentation: boundsDictionary)?.standardized
-          }
-          
-          let alpha = (windowInfo[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
-          let ownerPID = (windowInfo[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
-          let ownerName = windowInfo[kCGWindowOwnerName as String] as? String
-          let title = windowInfo[kCGWindowName as String] as? String
-
-          return RawWindowInfo(
-            windowID: windowID,
-            layer: layer,
-            quartzBounds: quartzBounds,
-            alpha: alpha,
-            ownerPID: ownerPID,
-            ownerName: ownerName,
-            title: title
-          )
-        }
+        Self.rawWindowInfoList(includeOffscreen: false)
       }.value
 
       var seenWindowIDs = Set<CGWindowID>()
@@ -160,14 +148,6 @@ enum WindowSelectionQueryService {
       }
 
       return WindowSelectionSnapshot(orderedCandidates: orderedCandidates)
-    } catch {
-      DiagnosticLogger.shared.logError(
-        .capture,
-        error,
-        "Failed to prepare application mode window candidates"
-      )
-      return nil
-    }
   }
 
   /// Retain a visible third-party menu-bar popover before Cinderdeck creates selection windows.
@@ -264,11 +244,16 @@ enum WindowSelectionQueryService {
   /// `isOnScreen == false`. Capturing its pixels from the display snapshot is
   /// therefore more reliable than asking ScreenCaptureKit for the window.
   static func captureImmediateQuickLookCaptures() -> [ImmediateQuickLookCapture] {
+    let quickLookPIDs = runningQuickLookProcessIDs()
+    guard !quickLookPIDs.isEmpty else {
+      return []
+    }
+
     var captures: [ImmediateQuickLookCapture] = []
     var displaySnapshots: [CGDirectDisplayID: CGImage] = [:]
 
     for info in rawWindowInfoList(includeOffscreen: true) {
-      guard isQuickLookWindow(info), let quartzBounds = info.quartzBounds else { continue }
+      guard isQuickLookWindow(info, quickLookPIDs: quickLookPIDs), let quartzBounds = info.quartzBounds else { continue }
 
       let frame = appKitGlobalRect(fromQuartzGlobalRect: quartzBounds).integral
       guard frame.width > 32, frame.height > 32, info.alpha > 0 else { continue }
@@ -363,7 +348,7 @@ enum WindowSelectionQueryService {
     return try await SCShareableContent.current
   }
 
-  private static func displayID(for frame: CGRect) -> CGDirectDisplayID? {
+  static func displayID(for frame: CGRect) -> CGDirectDisplayID? {
     let midpoint = CGPoint(x: frame.midX, y: frame.midY)
     if let screen = NSScreen.screens.first(where: { $0.frame.contains(midpoint) }) {
       return screen.displayID
@@ -382,7 +367,7 @@ enum WindowSelectionQueryService {
     return bestDisplayID
   }
 
-  private static func appKitGlobalRect(fromQuartzGlobalRect rect: CGRect) -> CGRect {
+  static func appKitGlobalRect(fromQuartzGlobalRect rect: CGRect) -> CGRect {
     let mainScreenHeight = NSScreen.screens.first(where: { $0.displayID == CGMainDisplayID() })?.frame.height
       ?? CGDisplayBounds(CGMainDisplayID()).height
 
@@ -394,18 +379,32 @@ enum WindowSelectionQueryService {
     )
   }
 
-  private static func isQuickLookWindow(_ info: RawWindowInfo) -> Bool {
-    let ownerName = info.ownerName?.lowercased() ?? ""
-    if ownerName.contains("quicklook") {
-      return true
+  private static func runningQuickLookProcessIDs() -> Set<pid_t> {
+    var pids = Set<pid_t>()
+    for app in NSWorkspace.shared.runningApplications {
+      let bundleID = app.bundleIdentifier?.lowercased() ?? ""
+      let localizedName = app.localizedName?.lowercased() ?? ""
+      if bundleID.contains("quicklook")
+        || bundleID.contains("qlmanage")
+        || localizedName.contains("quicklook")
+        || localizedName.contains("quick look")
+        || localizedName.contains("qlmanage")
+      {
+        pids.insert(app.processIdentifier)
+      }
     }
-
-    guard let ownerPID = info.ownerPID else { return false }
-    return NSRunningApplication(processIdentifier: ownerPID)?.bundleIdentifier?.lowercased()
-      == "com.apple.quicklook.quicklookuiservice"
+    return pids
   }
 
-  nonisolated private static func rawWindowInfoList(includeOffscreen: Bool = false) -> [RawWindowInfo] {
+  private static func isQuickLookWindow(_ info: RawWindowInfo, quickLookPIDs: Set<pid_t>) -> Bool {
+    if let ownerPID = info.ownerPID, quickLookPIDs.contains(ownerPID) {
+      return true
+    }
+    let ownerName = info.ownerName?.lowercased() ?? ""
+    return ownerName.contains("quicklook") || ownerName.contains("qlmanage")
+  }
+
+  nonisolated static func rawWindowInfoList(includeOffscreen: Bool = false) -> [RawWindowInfo] {
     let options: CGWindowListOption = includeOffscreen
       ? [.optionAll, .excludeDesktopElements]
       : [.optionOnScreenOnly, .excludeDesktopElements]

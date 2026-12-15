@@ -70,13 +70,99 @@ describe("agent cursor signals", () => {
     );
   });
 
-  it("computes snappy Fitts's law glide durations across distances", () => {
+  it("computes snappy Fitts's law glide durations across distances and all 5 cursor modes", () => {
     assert.strictEqual(computerCursorGlideMs(0), 70);
     assert.strictEqual(computerCursorGlideMs(20), 95);
     assert.isAtLeast(computerCursorGlideMs(400), 195);
     assert.isAtMost(computerCursorGlideMs(400), 210);
     assert.strictEqual(computerCursorGlideMs(5000), 240);
+
+    // instant and hidden always resolve to 0ms.
+    assert.strictEqual(computerCursorGlideMs(0, "instant"), 0);
+    assert.strictEqual(computerCursorGlideMs(5000, "instant"), 0);
+    assert.strictEqual(computerCursorGlideMs(5000, "hidden"), 0);
+
+    // fast: 35..110 ms.
+    assert.strictEqual(computerCursorGlideMs(0, "fast"), 35);
+    assert.isAtLeast(computerCursorGlideMs(400, "fast"), 85);
+    assert.isAtMost(computerCursorGlideMs(400, "fast"), 110);
+    assert.strictEqual(computerCursorGlideMs(5000, "fast"), 110);
+
+    // cinematic: 180..420 ms.
+    assert.strictEqual(computerCursorGlideMs(0, "cinematic"), 180);
+    assert.isAtLeast(computerCursorGlideMs(400, "cinematic"), 340);
+    assert.isAtMost(computerCursorGlideMs(400, "cinematic"), 420);
+    assert.strictEqual(computerCursorGlideMs(5000, "cinematic"), 420);
   });
+
+  it.effect("applies instant, hidden, fast, and cinematic promo cursor modes cleanly", () =>
+    Effect.gen(function* () {
+      const sent: Array<{
+        readonly durationMs?: number | undefined;
+        readonly style?: string | undefined;
+      }> = [];
+      const attached = yield* AgentCursor.make.pipe(
+        Effect.provide(
+          DesktopTelemetryReceiver.layerTest({
+            showComputerCursor: (cursor) =>
+              Effect.sync(() => {
+                sent.push({ durationMs: cursor.durationMs, style: cursor.style });
+                return true;
+              }),
+          }),
+        ),
+      );
+      const click = { kind: "click", button: "left", count: 1 } as const;
+
+      // hidden mode does not emit overlay IPC and does not sleep.
+      const hiddenRes = yield* attached.point(
+        "env:t:codex:s",
+        click,
+        { x: 500, y: 500 },
+        { mode: "hidden" },
+      );
+      assert.isUndefined(hiddenRes);
+      assert.lengthOf(sent, 0);
+
+      // instant mode emits durationMs = 0 with zero sleep.
+      const instantRes = yield* attached.point(
+        "env:t:codex:s",
+        click,
+        { x: 500, y: 500 },
+        { mode: "instant" },
+      );
+      assert.strictEqual(instantRes?.waited, false);
+      assert.strictEqual(instantRes?.durationMs, 0);
+      assert.strictEqual(sent.at(-1)?.durationMs, 0);
+      assert.isUndefined(sent.at(-1)?.style);
+
+      // fast mode glides within 35..110 ms.
+      const fastDone = yield* Deferred.make<void>();
+      yield* attached
+        .point("env:t:codex:s", click, { x: 1500, y: 500 }, { mode: "fast" })
+        .pipe(Effect.andThen(Deferred.succeed(fastDone, undefined)), Effect.forkChild);
+      yield* TestClock.adjust("1 millis");
+      const fastMs = sent.at(-1)?.durationMs ?? 0;
+      assert.isAtLeast(fastMs, 35);
+      assert.isAtMost(fastMs, 110);
+      assert.isUndefined(sent.at(-1)?.style);
+      yield* TestClock.adjust(`${fastMs - 1} millis`);
+      yield* Deferred.await(fastDone);
+
+      // cinematic mode glides within 180..420 ms with promo style.
+      const cineDone = yield* Deferred.make<void>();
+      yield* attached
+        .point("env:t:codex:s", click, { x: 2500, y: 500 }, { mode: "cinematic" })
+        .pipe(Effect.andThen(Deferred.succeed(cineDone, undefined)), Effect.forkChild);
+      yield* TestClock.adjust("1 millis");
+      const cineMs = sent.at(-1)?.durationMs ?? 0;
+      assert.isAtLeast(cineMs, 180);
+      assert.isAtMost(cineMs, 420);
+      assert.strictEqual(sent.at(-1)?.style, "promo");
+      yield* TestClock.adjust(`${cineMs - 1} millis`);
+      yield* Deferred.await(cineDone);
+    }),
+  );
 
   it.effect(
     "waits exactly durationMs with no post-arrival dead sleep, and not at all without a desktop app",

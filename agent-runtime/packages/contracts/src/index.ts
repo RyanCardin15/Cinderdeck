@@ -84,3 +84,4 @@ export * from "./clientRpcPermissions.ts";
 
 export * from "./readAloud.ts";
 export * from "./excel.ts";
+export * from "./cinderdeckNative.ts";

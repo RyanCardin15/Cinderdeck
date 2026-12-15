@@ -1,8 +1,9 @@
-// @effect-diagnostics nodeBuiltinImport:off -- This tests real CLI isolation without constructing an Effect runtime.
+// oxlint-disable effecttsgo/node-builtin-import -- This tests real CLI isolation without constructing an Effect runtime.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeURL from "node:url";
 import * as NodeUtil from "node:util";
 import { expect, it } from "@effect/vitest";
+import { makeFocusGuard } from "./focusGuard.ts";
 import type { DirectAxElement, MenuItem } from "./macNative.ts";
 import {
   agentMenuBar,
@@ -13,18 +14,24 @@ import {
   expansionState,
   findShortcut,
   identityMatches,
+  jpegSize,
   launchServicesApp,
   launchServicesPids,
   makeActivationLease,
   makeSessionCache,
   menuPathItem,
   nativeFailure,
+  parseWorkerRequest,
+  postText,
   relocationMatches,
   resolveAppByName,
+  resolveByQuery,
+  smoothScrollFrames,
   systemMenus,
   transitionDelayMs,
   tryDirectAction,
   typeTookEffect,
+  waitForElement,
   walkElementTree,
 } from "./nativeWorker.ts";
 import { dragTransitions } from "./pointerEvents.ts";
@@ -811,7 +818,7 @@ it("walks AX trees concurrently in deterministic DFS order while bounding concur
     name: string | null,
     role: string,
     opts: {
-      delayMs?: number;
+      waitFor?: Promise<void>;
       bounds?: { x: number; y: number; width: number; height: number } | null;
       raw?: Record<string, unknown>;
       reject?: boolean;
@@ -839,7 +846,7 @@ it("walks AX trees concurrently in deterministic DFS order while bounding concur
       inFlight++;
       maxInFlight = Math.max(maxInFlight, inFlight);
       try {
-        if (opts.delayMs) await new Promise((resolve) => setTimeout(resolve, opts.delayMs));
+        if (opts.waitFor) await opts.waitFor;
         if (opts.reject) throw new Error("vanished node");
         return opts.kids ?? [];
       } finally {
@@ -848,17 +855,23 @@ it("walks AX trees concurrently in deterministic DFS order while bounding concur
     },
   });
 
-  // Deliberately make earlier siblings slower than later siblings to verify DFS order stability.
+  // Deliberately block sibling A until sibling B starts so concurrency and DFS order are deterministic.
+  let releaseA!: () => void;
+  const waitForB = new Promise<void>((resolve) => {
+    releaseA = resolve;
+  });
   const win = node("Main", "window", {
     bounds: { x: 0, y: 0, width: 500, height: 400 },
     raw: { ax_role: "AXWindow" },
     kids: [
       node("A", "group", {
-        delayMs: 25,
-        kids: [node("A1", "button", { delayMs: 10 }), node("A2", "button")],
+        waitFor: waitForB,
+        kids: [node("A1", "button"), node("A2", "button")],
       }),
       node("B", "group", {
-        delayMs: 5,
+        onRead: () => {
+          releaseA();
+        },
         kids: [node("B1", "button")],
       }),
       node("Secret", "text_field", {
@@ -887,7 +900,7 @@ it("walks AX trees concurrently in deterministic DFS order while bounding concur
     startPath: [],
     startClip: null,
     options: { offset: 0, limit: 100, includeOffscreen: false },
-    started: performance.now(),
+    started: Number.MAX_SAFE_INTEGER,
     concurrency: 3,
   });
 
@@ -908,4 +921,363 @@ it("walks AX trees concurrently in deterministic DFS order while bounding concur
   expect(offscreenChildrenRead).toBe(false);
   expect(maxInFlight).toBeGreaterThan(1);
   expect(maxInFlight).toBeLessThanOrEqual(3);
+});
+
+it("strictly validates worker requests with zero Effect Schema dependency", () => {
+  const validRequests = [
+    { kind: "permissions" },
+    { kind: "permissions", includeWindows: true },
+    { kind: "open", app: "Calculator", activate: false },
+    {
+      kind: "snapshot",
+      app: "Calculator",
+      includeImage: true,
+      imageFormat: "jpeg",
+      imageQuality: 0.8,
+      maxImageSide: 1280,
+      imageOnly: true,
+      options: { offset: 0, limit: 100, includeOffscreen: false },
+    },
+    {
+      kind: "action",
+      app: "Notes",
+      pid: 42,
+      target: null,
+      targetQuery: { name: "Save", role: "button" },
+      action: { kind: "click", button: "left", count: 1 },
+    },
+    {
+      kind: "action",
+      app: "Notes",
+      pid: 42,
+      target: field,
+      action: { kind: "type", text: "hello", replace: false, typingDelayMs: 35 },
+    },
+    {
+      kind: "action",
+      app: "Notes",
+      pid: 42,
+      target: field,
+      action: { kind: "scroll", dx: 0, dy: 400, smooth: true },
+    },
+    {
+      kind: "action",
+      app: "Notes",
+      pid: 42,
+      target: null,
+      action: { kind: "wait_for", name: "Confirm", role: "button", timeoutMs: 3000 },
+    },
+    {
+      kind: "action",
+      app: "Notes",
+      pid: 42,
+      target: null,
+      action: { kind: "stage", width: 1280, height: 720, center: true },
+    },
+  ];
+  for (const req of validRequests) {
+    expect(parseWorkerRequest(JSON.stringify(req))).toEqual(req);
+  }
+
+  const invalidRequests = [
+    "{not json",
+    JSON.stringify({}),
+    JSON.stringify({ kind: "unknown" }),
+    JSON.stringify({ kind: "permissions", includeWindows: "yes" }),
+    JSON.stringify({
+      kind: "snapshot",
+      app: "Calc",
+      includeImage: true,
+      imageFormat: "webp",
+      options: { offset: 0, limit: 10, includeOffscreen: false },
+    }),
+    JSON.stringify({
+      kind: "snapshot",
+      app: "Calc",
+      includeImage: true,
+      imageQuality: 1.5,
+      options: { offset: 0, limit: 10, includeOffscreen: false },
+    }),
+    JSON.stringify({
+      kind: "snapshot",
+      app: "Calc",
+      includeImage: true,
+      maxImageSide: 100,
+      options: { offset: 0, limit: 10, includeOffscreen: false },
+    }),
+    JSON.stringify({
+      kind: "action",
+      app: "Notes",
+      pid: 1.5,
+      target: null,
+      action: { kind: "wait", ms: 100 },
+    }),
+    JSON.stringify({
+      kind: "action",
+      app: "Notes",
+      pid: 42,
+      target: null,
+      action: { kind: "type", text: "hi", replace: false, typingDelayMs: 250 },
+    }),
+    JSON.stringify({
+      kind: "action",
+      app: "Notes",
+      pid: 42,
+      target: null,
+      action: { kind: "wait_for", name: "Ok", timeoutMs: 50 },
+    }),
+    JSON.stringify({
+      kind: "action",
+      app: "Notes",
+      pid: 42,
+      target: null,
+      action: { kind: "stage", width: 50 },
+    }),
+  ];
+  for (const raw of invalidRequests) {
+    expect(() => parseWorkerRequest(raw)).toThrow("Invalid worker request");
+  }
+});
+
+it("skips xa11y cached.children() on Tier-1 pidCache hit when hasNativeWindow confirms ownership", async () => {
+  const pidCache = new Map<string, number>([["Notes", 500]]);
+  let childrenCalls = 0;
+  const cachedApp = {
+    name: "Notes",
+    pid: 500,
+    children: async () => {
+      childrenCalls++;
+      return [{ role: "window" }];
+    },
+  };
+  const appCache = new Map([[500, cachedApp]]);
+
+  const hit = await resolveAppByName({
+    name: "Notes",
+    pidCache,
+    appCache,
+    byPid: async () => undefined,
+    pidsByWindowName: () => [],
+    pidsNamed: async () => [],
+    isAlive: () => true,
+    hasNativeWindow: (pid, name) => pid === 500 && name === "Notes",
+  });
+  expect(hit).toBe(cachedApp);
+  expect(childrenCalls).toBe(0);
+});
+
+it("generates ease-out smooth scroll frames preserving exact pixel totals and human-paced typing", async () => {
+  const frames = smoothScrollFrames(120, 480);
+  expect(frames.length).toBeGreaterThanOrEqual(12);
+  expect(frames.length).toBeLessThanOrEqual(16);
+  expect(frames.reduce((sum, f) => sum + f.dx, 0)).toBe(120);
+  expect(frames.reduce((sum, f) => sum + f.dy, 0)).toBe(480);
+  // Ease-out: initial frames carry larger displacement than final frames.
+  expect(Math.abs(frames[0]!.dy)).toBeGreaterThan(Math.abs(frames.at(-1)!.dy));
+  expect(smoothScrollFrames(0, 0)).toEqual([]);
+
+  const posted: string[] = [];
+  const sleeps: number[] = [];
+  const nativeStub = {
+    postKey: (_pid: number, _code: number, down: boolean, _flags: number, text?: string) => {
+      if (down && text) posted.push(text);
+    },
+  };
+  // Zero delay posts immediately with zero sleeps.
+  await postText(nativeStub, 42, "abc", 0, async (ms) => {
+    sleeps.push(ms);
+  });
+  expect(posted).toEqual(["a", "b", "c"]);
+  expect(sleeps).toEqual([]);
+
+  // Positive typingDelayMs sleeps between characters with organic cadence.
+  posted.length = 0;
+  await postText(nativeStub, 42, "hello", 40, async (ms) => {
+    sleeps.push(ms);
+  });
+  expect(posted).toEqual(["h", "e", "l", "l", "o"]);
+  expect(sleeps).toHaveLength(4);
+  for (const ms of sleeps) {
+    expect(ms).toBeGreaterThanOrEqual(30);
+    expect(ms).toBeLessThanOrEqual(50);
+  }
+});
+
+it("polls waitForElement for appearance, disappearance, timeout, and resolves dynamic queries", async () => {
+  type TestNode = {
+    pid: number;
+    role: string;
+    raw: Record<string, unknown>;
+    bounds: { x: number; y: number; width: number; height: number };
+    name: string | null;
+    value: string | null;
+    description: string | null;
+    enabled: boolean;
+    editable: boolean;
+    actions: string[];
+    focused: boolean;
+    selected: boolean;
+    checked: null;
+    expanded: null;
+    stableId: null;
+    children: () => Promise<TestNode[]>;
+  };
+  const makeNode = (
+    name: string | null,
+    role: string,
+    kids: TestNode[] = [],
+    opts: {
+      enabled?: boolean;
+      bounds?: { x: number; y: number; width: number; height: number };
+    } = {},
+  ): TestNode => ({
+    pid: 42,
+    role,
+    raw: {},
+    bounds: opts.bounds ?? { x: 10, y: 20, width: 80, height: 30 },
+    name,
+    value: null,
+    description: null,
+    enabled: opts.enabled ?? true,
+    editable: false,
+    actions: ["press"],
+    focused: false,
+    selected: false,
+    checked: null,
+    expanded: null,
+    stableId: null,
+    children: async () => kids,
+  });
+
+  // Appear after 2 polls.
+  let poll = 0;
+  let clock = 0;
+  const appeared = await waitForElement({
+    appPid: 42,
+    criteria: { kind: "wait_for", name: "Confirm", role: "button", timeoutMs: 1000 },
+    now: () => clock,
+    sleep: async (ms) => {
+      clock += ms;
+    },
+    root: () => {
+      poll++;
+      return makeNode("App", "application", [
+        makeNode("Main", "window", poll >= 3 ? [makeNode("Confirm", "button")] : []),
+      ]);
+    },
+  });
+  expect(appeared).toEqual({
+    ok: true,
+    via: "wait_for",
+    targetBounds: { x: 10, y: 20, width: 80, height: 30 },
+  });
+  expect(poll).toBe(3);
+
+  // Disappear after 1 poll.
+  let gonePoll = 0;
+  clock = 0;
+  const disappeared = await waitForElement({
+    appPid: 42,
+    criteria: { kind: "wait_for", text: "loading", disappear: true, timeoutMs: 1000 },
+    now: () => clock,
+    sleep: async (ms) => {
+      clock += ms;
+    },
+    root: () => {
+      gonePoll++;
+      return makeNode("App", "application", [
+        makeNode("Main", "window", gonePoll === 1 ? [makeNode("Loading...", "static_text")] : []),
+      ]);
+    },
+  });
+  expect(disappeared).toEqual({ ok: true, via: "wait_for" });
+
+  // Timeout cleanly returns target_changed with timeout reason.
+  clock = 0;
+  const timedOut = await waitForElement({
+    appPid: 42,
+    criteria: { kind: "wait_for", name: "Never", timeoutMs: 250 },
+    now: () => clock,
+    sleep: async (ms) => {
+      clock += ms;
+    },
+    root: () => makeNode("App", "application", [makeNode("Main", "window", [])]),
+  });
+  expect(timedOut).toEqual({
+    ok: false,
+    code: "target_changed",
+    detail: { stage: "action", reason: "timeout" },
+  });
+
+  // Dynamic resolveByQuery succeeds on unique match and rejects ambiguous matches.
+  const saveBtn = makeNode("Save", "button", [], {
+    bounds: { x: 50, y: 60, width: 70, height: 24 },
+  });
+  const mockApp = {
+    pid: 42,
+    children: async () => [
+      makeNode("Sheet", "dialog", [
+        saveBtn,
+        makeNode("Cancel", "button"),
+        makeNode("Cancel", "button"),
+      ]),
+    ],
+  };
+  const found = await resolveByQuery(mockApp, { name: "Save", role: "button" });
+  expect(found?.target.name).toBe("Save");
+  expect(found?.target.path).toEqual([0, 0]);
+  expect(await resolveByQuery(mockApp, { name: "Cancel" })).toBeUndefined();
+});
+
+it("parses JPEG SOF dimensions and skips intermediate FocusGuard window-stack scans", () => {
+  // Minimal synthetic JPEG with SOI + SOF0 marker (width=1280, height=720).
+  const sof0 = Buffer.from([
+    0xff,
+    0xd8, // SOI
+    0xff,
+    0xc0, // SOF0
+    0x00,
+    0x0b, // length = 11
+    0x08, // precision
+    0x02,
+    0xd0, // height = 720
+    0x05,
+    0x00, // width = 1280
+    0x01,
+    0x01,
+    0x11,
+    0x00,
+    0xff,
+    0xd9, // EOI
+  ]);
+  expect(jpegSize(sof0)).toEqual({ width: 1280, height: 720 });
+  expect(jpegSize(Buffer.from("not-a-jpeg"))).toBeUndefined();
+
+  // FocusGuard finish({ intermediate: true }) skips full stack scan when target did not activate.
+  let stackCalls = 0;
+  const guard = makeFocusGuard({
+    frontProcess: () => ({ pid: 10, psn: 10n }),
+    stack: () => {
+      stackCalls++;
+      return [
+        { id: 1, pid: 20, bounds: { x: 0, y: 0, width: 400, height: 300 } },
+        { id: 2, pid: 10, bounds: { x: 0, y: 0, width: 400, height: 300 } },
+      ];
+    },
+    bringToFront: () => true,
+    secondsSinceUserClick: () => 60,
+    pointer: () => ({ x: 50, y: 50 }),
+    keyHeld: () => false,
+  });
+  try {
+    guard.arm();
+    guard.watch(20);
+    guard.finish({ intermediate: true });
+    expect(stackCalls).toBe(0);
+    // Final finish() runs full uncover check once.
+    guard.finish();
+    expect(stackCalls).toBe(1);
+  } finally {
+    guard.disarm();
+  }
 });

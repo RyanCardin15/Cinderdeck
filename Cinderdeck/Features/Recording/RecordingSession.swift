@@ -34,6 +34,7 @@ final class RecordingSession: @unchecked Sendable {
   private var _sessionStarted = false
   private var _isCapturing = false
   private var _firstTimestamp: CMTime?  // Track first video timestamp for timeline alignment
+  private var _firstVideoHostTime: TimeInterval?
   /// Presentation time of the last video frame written, after the pause offset.
   private var _lastVideoTimestamp: CMTime?
   private var _pauseOffsetAccumulator: CMTime = .zero
@@ -93,6 +94,9 @@ final class RecordingSession: @unchecked Sendable {
 
   /// Presentation time of the first video frame (host clock), once it has arrived.
   var firstVideoTimestamp: CMTime? { lock.withLock { _firstTimestamp } }
+
+  /// Host clock timestamp in seconds (`CMClockGetHostTimeClock()`) captured synchronously on frame 0.
+  var firstVideoHostTime: TimeInterval? { lock.withLock { _firstVideoHostTime } }
 
   func setOnFirstVideoFrame(_ callback: (() -> Void)?) {
     lock.withLock {
@@ -162,7 +166,7 @@ final class RecordingSession: @unchecked Sendable {
   }
 
   /// Thread-safe video frame write with lazy session start
-  /// Uses pixel buffer adaptor for BGRA format from ScreenCaptureKit
+  /// Uses pixel buffer adaptor for YUV 4:2:0 (`420v`) / CVPixelBuffer input from ScreenCaptureKit
   func appendVideoSample(_ sampleBuffer: CMSampleBuffer) {
     // Check if this is a valid frame from ScreenCaptureKit
     // SCStream sends status updates as sample buffers without image data
@@ -220,6 +224,10 @@ final class RecordingSession: @unchecked Sendable {
       if !_sessionStarted {
         _sessionStarted = true
         _firstTimestamp = adjustedTimestamp
+        let hostSeconds = CMClockGetTime(CMClockGetHostTimeClock()).seconds
+        _firstVideoHostTime = adjustedTimestamp.isNumeric && adjustedTimestamp.seconds.isFinite
+          ? adjustedTimestamp.seconds
+          : hostSeconds
         needsSessionStart = true
       }
 
@@ -441,6 +449,7 @@ final class RecordingSession: @unchecked Sendable {
       _sessionStarted = false
       _isCapturing = false
       _firstTimestamp = nil
+      _firstVideoHostTime = nil
       _lastVideoTimestamp = nil
       _pauseOffsetAccumulator = .zero
       _onFirstVideoFrame = nil

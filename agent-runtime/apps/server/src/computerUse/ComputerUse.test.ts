@@ -889,3 +889,289 @@ it.effect("stops a step when computer access is revoked during the cursor glide"
     expect(calls.filter((call) => call.kind === "action")).toHaveLength(0);
   }).pipe(Effect.provide(layer));
 });
+
+it("plans wait_for, stage, smooth scroll, typingDelayMs, and dynamic intra-batch { name, role }", () => {
+  expect(plan({ action: "wait_for", name: "Save", role: "button", timeoutMs: 2500 })).toEqual({
+    action: { kind: "wait_for", name: "Save", role: "button", timeoutMs: 2500 },
+    target: null,
+  });
+  expect(plan({ action: "wait_for" })).toBe("invalid_input");
+  expect(plan({ action: "wait_for", ref: 1, name: "7" })).toBe("invalid_input");
+
+  expect(plan({ action: "stage", width: 1280, height: 720, center: true })).toEqual({
+    action: { kind: "stage", width: 1280, height: 720, center: true },
+    target: null,
+  });
+  expect(plan({ action: "stage" })).toBe("invalid_input");
+  expect(plan({ action: "stage", ref: 1, width: 800 })).toBe("invalid_input");
+
+  expect(plan({ action: "scroll", ref: 1, deltaY: 300, smooth: true })).toMatchObject({
+    action: { kind: "scroll", dx: 0, dy: 300, smooth: true },
+  });
+  expect(plan({ action: "type", ref: 3, text: "demo", typingDelayMs: 40 })).toMatchObject({
+    action: { kind: "type", text: "demo", replace: false, typingDelayMs: 40 },
+  });
+
+  // Dynamic intra-batch { name, role? } targeting produces targetQuery instead of invalid_ref.
+  expect(plan({ action: "click", name: "Export", role: "button" })).toEqual({
+    action: { kind: "click", button: "left", count: 1 },
+    target: null,
+    targetQuery: { name: "Export", role: "button" },
+  });
+  // Strict ref validation still rejects unknown refs upfront.
+  expect(plan({ action: "click", ref: 99 })).toBe("invalid_ref");
+  // Ambiguous name on step 0 still fails fast, while step > 0 allows dynamic re-resolution.
+  const dupElements = [seven, { ...seven, ref: 10, path: [0, 9] }];
+  expect(ComputerUse.planStep(dupElements, undefined, { action: "click", name: "7" }, 0)).toBe(
+    "invalid_ref",
+  );
+  expect(ComputerUse.planStep(dupElements, undefined, { action: "click", name: "7" }, 1)).toEqual({
+    action: { kind: "click", button: "left", count: 1 },
+    target: null,
+    targetQuery: { name: "7" },
+  });
+});
+
+it.effect("supports snapshot: 'none' skipping closing AX walk and image-only JPEG captures", () => {
+  const calls: WorkerRequest[] = [];
+  const win = { id: 9, bounds: { x: 0, y: 0, width: 400, height: 300 } };
+  const layer = ComputerUse.layer.pipe(
+    Layer.provide(
+      Layer.succeed(Driver.Driver, {
+        withSession: (effect) => effect,
+        execute: (request) =>
+          Effect.sync(() => {
+            calls.push(request);
+            if (request.kind === "snapshot") {
+              return {
+                ok: true as const,
+                snapshot: {
+                  ...snapshot,
+                  elements: request.imageOnly ? [] : snapshot.elements,
+                  ...(request.includeImage
+                    ? {
+                        image: {
+                          data: "/9j/AAAA",
+                          mimeType:
+                            request.imageFormat === "jpeg"
+                              ? ("image/jpeg" as const)
+                              : ("image/png" as const),
+                          width: 400,
+                          height: 300,
+                          window: win,
+                        },
+                      }
+                    : {}),
+                },
+              };
+            }
+            return { ok: true as const, via: "accessibility" as const };
+          }),
+      }),
+    ),
+    Layer.provideMerge(
+      ServerSettings.layerTest({
+        enableAgentComputerAccess: true,
+        enableComputerScreenCapture: true,
+        computerUseAllowedApps: ["Calculator"],
+      }),
+    ),
+    Layer.provide(
+      Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, DesktopTelemetryReceiver.layerTest()),
+    ),
+  );
+  return Effect.gen(function* () {
+    const computer = yield* ComputerUse.ComputerUse;
+    const shot = yield* computer.snapshot("a", { app: "Calculator", includeImage: false });
+    expect(calls).toHaveLength(1);
+
+    // snapshot: "none" skips closing worker snapshot completely and keeps snapshotId reusable.
+    const fast = yield* computer.act("a", {
+      snapshotId: shot.snapshotId,
+      steps: [{ action: "click", ref: 1 }],
+      snapshot: "none",
+      cursorMode: "hidden",
+    });
+    expect(fast.completed).toEqual(["accessibility"]);
+    expect(fast.snapshot).toBeUndefined();
+    expect(fast.snapshotId).toBe(shot.snapshotId);
+    expect(calls.filter((c) => c.kind === "snapshot")).toHaveLength(1);
+
+    // Chained act reuses snapshotId and requests image-only JPEG closing capture.
+    const withJpeg = yield* computer.act("a", {
+      snapshotId: fast.snapshotId!,
+      steps: [{ action: "click", ref: 1 }],
+      snapshot: "none",
+      includeImage: true,
+      imageFormat: "jpeg",
+      imageQuality: 0.75,
+      maxImageSide: 1280,
+      cursorMode: "instant",
+    });
+    expect(withJpeg.snapshot).toBeUndefined();
+    expect(withJpeg.snapshotId).toBe(shot.snapshotId);
+    expect(withJpeg.image?.mimeType).toBe("image/jpeg");
+    const lastSnap = calls.at(-1);
+    expect(lastSnap).toMatchObject({
+      kind: "snapshot",
+      includeImage: true,
+      imageOnly: true,
+      imageFormat: "jpeg",
+      imageQuality: 0.75,
+      maxImageSide: 1280,
+    });
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect(
+  "emits structured fire-and-forget telemetry events and lists windows via statusWith",
+  () => {
+    const events: ComputerUse.ComputerTelemetryEvent[] = [];
+    const calls: WorkerRequest[] = [];
+    const twoButtons = [
+      seven,
+      {
+        ...seven,
+        ref: 2,
+        name: "8",
+        stableId: "eight",
+        path: [0, 1],
+        bounds: { x: 200, y: 0, width: 30, height: 30 },
+      },
+    ];
+    const layer = ComputerUse.layer.pipe(
+      Layer.provide(
+        Layer.succeed(Driver.Driver, {
+          withSession: (effect) => effect,
+          execute: (request) =>
+            Effect.sync(() => {
+              calls.push(request);
+              if (request.kind === "permissions") {
+                return {
+                  ok: true as const,
+                  permissions: { accessibility: true, screenRecording: true },
+                  ...(request.includeWindows
+                    ? {
+                        windows: [
+                          {
+                            id: 101,
+                            app: "Calculator",
+                            title: "Calculator",
+                            bounds: { x: 0, y: 0, width: 300, height: 400 },
+                          },
+                          {
+                            id: 102,
+                            app: "PrivateApp",
+                            title: "Secret",
+                            bounds: { x: 10, y: 10, width: 300, height: 400 },
+                          },
+                        ],
+                      }
+                    : {}),
+                };
+              }
+              if (request.kind === "snapshot") {
+                return { ok: true as const, snapshot: { ...snapshot, elements: twoButtons } };
+              }
+              if (request.kind === "action" && request.action.kind === "stage") {
+                return {
+                  ok: true as const,
+                  via: "accessibility" as const,
+                  targetBounds: { x: 80, y: 90, width: 1280, height: 720 },
+                };
+              }
+              if (request.kind === "action" && request.action.kind === "wait_for") {
+                return { ok: true as const, via: "wait_for" as const };
+              }
+              return { ok: true as const, via: "accessibility" as const };
+            }),
+        }),
+      ),
+      Layer.provideMerge(
+        ServerSettings.layerTest({
+          enableAgentComputerAccess: true,
+          computerUseAllowedApps: ["Calculator"],
+        }),
+      ),
+      Layer.provide(
+        Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          DesktopTelemetryReceiver.layerTest({
+            showComputerCursor: () => Effect.succeed(true),
+          }),
+          ComputerUse.layerTelemetrySink((event) => {
+            events.push(event);
+          }),
+        ),
+      ),
+    );
+    return Effect.gen(function* () {
+      const computer = yield* ComputerUse.ComputerUse;
+      // statusWith filters windows to allowedApps when allowAllApps is false.
+      const st = yield* computer.statusWith({ includeWindows: true });
+      expect(st.windows).toEqual([
+        {
+          id: 101,
+          app: "Calculator",
+          title: "Calculator",
+          bounds: { x: 0, y: 0, width: 300, height: 400 },
+        },
+      ]);
+
+      const shot = yield* computer.snapshot("a", { app: "Calculator", includeImage: false });
+      const result = yield* computer.act("a", {
+        snapshotId: shot.snapshotId,
+        snapshot: "none",
+        cursorMode: "instant",
+        steps: [
+          { action: "stage", width: 1280, height: 720, center: true },
+          { action: "click", ref: 1 },
+          { action: "drag", ref: 1, target: { name: "8" } },
+          { action: "press", key: "t", modifiers: ["Meta", "Shift"] },
+          { action: "type", text: "42", typingDelayMs: 25 },
+          { action: "scroll", ref: 1, deltaY: 200, smooth: true },
+          { action: "wait_for", name: "Result", timeoutMs: 1000 },
+        ],
+      });
+      expect(result.error).toBeUndefined();
+      expect(result.completed).toHaveLength(7);
+
+      const kinds = events.map((e) => e.kind);
+      expect(kinds).toContain("move");
+      expect(kinds).toContain("stage");
+      expect(kinds).toContain("click");
+      expect(kinds).toContain("drag");
+      expect(kinds).toContain("key");
+      expect(kinds).toContain("type");
+      expect(kinds).toContain("scroll");
+      expect(kinds).toContain("wait_for");
+      expect(events.find((e) => e.kind === "stage")).toMatchObject({
+        kind: "stage",
+        windowBounds: { x: 80, y: 90, width: 1280, height: 720 },
+      });
+      expect(events.find((e) => e.kind === "click")).toMatchObject({
+        kind: "click",
+        screenPoint: { x: 15, y: 15 },
+        button: "left",
+        clickCount: 1,
+        label: "7",
+      });
+      expect(events.find((e) => e.kind === "drag")).toMatchObject({
+        kind: "drag",
+        from: { x: 15, y: 15 },
+        to: { x: 215, y: 15 },
+      });
+      expect(events.find((e) => e.kind === "key")).toMatchObject({
+        kind: "key",
+        key: "t",
+        modifiers: ["Meta", "Shift"],
+      });
+      expect(events.find((e) => e.kind === "type")).toMatchObject({
+        kind: "type",
+        text: "42",
+        typingDelayMs: 25,
+      });
+    }).pipe(Effect.provide(layer));
+  },
+);

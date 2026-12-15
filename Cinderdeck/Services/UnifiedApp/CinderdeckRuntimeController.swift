@@ -70,6 +70,11 @@ final class CinderdeckRuntimeController: ObservableObject {
       child.currentDirectoryURL = executable.deletingLastPathComponent()
       var environment = ProcessInfo.processInfo.environment
       environment["CINDERDECK_NATIVE_HOST"] = "1"
+      let nativeServer = CinderdeckNativeControlServer.shared
+      if nativeServer.isRunning {
+        environment["CINDERDECK_NATIVE_SOCKET"] = nativeServer.socketURL.path
+        environment["CINDERDECK_NATIVE_TOKEN"] = nativeServer.token
+      }
       let runtimeDirectory = StackControlPaths.directory.appendingPathComponent("T3Runtime", isDirectory: true)
       let profileDirectory = runtimeDirectory.appendingPathComponent("Profile", isDirectory: true)
       try FileManager.default.createDirectory(at: profileDirectory, withIntermediateDirectories: true,

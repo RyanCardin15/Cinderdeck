@@ -1,4 +1,9 @@
-import { computerCursorGlideMs, ProviderInstanceId } from "@t3tools/contracts";
+import {
+  computerCursorGlideMs,
+  type ComputerCursorMode,
+  type ComputerCursorStyle,
+  ProviderInstanceId,
+} from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -28,6 +33,8 @@ export const cursorCue = (action: ComputerAction, role: string | null) => {
     case "move_at":
     case "drag":
     case "wait":
+    case "wait_for":
+    case "stage":
       return "point";
     case "type":
     case "key":
@@ -135,7 +142,13 @@ export const make = Effect.gen(function* () {
     caller: string,
     point: Point,
     cursor: { readonly cue: ReturnType<typeof cursorCue> | "look"; readonly bounds: Bounds },
+    options?: {
+      readonly mode?: ComputerCursorMode | undefined;
+      readonly durationMs?: number | undefined;
+    },
   ) {
+    const mode: ComputerCursorMode = options?.mode ?? "natural";
+    if (mode === "hidden") return undefined;
     const now = yield* Clock.currentTimeMillis;
     const previous = last.get(caller);
     const present = previous !== undefined && now - previous.at < PRESENT_MS;
@@ -143,11 +156,19 @@ export const make = Effect.gen(function* () {
     const from = previous?.point ?? { x: point.x + 140, y: point.y + 110 };
     const distance = Math.hypot(point.x - from.x, point.y - from.y);
     const durationMs =
-      present && arrived && distance < SAME_POINT_PX ? 0 : computerCursorGlideMs(distance);
+      options?.durationMs !== undefined
+        ? Math.max(0, Math.round(options.durationMs))
+        : mode === "instant"
+          ? 0
+          : present && arrived && distance < SAME_POINT_PX
+            ? 0
+            : computerCursorGlideMs(distance, mode);
+    const style: ComputerCursorStyle | undefined = mode === "cinematic" ? "promo" : undefined;
     const shown = yield* desktop.showComputerCursor({
       ...point,
       ...cursor,
       durationMs,
+      ...(style ? { style } : {}),
       cursorId: caller,
       label: yield* agentName(caller),
     });
@@ -164,14 +185,19 @@ export const make = Effect.gen(function* () {
     /**
      * Glides to an action's target element or screen point and waits for it
      * to land, so the user sees where the agent acts first. Pass `{ wait: false }`
-     * to emit the move without sleeping (for example, post-drag drop sync).
+     * to emit the move without sleeping (for example, concurrent drag sync).
      */
     point: Effect.fn("AgentCursor.point")(function* (
       caller: string,
       action: ComputerAction,
       target: ElementTarget | Point,
-      options?: { readonly wait?: boolean | undefined },
+      options?: {
+        readonly wait?: boolean | undefined;
+        readonly mode?: ComputerCursorMode | undefined;
+        readonly durationMs?: number | undefined;
+      },
     ) {
+      if (options?.mode === "hidden") return undefined;
       const bounds =
         "ref" in target
           ? target.bounds
@@ -181,15 +207,22 @@ export const make = Effect.gen(function* () {
               width: POINT_BOX,
               height: POINT_BOX,
             };
-      if (!hasArea(bounds)) return;
+      if (!hasArea(bounds)) return undefined;
       const center = { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 };
-      const durationMs = yield* send(caller, center, {
-        cue: cursorCue(action, "ref" in target ? target.role : null),
-        bounds,
-      });
-      if (options?.wait !== false && durationMs !== undefined && durationMs > 0) {
+      const durationMs = yield* send(
+        caller,
+        center,
+        {
+          cue: cursorCue(action, "ref" in target ? target.role : null),
+          bounds,
+        },
+        options,
+      );
+      const waited = options?.wait !== false && durationMs !== undefined && durationMs > 0;
+      if (waited) {
         yield* Effect.sleep(durationMs);
       }
+      return { durationMs: durationMs ?? 0, waited, point: center, bounds };
     }),
     /**
      * Moves to the app window when the agent observes it, without waiting.
@@ -198,14 +231,16 @@ export const make = Effect.gen(function* () {
     look: Effect.fn("AgentCursor.look")(function* (
       caller: string,
       snapshot: Pick<NativeSnapshot, "elements">,
+      options?: { readonly mode?: ComputerCursorMode | undefined },
     ) {
+      if (options?.mode === "hidden") return;
       const target = lookTarget(snapshot);
       if (!target) return;
       const previous = last.get(caller);
       const now = yield* Clock.currentTimeMillis;
       if (previous && now - previous.at < PRESENT_MS && contains(target.window, previous.point))
         return;
-      yield* send(caller, target.point, { cue: "look", bounds: target.window });
+      yield* send(caller, target.point, { cue: "look", bounds: target.window }, options);
     }),
   };
 });

@@ -565,13 +565,42 @@ export const ComputerCursorCue = Schema.Literals([
 ]);
 export type ComputerCursorCue = typeof ComputerCursorCue.Type;
 
+/** Pacing profile for the computer-use agent cursor overlay. */
+export const ComputerCursorMode = Schema.Literals([
+  "fast",
+  "natural",
+  "cinematic",
+  "instant",
+  "hidden",
+]);
+export type ComputerCursorMode = typeof ComputerCursorMode.Type;
+
+/** Visual presentation of the computer-use agent cursor overlay. */
+export const ComputerCursorStyle = Schema.Literals(["default", "promo"]);
+export type ComputerCursorStyle = typeof ComputerCursorStyle.Type;
+
 /**
- * How long the agent cursor takes to glide `distance` logical pixels. Grows
- * with the log of distance (Fitts's law) so short hops stay ultra-snappy and
- * cross-screen moves stay readable without blocking actions.
+ * How long the agent cursor takes to glide `distance` logical pixels for a
+ * given pacing `mode`. Grows with the log of distance (Fitts's law) so short
+ * hops stay responsive and cross-screen moves stay readable.
  */
-export const computerCursorGlideMs = (distance: number): number =>
-  Math.round(Math.min(240, 70 + 34 * Math.log2(1 + Math.max(0, distance) / 30)));
+export const computerCursorGlideMs = (
+  distance: number,
+  mode: ComputerCursorMode = "natural",
+): number => {
+  const clamped = Math.max(0, distance);
+  switch (mode) {
+    case "instant":
+    case "hidden":
+      return 0;
+    case "fast":
+      return Math.round(Math.min(110, 35 + 15 * Math.log2(1 + clamped / 30)));
+    case "cinematic":
+      return Math.round(Math.min(420, 180 + 48 * Math.log2(1 + clamped / 30)));
+    case "natural":
+      return Math.round(Math.min(240, 70 + 34 * Math.log2(1 + clamped / 30)));
+  }
+};
 
 /**
  * Server -> desktop main: glide a click-through cursor overlay (never the user's mouse) to a
@@ -585,6 +614,7 @@ export const DesktopTelemetryShowComputerCursor = Schema.Struct({
   y: Schema.Finite,
   durationMs: Schema.optional(Schema.Finite),
   cue: Schema.optional(ComputerCursorCue),
+  style: Schema.optional(ComputerCursorStyle),
   cursorId: Schema.optional(Schema.String),
   label: Schema.optional(Schema.String),
   bounds: Schema.optional(

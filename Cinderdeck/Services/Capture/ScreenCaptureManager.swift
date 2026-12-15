@@ -90,6 +90,25 @@ enum ScreenRecordingPermissionStatus: Equatable {
   case grantedButUnavailableDueToAppIdentity(String)
 }
 
+/// Target specification for silent programmatic screenshots.
+nonisolated enum ProgrammaticCaptureTarget: Sendable, Equatable {
+  case fullscreen(displayID: CGDirectDisplayID? = nil)
+  case display(CGDirectDisplayID)
+  case area(CGRect)
+  case window(CGWindowID)
+}
+
+/// Output payload for silent programmatic screenshots (in-memory encoded bytes + optional file path).
+nonisolated struct ProgrammaticScreenshotOutput: Sendable {
+  let data: Data
+  let mimeType: String
+  let fileExtension: String
+  let width: Int
+  let height: Int
+  let scaleFactor: CGFloat
+  let fileURL: URL?
+}
+
 /// Manager class handling all screen capture operations
 @MainActor
 final class ScreenCaptureManager: ObservableObject {
@@ -107,6 +126,7 @@ final class ScreenCaptureManager: ObservableObject {
     // image whose pixel size differs from screenFrame × scaleFactor on scaled
     // HiDPI / non-default-density displays (issue #308).
     let screenFrame: CGRect
+    let captureScreenRect: CGRect
     let logicalCropSize: CGSize
     let minimumOutputScaleFactor: CGFloat
     let assumedFullPixelSize: CGSize
@@ -184,7 +204,8 @@ final class ScreenCaptureManager: ObservableObject {
   private var hasPromptedCapturePermission = false
 
   /// Check if screen recording permission is granted
-  func checkPermission() async {
+  func checkPermission(allowPrompt: Bool = true) async {
+    _ = allowPrompt
     AppIdentityManager.shared.refresh()
     if CGPreflightScreenCaptureAccess() {
       requiresRelaunchToActivate = false
@@ -1327,6 +1348,327 @@ final class ScreenCaptureManager: ObservableObject {
     return (image, scaleFactor)
   }
 
+  // MARK: - Silent Programmatic Capture
+
+  /// Captures a screenshot silently for programmatic / agent callers:
+  /// - Never prompts for permission or opens System Settings when `allowPermissionPrompt == false`
+  /// - Does not overwrite clipboard, trigger Quick Access, open Annotate, or write History
+  /// - Downscales (never upscales) and encodes directly in memory on a background task
+  /// - Optionally writes atomically to `outputURL` without sleep-based verification polling
+  func captureSilentScreenshot(
+    target: ProgrammaticCaptureTarget,
+    format: ImageFormat = .png,
+    webpQuality: CGFloat = 0.85,
+    maxDimension: Int? = nil,
+    outputURL: URL? = nil,
+    showCursor: Bool = false,
+    excludeDesktopIcons: Bool = false,
+    excludeDesktopWidgets: Bool = false,
+    excludeOwnApplication: Bool = true,
+    allowPermissionPrompt: Bool = false
+  ) async throws -> ProgrammaticScreenshotOutput {
+    if let unavailableError = await ensureCaptureAvailability(allowPermissionPrompt: allowPermissionPrompt) {
+      throw unavailableError
+    }
+
+    let captured: (image: CGImage, scaleFactor: CGFloat)
+    switch target {
+    case .fullscreen(let displayID):
+      captured = try await captureDisplayImageSilently(
+        displayID: displayID ?? ScreenUtility.activeDisplayID(),
+        requireExactDisplay: false,
+        showCursor: showCursor,
+        excludeDesktopIcons: excludeDesktopIcons,
+        excludeDesktopWidgets: excludeDesktopWidgets,
+        excludeOwnApplication: excludeOwnApplication
+      )
+
+    case .display(let displayID):
+      captured = try await captureDisplayImageSilently(
+        displayID: displayID,
+        requireExactDisplay: true,
+        showCursor: showCursor,
+        excludeDesktopIcons: excludeDesktopIcons,
+        excludeDesktopWidgets: excludeDesktopWidgets,
+        excludeOwnApplication: excludeOwnApplication
+      )
+
+    case .area(let rect):
+      guard rect.width > 0, rect.height > 0 else {
+        throw CaptureError.captureFailed(L10n.ScreenCapture.selectionOutsideDisplayBounds)
+      }
+      let intersectingDisplayIDs = Self.displayIDsIntersecting(rect)
+      if intersectingDisplayIDs.count > 1 {
+        let composite = try await captureAreaComposite(
+          rect: rect,
+          displayIDs: intersectingDisplayIDs,
+          showCursor: showCursor,
+          excludeDesktopIcons: excludeDesktopIcons,
+          excludeDesktopWidgets: excludeDesktopWidgets,
+          excludeOwnApplication: excludeOwnApplication,
+          prefetchedContentTask: nil
+        )
+        captured = (composite.image, composite.scaleFactor)
+      } else {
+        let prepared = try await makePreparedAreaCaptureContext(
+          rect: rect,
+          showCursor: showCursor,
+          excludeDesktopIcons: excludeDesktopIcons,
+          excludeDesktopWidgets: excludeDesktopWidgets,
+          excludeOwnApplication: excludeOwnApplication,
+          prefetchedContentTask: nil,
+          minimumOutputScaleFactor: Self.minimumScreenshotOutputScaleFactor
+        )
+        guard let result = try await capturePreparedArea(prepared) else {
+          throw CaptureError.captureFailed(L10n.ScreenCapture.failedToCropCapturedImage)
+        }
+        captured = (result.image, result.scaleFactor)
+      }
+
+    case .window(let windowID):
+      captured = try await captureWindowImageSilently(
+        windowID: windowID,
+        showCursor: showCursor,
+        excludeDesktopIcons: excludeDesktopIcons,
+        excludeDesktopWidgets: excludeDesktopWidgets,
+        excludeOwnApplication: excludeOwnApplication
+      )
+    }
+
+    let sourceImage = captured.image
+    let sourceScale = captured.scaleFactor
+
+    return try await Task.detached(priority: .userInitiated) {
+      let downscaled = Self.downscaleImageIfNeeded(
+        sourceImage,
+        maxDimension: maxDimension,
+        sourceScaleFactor: sourceScale
+      )
+      let encoded = try Self.encodeImageInMemory(
+        downscaled.image,
+        format: format,
+        webpQuality: webpQuality,
+        scaleFactor: downscaled.scaleFactor
+      )
+
+      if let outputURL {
+        try FileManager.default.createDirectory(
+          at: outputURL.deletingLastPathComponent(),
+          withIntermediateDirectories: true
+        )
+        try encoded.write(to: outputURL, options: .atomic)
+      }
+
+      return ProgrammaticScreenshotOutput(
+        data: encoded,
+        mimeType: format.mimeType,
+        fileExtension: format.fileExtension,
+        width: downscaled.image.width,
+        height: downscaled.image.height,
+        scaleFactor: downscaled.scaleFactor,
+        fileURL: outputURL
+      )
+    }.value
+  }
+
+  private func captureDisplayImageSilently(
+    displayID: CGDirectDisplayID,
+    requireExactDisplay: Bool,
+    showCursor: Bool,
+    excludeDesktopIcons: Bool,
+    excludeDesktopWidgets: Bool,
+    excludeOwnApplication: Bool
+  ) async throws -> (image: CGImage, scaleFactor: CGFloat) {
+    let quickLookCaptures = WindowSelectionQueryService.captureImmediateQuickLookCaptures()
+    let includeDesktopWindows = excludeDesktopIcons || excludeDesktopWidgets
+    let content = try await loadShareableContent(
+      prefetchedContentTask: nil,
+      includeDesktopWindows: includeDesktopWindows
+    )
+
+    let matchedDisplay = content.displays.first(where: { $0.displayID == Int(displayID) })
+    guard let display = requireExactDisplay ? matchedDisplay : (matchedDisplay ?? content.displays.first) else {
+      throw CaptureError.noDisplayFound
+    }
+
+    let filter = buildFilter(
+      display: display,
+      content: content,
+      excludeDesktopIcons: excludeDesktopIcons,
+      excludeDesktopWidgets: excludeDesktopWidgets,
+      excludeOwnApplication: excludeOwnApplication
+    )
+    let matchedScreen = NSScreen.screens.first(where: { $0.displayID == CGDirectDisplayID(display.displayID) })
+    let nativeScale = displaySnapshotScaleFactor(
+      for: matchedScreen,
+      display: display,
+      contentFilter: filter
+    )
+    let captureFrame = matchedScreen?.frame ?? display.frame
+
+    let config = SCStreamConfiguration()
+    let includeWindowShadow = UserDefaults.standard.object(forKey: PreferencesKeys.captureIncludeWindowShadow) as? Bool ?? WindowShadowPreference.defaultIncludeShadow
+    if #available(macOS 14.0, *) {
+      config.ignoreShadowsSingleWindow = WindowShadowPreference.ignoreShadowsSingleWindow(includeShadow: includeWindowShadow)
+    }
+    if #available(macOS 14.2, *) {
+      config.captureResolution = .best
+    }
+    config.width = max(1, Int((captureFrame.width * nativeScale).rounded()))
+    config.height = max(1, Int((captureFrame.height * nativeScale).rounded()))
+    config.pixelFormat = kCVPixelFormatType_32BGRA
+    config.showsCursor = showCursor
+    if let matchedScreen, let colorSpaceName = preferredCaptureColorSpaceName(for: matchedScreen) {
+      config.colorSpaceName = colorSpaceName
+    }
+
+    let rawImage = try await Self.captureImageCompat(
+      contentFilter: filter,
+      configuration: config
+    )
+    let image = Self.imageByCompositingQuickLookWindows(
+      baseImage: rawImage,
+      screenFrame: captureFrame,
+      captures: quickLookCaptures.filter { $0.displayID == CGDirectDisplayID(display.displayID) }
+    )
+    let actualScale = matchedScreen.map {
+      Self.imageScaleFactor(for: image, screenFrame: $0.frame, fallback: nativeScale)
+    } ?? nativeScale
+    return (image, actualScale)
+  }
+
+  private func captureWindowImageSilently(
+    windowID: CGWindowID,
+    showCursor: Bool,
+    excludeDesktopIcons: Bool,
+    excludeDesktopWidgets: Bool,
+    excludeOwnApplication: Bool
+  ) async throws -> (image: CGImage, scaleFactor: CGFloat) {
+    let content = try await loadShareableContent(
+      prefetchedContentTask: nil,
+      includeDesktopWindows: false
+    )
+
+    var shareableWindow = content.windows.first(where: { $0.windowID == windowID })
+    if shareableWindow == nil {
+      let allContent = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+      shareableWindow = allContent.windows.first(where: { $0.windowID == windowID })
+    }
+
+    guard let shareableWindow else {
+      throw CaptureError.captureFailed("Window \(windowID) was not found")
+    }
+
+    let appKitFrame = WindowSelectionQueryService.appKitGlobalRect(fromQuartzGlobalRect: shareableWindow.frame).integral
+    let displayID = WindowSelectionQueryService.displayID(for: appKitFrame) ?? CGMainDisplayID()
+    let fallbackTarget = WindowCaptureTarget(
+      windowID: windowID,
+      frame: appKitFrame,
+      displayID: displayID,
+      title: shareableWindow.title,
+      bundleIdentifier: shareableWindow.owningApplication?.bundleIdentifier,
+      ownerPID: shareableWindow.owningApplication?.processID,
+      kind: .normal
+    )
+
+    do {
+      return try await captureWindowImage(
+        shareableWindow,
+        fallbackTarget: fallbackTarget,
+        showCursor: showCursor
+      )
+    } catch {
+      guard appKitFrame.width > 0, appKitFrame.height > 0 else { throw error }
+      let prepared = try await makePreparedAreaCaptureContext(
+        rect: appKitFrame,
+        showCursor: showCursor,
+        excludeDesktopIcons: excludeDesktopIcons,
+        excludeDesktopWidgets: excludeDesktopWidgets,
+        excludeOwnApplication: excludeOwnApplication,
+        prefetchedContentTask: nil,
+        minimumOutputScaleFactor: Self.minimumScreenshotOutputScaleFactor
+      )
+      guard let fallback = try await capturePreparedArea(prepared) else {
+        throw error
+      }
+      return (fallback.image, fallback.scaleFactor)
+    }
+  }
+
+  /// Downscales an image so its longest side fits within `maxDimension`, preserving aspect ratio.
+  /// Never upscales when the image is already within `maxDimension`.
+  nonisolated static func downscaleImageIfNeeded(
+    _ image: CGImage,
+    maxDimension: Int?,
+    sourceScaleFactor: CGFloat
+  ) -> (image: CGImage, scaleFactor: CGFloat) {
+    guard let maxDimension, maxDimension > 0 else {
+      return (image, sourceScaleFactor)
+    }
+
+    let longestSide = max(image.width, image.height)
+    guard longestSide > maxDimension else {
+      return (image, sourceScaleFactor)
+    }
+
+    let ratio = Double(maxDimension) / Double(longestSide)
+    let targetWidth = max(1, Int((Double(image.width) * ratio).rounded()))
+    let targetHeight = max(1, Int((Double(image.height) * ratio).rounded()))
+    let colorSpace = image.colorSpace ?? CGColorSpaceCreateDeviceRGB()
+
+    guard let context = CGContext(
+      data: nil,
+      width: targetWidth,
+      height: targetHeight,
+      bitsPerComponent: 8,
+      bytesPerRow: 0,
+      space: colorSpace,
+      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else {
+      return (image, sourceScaleFactor)
+    }
+
+    context.interpolationQuality = .high
+    context.draw(image, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+    guard let resized = context.makeImage() else {
+      return (image, sourceScaleFactor)
+    }
+
+    return (resized, max(sourceScaleFactor * CGFloat(ratio), 1.0))
+  }
+
+  /// Encodes a CGImage directly in memory without touching disk.
+  nonisolated static func encodeImageInMemory(
+    _ image: CGImage,
+    format: ImageFormat,
+    webpQuality: CGFloat = 0.85,
+    scaleFactor: CGFloat? = nil
+  ) throws -> Data {
+    switch format {
+    case .webp:
+      guard let data = WebPEncoderService.encode(image, quality: webpQuality) else {
+        throw CaptureError.saveFailed(L10n.ScreenCapture.webpEncodingFailed)
+      }
+      return data
+    case .png, .jpeg:
+      let mutableData = NSMutableData()
+      guard let destination = CGImageDestinationCreateWithData(
+        mutableData as CFMutableData,
+        format.utType,
+        1,
+        nil
+      ) else {
+        throw CaptureError.saveFailed(L10n.ScreenCapture.couldNotCreateImageDestination)
+      }
+      let properties = imageDestinationProperties(for: format, scaleFactor: scaleFactor)
+      CGImageDestinationAddImage(destination, image, properties)
+      guard CGImageDestinationFinalize(destination) else {
+        throw CaptureError.saveFailed(L10n.ScreenCapture.failedToWriteImageToDisk)
+      }
+      return mutableData as Data
+    }
+  }
+
   // MARK: - Image Saving
 
   /// Save a CGImage to disk with write verification
@@ -1614,76 +1956,117 @@ final class ScreenCaptureManager: ObservableObject {
   }
 
   func capturePreparedArea(_ context: PreparedAreaCaptureContext) async throws -> PreparedAreaCaptureResult? {
-    let fullImage = try await Self.captureImageCompat(
+    let rawImage = try await Self.captureImageCompat(
       contentFilter: context.contentFilter,
       configuration: context.configuration
-    )
-    let restoredImage = Self.imageByCompositingQuickLookWindows(
-      baseImage: fullImage,
-      screenFrame: context.screenFrame,
-      captures: context.quickLookCaptures
-    )
-
-    // Reconcile assumed-vs-actual: SCStream can return an image whose pixel
-    // size differs from `screenFrame × assumedScale` on scaled HiDPI displays.
-    // Trusting the pre-computed `pixelCropRect` against the actual image clamps
-    // the crop to upper-left when the image is smaller than assumed (issue #308).
-    let reconciled = Self.reconciledPixelCrop(
-      fullImagePixelWidth: restoredImage.width,
-      fullImagePixelHeight: restoredImage.height,
-      screenFrame: context.screenFrame,
-      logicalSourceRect: context.sourceRect,
-      logicalCropSize: context.logicalCropSize,
-      fallbackScale: context.scaleFactor
     )
 
     let assumedWidth = Int(context.assumedFullPixelSize.width.rounded())
     let assumedHeight = Int(context.assumedFullPixelSize.height.rounded())
-    let mismatch =
-      abs(restoredImage.width - assumedWidth) > 1 ||
-      abs(restoredImage.height - assumedHeight) > 1
-
-    DiagnosticLogger.shared.log(
-      .debug,
-      .capture,
-      "Area captured image",
-      context: [
-        "displayID": "\(context.displayID)",
-        "actualFull": "\(restoredImage.width)x\(restoredImage.height)",
-        "assumedFull": "\(assumedWidth)x\(assumedHeight)",
-        "actualScale": String(format: "%.3f", Double(reconciled.actualScale)),
-        "assumedScale": String(format: "%.3f", Double(context.scaleFactor)),
-        "rebuiltCrop": "\(Int(reconciled.pixelCrop.origin.x))x\(Int(reconciled.pixelCrop.origin.y))+\(Int(reconciled.pixelCrop.width))x\(Int(reconciled.pixelCrop.height))",
-      ]
+    let alreadyCropped = Self.isAlreadyCroppedAreaImage(
+      pixelWidth: rawImage.width,
+      pixelHeight: rawImage.height,
+      requestedCropPixelSize: CGSize(width: context.outputWidth, height: context.outputHeight),
+      assumedFullPixelSize: context.assumedFullPixelSize,
+      logicalCropSize: context.logicalCropSize,
+      screenFrame: context.screenFrame,
+      hasSourceRect: !context.configuration.sourceRect.isEmpty
     )
 
-    if mismatch {
+    let capturedImage: CGImage?
+    let actualScale: CGFloat
+
+    if alreadyCropped {
+      let restoredImage = Self.imageByCompositingQuickLookWindows(
+        baseImage: rawImage,
+        screenFrame: context.captureScreenRect,
+        captures: context.quickLookCaptures
+      )
+      actualScale = Self.dimensionScale(
+        pixelWidth: restoredImage.width,
+        pixelHeight: restoredImage.height,
+        frame: CGRect(origin: .zero, size: context.logicalCropSize)
+      ) ?? max(context.scaleFactor, 1)
+      capturedImage = restoredImage
+
       DiagnosticLogger.shared.log(
-        .info,
+        .debug,
         .capture,
-        "#308 dimension mismatch (actual≠assumed) — rebuilt crop from actual pixels",
+        "Area captured directly via SCK sourceRect",
+        context: [
+          "displayID": "\(context.displayID)",
+          "actualCrop": "\(restoredImage.width)x\(restoredImage.height)",
+          "requestedCrop": "\(context.outputWidth)x\(context.outputHeight)",
+          "actualScale": String(format: "%.3f", Double(actualScale)),
+          "assumedScale": String(format: "%.3f", Double(context.scaleFactor)),
+        ]
+      )
+    } else {
+      let restoredImage = Self.imageByCompositingQuickLookWindows(
+        baseImage: rawImage,
+        screenFrame: context.screenFrame,
+        captures: context.quickLookCaptures
+      )
+
+      // Reconcile assumed-vs-actual: SCStream can return an image whose pixel
+      // size differs from `screenFrame × assumedScale` on scaled HiDPI displays.
+      // Trusting the pre-computed `pixelCropRect` against the actual image clamps
+      // the crop to upper-left when the image is smaller than assumed (issue #308).
+      let reconciled = Self.reconciledPixelCrop(
+        fullImagePixelWidth: restoredImage.width,
+        fullImagePixelHeight: restoredImage.height,
+        screenFrame: context.screenFrame,
+        logicalSourceRect: context.sourceRect,
+        logicalCropSize: context.logicalCropSize,
+        fallbackScale: context.scaleFactor
+      )
+      actualScale = reconciled.actualScale
+
+      let mismatch =
+        abs(restoredImage.width - assumedWidth) > 1 ||
+        abs(restoredImage.height - assumedHeight) > 1
+
+      DiagnosticLogger.shared.log(
+        .debug,
+        .capture,
+        "Area captured image",
         context: [
           "displayID": "\(context.displayID)",
           "actualFull": "\(restoredImage.width)x\(restoredImage.height)",
           "assumedFull": "\(assumedWidth)x\(assumedHeight)",
           "actualScale": String(format: "%.3f", Double(reconciled.actualScale)),
+          "assumedScale": String(format: "%.3f", Double(context.scaleFactor)),
+          "rebuiltCrop": "\(Int(reconciled.pixelCrop.origin.x))x\(Int(reconciled.pixelCrop.origin.y))+\(Int(reconciled.pixelCrop.width))x\(Int(reconciled.pixelCrop.height))",
         ]
       )
-    }
 
-    let fullImageBounds = CGRect(
-      x: 0,
-      y: 0,
-      width: restoredImage.width,
-      height: restoredImage.height
-    )
-    let capturedImage: CGImage?
-    if reconciled.pixelCrop.integral == fullImageBounds.integral {
-      capturedImage = restoredImage
-    } else if reconciled.pixelCrop.isEmpty {
-      capturedImage = nil
-    } else {
-      capturedImage = restoredImage.cropping(to: reconciled.pixelCrop)
+      if mismatch {
+        DiagnosticLogger.shared.log(
+          .info,
+          .capture,
+          "#308 dimension mismatch (actual≠assumed) — rebuilt crop from actual pixels",
+          context: [
+            "displayID": "\(context.displayID)",
+            "actualFull": "\(restoredImage.width)x\(restoredImage.height)",
+            "assumedFull": "\(assumedWidth)x\(assumedHeight)",
+            "actualScale": String(format: "%.3f", Double(reconciled.actualScale)),
+          ]
+        )
+      }
+
+      let fullImageBounds = CGRect(
+        x: 0,
+        y: 0,
+        width: restoredImage.width,
+        height: restoredImage.height
+      )
+      if reconciled.pixelCrop.integral == fullImageBounds.integral {
+        capturedImage = restoredImage
+      } else if reconciled.pixelCrop.isEmpty {
+        capturedImage = nil
+      } else {
+        capturedImage = restoredImage.cropping(to: reconciled.pixelCrop)
+      }
     }
 
     guard let capturedImage else {
@@ -1692,24 +2075,74 @@ final class ScreenCaptureManager: ObservableObject {
 
     // Promote only when the caller requested a higher output density than the
     // captured native scale (e.g. mixed-DPI composite). Native-density images
-    // pass through unchanged; the sharpener only runs when an actual upscale happened.
+    // pass through unchanged; `imageByPromotingScaleIfNeeded` already sharpens
+    // once inside `scaledImage` when an upscale occurs.
     let promoted = FrozenAreaCaptureSession.imageByPromotingScaleIfNeeded(
       capturedImage,
       logicalSize: context.logicalCropSize,
-      sourceScaleFactor: reconciled.actualScale,
+      sourceScaleFactor: actualScale,
       minimumOutputScaleFactor: context.minimumOutputScaleFactor,
       colorSpaceName: context.configuration.colorSpaceName
     )
 
-    let didPromote = promoted.scaleFactor > reconciled.actualScale + 0.0001
-    let outputImage = didPromote
-      ? FrozenAreaCaptureSession.sharpenPromotedImageIfUseful(
-        promoted.image,
-        colorSpaceName: context.configuration.colorSpaceName
-      )
-      : promoted.image
+    return PreparedAreaCaptureResult(image: promoted.image, scaleFactor: promoted.scaleFactor)
+  }
 
-    return PreparedAreaCaptureResult(image: outputImage, scaleFactor: promoted.scaleFactor)
+  /// Determines whether the image returned from ScreenCaptureKit is already cropped
+  /// to `sourceRect` rather than representing the entire display.
+  nonisolated static func isAlreadyCroppedAreaImage(
+    pixelWidth: Int,
+    pixelHeight: Int,
+    requestedCropPixelSize: CGSize,
+    assumedFullPixelSize: CGSize,
+    logicalCropSize: CGSize,
+    screenFrame: CGRect,
+    hasSourceRect: Bool
+  ) -> Bool {
+    guard hasSourceRect, pixelWidth > 0, pixelHeight > 0 else {
+      return false
+    }
+
+    let requestedWidth = Int(requestedCropPixelSize.width.rounded())
+    let requestedHeight = Int(requestedCropPixelSize.height.rounded())
+    let assumedFullWidth = Int(assumedFullPixelSize.width.rounded())
+    let assumedFullHeight = Int(assumedFullPixelSize.height.rounded())
+
+    let isFullDisplaySelection =
+      abs(logicalCropSize.width - screenFrame.width) <= 1 &&
+      abs(logicalCropSize.height - screenFrame.height) <= 1
+    if isFullDisplaySelection {
+      return true
+    }
+
+    let matchesRequestedCrop =
+      abs(pixelWidth - requestedWidth) <= 2 &&
+      abs(pixelHeight - requestedHeight) <= 2
+    if matchesRequestedCrop {
+      return true
+    }
+
+    let matchesAssumedFull =
+      abs(pixelWidth - assumedFullWidth) <= 2 &&
+      abs(pixelHeight - assumedFullHeight) <= 2
+    if matchesAssumedFull {
+      return false
+    }
+
+    // If SCK returned a differently scaled image while still honoring sourceRect,
+    // compare its aspect ratio against the crop vs full screen.
+    let imageAspect = Double(pixelWidth) / Double(max(pixelHeight, 1))
+    let cropAspect = Double(logicalCropSize.width) / Double(max(logicalCropSize.height, 1))
+    let fullAspect = Double(screenFrame.width) / Double(max(screenFrame.height, 1))
+    let cropAspectDelta = abs(imageAspect - cropAspect)
+    let fullAspectDelta = abs(imageAspect - fullAspect)
+
+    if cropAspectDelta < fullAspectDelta && cropAspectDelta < 0.05 {
+      return true
+    }
+
+    return pixelWidth < assumedFullWidth - 2 && pixelHeight < assumedFullHeight - 2
+      && pixelWidth <= requestedWidth + 2 && pixelHeight <= requestedHeight + 2
   }
 
   /// Pure geometry helper — given the actually-returned pixel dimensions, the
@@ -1987,13 +2420,21 @@ final class ScreenCaptureManager: ObservableObject {
     let includeWindowShadow = UserDefaults.standard.object(forKey: PreferencesKeys.captureIncludeWindowShadow) as? Bool ?? WindowShadowPreference.defaultIncludeShadow
     if #available(macOS 14.0, *) { config.ignoreShadowsSingleWindow = WindowShadowPreference.ignoreShadowsSingleWindow(includeShadow: includeWindowShadow) }
     if #available(macOS 14.2, *) { config.captureResolution = .best }
-    config.width = fullCaptureWidth
-    config.height = fullCaptureHeight
+    config.sourceRect = sourceRect
+    config.width = outputWidth
+    config.height = outputHeight
     config.pixelFormat = kCVPixelFormatType_32BGRA
     config.showsCursor = showCursor
     if let colorSpaceName = preferredCaptureColorSpaceName(for: matchingScreen) {
       config.colorSpaceName = colorSpaceName
     }
+
+    let captureScreenRect = CGRect(
+      x: screenFrame.minX + alignedRect.minX,
+      y: screenFrame.minY + alignedRect.minY,
+      width: alignedRect.width,
+      height: alignedRect.height
+    )
 
     let pixelCropRect = CGRect(
       x: (sourceRect.origin.x * captureScale).rounded(),
@@ -2013,6 +2454,7 @@ final class ScreenCaptureManager: ObservableObject {
       outputHeight: outputHeight,
       scaleFactor: captureScale,
       screenFrame: screenFrame,
+      captureScreenRect: captureScreenRect,
       logicalCropSize: alignedRect.size,
       minimumOutputScaleFactor: outputScale,
       assumedFullPixelSize: CGSize(width: fullCaptureWidth, height: fullCaptureHeight),
@@ -2545,14 +2987,14 @@ final class ScreenCaptureManager: ObservableObject {
     }
   }
 
-  private func ensureCaptureAvailability() async -> CaptureError? {
-    await checkPermission()
+  func ensureCaptureAvailability(allowPermissionPrompt: Bool = true) async -> CaptureError? {
+    await checkPermission(allowPrompt: allowPermissionPrompt)
 
     switch permissionStatus {
     case .granted:
       return nil
     case .notGranted:
-      guard !hasPromptedCapturePermission else { return .permissionDenied }
+      guard allowPermissionPrompt, !hasPromptedCapturePermission else { return .permissionDenied }
       // Set before suspending so overlapping capture hotkeys cannot prompt again.
       hasPromptedCapturePermission = true
       let granted = await requestPermission()
@@ -2716,7 +3158,7 @@ final class ScreenCaptureManager: ObservableObject {
 
 // MARK: - Image Format
 
-enum ImageFormat {
+nonisolated enum ImageFormat: Sendable {
   case png
   case jpeg(quality: CGFloat)
   case webp
@@ -2734,6 +3176,14 @@ enum ImageFormat {
     case .png: return "public.png" as CFString
     case .jpeg: return "public.jpeg" as CFString
     case .webp: return "org.webmproject.webp" as CFString
+    }
+  }
+
+  var mimeType: String {
+    switch self {
+    case .png: return "image/png"
+    case .jpeg: return "image/jpeg"
+    case .webp: return "image/webp"
     }
   }
 }

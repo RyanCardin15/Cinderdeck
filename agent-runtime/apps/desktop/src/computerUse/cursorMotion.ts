@@ -1,3 +1,9 @@
+import {
+  computerCursorGlideMs,
+  type ComputerCursorMode,
+  type ComputerCursorStyle,
+} from "@t3tools/contracts";
+
 /**
  * A glide is a cubic Hermite curve from the current position and velocity to the target,
  * arriving at rest, plus a small sideways bow so long moves arc like a wrist. Starting from
@@ -6,6 +12,13 @@
 export interface Point {
   readonly x: number;
   readonly y: number;
+}
+
+export interface Rect {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
 }
 
 export interface Glide {
@@ -20,8 +33,52 @@ export interface Glide {
 
 const MAX_BOW = 70;
 const BOW_RATIO = 0.1;
+const PROMO_MAX_BOW = 84;
+const PROMO_BOW_RATIO = 0.12;
 
-export function planGlide(from: Point, to: Point, durationMs: number, velocity?: Point): Glide {
+/** Returns glide duration (ms) for `distance` logical pixels under a given cursor pacing mode. */
+export function glideDurationForMode(
+  distance: number,
+  mode: ComputerCursorMode = "natural",
+): number {
+  return computerCursorGlideMs(distance, mode);
+}
+
+/**
+ * Picks the display containing `point`, or the nearest display by Euclidean distance to its bounds.
+ * Avoids synchronous CoreGraphics display queries on hot cursor paths.
+ */
+export function nearestDisplay<T extends { readonly bounds: Rect }>(
+  displays: readonly T[],
+  point: Point,
+): T | undefined {
+  if (displays.length === 0) return undefined;
+  let best: T | undefined;
+  let bestDistSq = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < displays.length; i += 1) {
+    const display = displays[i]!;
+    const b = display.bounds;
+    const dx =
+      point.x < b.x ? b.x - point.x : point.x > b.x + b.width ? point.x - (b.x + b.width) : 0;
+    const dy =
+      point.y < b.y ? b.y - point.y : point.y > b.y + b.height ? point.y - (b.y + b.height) : 0;
+    const distSq = dx * dx + dy * dy;
+    if (distSq === 0) return display;
+    if (distSq < bestDistSq) {
+      bestDistSq = distSq;
+      best = display;
+    }
+  }
+  return best;
+}
+
+export function planGlide(
+  from: Point,
+  to: Point,
+  durationMs: number,
+  velocity?: Point,
+  options?: { readonly style?: ComputerCursorStyle | undefined },
+): Glide {
   const dx = to.x - from.x;
   const dy = to.y - from.y;
   const distance = Math.hypot(dx, dy);
@@ -30,12 +87,14 @@ export function planGlide(from: Point, to: Point, durationMs: number, velocity?:
   const nx = distance === 0 ? 0 : -dy / distance;
   const ny = distance === 0 ? 0 : dx / distance;
   const side = ny > 0 || (ny === 0 && nx > 0) ? -1 : 1;
+  const maxBow = options?.style === "promo" ? PROMO_MAX_BOW : MAX_BOW;
+  const bowRatio = options?.style === "promo" ? PROMO_BOW_RATIO : BOW_RATIO;
   return {
     from,
     to,
     velocity: velocity ?? { x: 0, y: 0 },
     durationMs: Math.max(1, durationMs),
-    bow: side * Math.min(MAX_BOW, distance * BOW_RATIO),
+    bow: side * Math.min(maxBow, distance * bowRatio),
   };
 }
 

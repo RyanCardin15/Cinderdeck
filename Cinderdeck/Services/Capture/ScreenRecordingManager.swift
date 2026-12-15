@@ -9,12 +9,21 @@ import AVFoundation
 import AppKit
 import Combine
 import CoreMedia
+import CoreVideo
 import Foundation
 import ScreenCaptureKit
 
+// MARK: - Video Codec
+
+nonisolated enum RecordingVideoCodec: String, CaseIterable, Codable, Sendable {
+  case auto
+  case h264
+  case hevc
+}
+
 // MARK: - Video Format
 
-enum VideoFormat: String, CaseIterable, Codable {
+nonisolated enum VideoFormat: String, CaseIterable, Codable, Sendable {
   case mov
   case mp4
 
@@ -37,7 +46,7 @@ enum VideoFormat: String, CaseIterable, Codable {
 
 // MARK: - Video Quality
 
-enum VideoQuality: String, CaseIterable, Codable {
+nonisolated enum VideoQuality: String, CaseIterable, Codable, Sendable {
   case high
   case medium
   case low
@@ -88,15 +97,30 @@ enum VideoQuality: String, CaseIterable, Codable {
   }
 }
 
-enum RecordingVideoEncodingSettings {
-  static func preferredCodec(format: VideoFormat, quality: VideoQuality) -> AVVideoCodecType {
-    guard format == .mov else { return .h264 }
-    guard quality == .high else { return .h264 }
-    #if arch(arm64)
-      return .hevc
-    #else
+nonisolated enum RecordingVideoEncodingSettings {
+  static func preferredCodec(
+    format: VideoFormat,
+    quality: VideoQuality,
+    codec: RecordingVideoCodec = .auto
+  ) -> AVVideoCodecType {
+    switch codec {
+    case .h264:
       return .h264
-    #endif
+    case .hevc:
+      #if arch(arm64)
+        return .hevc
+      #else
+        return .h264
+      #endif
+    case .auto:
+      guard format == .mov else { return .h264 }
+      guard quality == .high else { return .h264 }
+      #if arch(arm64)
+        return .hevc
+      #else
+        return .h264
+      #endif
+    }
   }
 
   static func calculatedBitrate(
@@ -124,6 +148,8 @@ enum RecordingVideoEncodingSettings {
       AVVideoAverageBitRateKey: bitrate,
       AVVideoExpectedSourceFrameRateKey: fps,
       AVVideoMaxKeyFrameIntervalKey: fps,
+      AVVideoMaxKeyFrameIntervalDurationKey: 2.0,
+      AVVideoAllowFrameReorderingKey: false,
     ]
 
     if codec == .h264 {
@@ -256,7 +282,8 @@ enum RecordingAudioCompatibilityExporter {
     at sourceURL: URL,
     fileType: AVFileType,
     preservesAudioSource: Bool = true,
-    appliesMixdownHeadroom: Bool = false
+    appliesMixdownHeadroom: Bool = false,
+    fastStart: Bool = true
   ) async throws -> Result {
     let asset = AVURLAsset(url: sourceURL)
     let audioTracks = try await asset.loadTracks(withMediaType: .audio)
@@ -290,7 +317,8 @@ enum RecordingAudioCompatibilityExporter {
         sourceFormatHint: sourceFormatHint,
         outputURL: normalizedURL,
         fileType: fileType,
-        audioInputVolume: inputVolume
+        audioInputVolume: inputVolume,
+        fastStart: fastStart
       )
       if let preservedSourceURL {
         try? FileManager.default.removeItem(at: preservedSourceURL)
@@ -356,7 +384,8 @@ enum RecordingAudioCompatibilityExporter {
     sourceFormatHint: CMFormatDescription?,
     outputURL: URL,
     fileType: AVFileType,
-    audioInputVolume: Float
+    audioInputVolume: Float,
+    fastStart: Bool
   ) async throws {
     try? FileManager.default.removeItem(at: outputURL)
 
@@ -373,7 +402,8 @@ enum RecordingAudioCompatibilityExporter {
             sourceFormatHint: sourceFormatHint,
             outputURL: outputURL,
             fileType: fileType,
-            audioInputVolume: audioInputVolume
+            audioInputVolume: audioInputVolume,
+            fastStart: fastStart
           )
           continuation.resume()
         } catch {
@@ -392,13 +422,14 @@ enum RecordingAudioCompatibilityExporter {
     sourceFormatHint: CMFormatDescription?,
     outputURL: URL,
     fileType: AVFileType,
-    audioInputVolume: Float
+    audioInputVolume: Float,
+    fastStart: Bool
   ) throws {
     let reader = try AVAssetReader(asset: asset)
     reader.timeRange = CMTimeRange(start: .zero, duration: duration)
 
     let writer = try AVAssetWriter(outputURL: outputURL, fileType: fileType)
-    writer.shouldOptimizeForNetworkUse = fileType == .mp4
+    writer.shouldOptimizeForNetworkUse = (fileType == .mp4) && fastStart
 
     let videoOutput = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: nil)
     videoOutput.alwaysCopiesSampleData = false
@@ -660,6 +691,9 @@ final class ScreenRecordingManager: NSObject, ObservableObject {
   private var recordingRect: CGRect = .zero
   private var videoFormat: VideoFormat = .mov
   private var videoQuality: VideoQuality = .high
+  private var videoCodec: RecordingVideoCodec = .auto
+  private var fastStart: Bool = true
+  private var inputSourceMode: RecordingInputSourceMode = .hardware
   private var fps: Int = 30
   private var captureSystemAudio: Bool = true
   private var captureMicrophone: Bool = false
@@ -688,6 +722,14 @@ final class ScreenRecordingManager: NSObject, ObservableObject {
   private var mouseTracker: RecordingMouseTracker?
   private var exportDirectoryAccess: SandboxFileAccessManager.ScopedAccess?
   private var registeredOutputTypes: Set<SCStreamOutputType> = []
+  private var hasReceivedFirstFrame = false
+  private var firstFrameWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
+
+  /// Current active recording capture bounds in AppKit global screen coordinates.
+  var activeRecordingRect: CGRect { recordingRect }
+
+  /// Current active recording input source mode.
+  var currentInputSourceMode: RecordingInputSourceMode { inputSourceMode }
 
   private struct CaptureGeometry {
     let sourceRect: CGRect
@@ -723,6 +765,7 @@ final class ScreenRecordingManager: NSObject, ObservableObject {
     windowTarget: WindowCaptureTarget? = nil,
     format: VideoFormat = .mov,
     quality: VideoQuality = .high,
+    codec: RecordingVideoCodec = .auto,
     fps: Int = 30,
     captureSystemAudio: Bool = true,
     captureMicrophone: Bool = false,
@@ -735,9 +778,15 @@ final class ScreenRecordingManager: NSObject, ObservableObject {
     excludeDesktopWidgets: Bool = false,
     excludeOwnApplication: Bool = true,
     excludedWindowIDs: [CGWindowID] = [],
+    initialExceptedWindowIDs: Set<CGWindowID> = [],
     context: CaptureContext = .empty,
     followsWindowTarget: Bool = false,
-    includesWindowTargetApplication: Bool = false
+    includesWindowTargetApplication: Bool = false,
+    fastStart: Bool = true,
+    allowPermissionPrompt: Bool = true,
+    prefetchedContent: SCShareableContent? = nil,
+    inputSourceMode: RecordingInputSourceMode = .hardware,
+    enableAudioMetering: Bool? = nil
   ) async throws {
     guard state == .idle, ReproRecordingController.shared.browserInfo == nil else {
       DiagnosticLogger.shared.log(.debug, .recording, "prepareRecording blocked: recorder busy", context: [
@@ -748,6 +797,8 @@ final class ScreenRecordingManager: NSObject, ObservableObject {
     state = .preparing
     error = nil
     session.sessionStarted = false
+    hasReceivedFirstFrame = false
+    resolveFirstFrameWaiters(with: false)
 
     DiagnosticLogger.shared.log(.info, .recording, "Recording prepare started", context: [
       "rect": "\(Int(rect.width))x\(Int(rect.height))",
@@ -755,7 +806,10 @@ final class ScreenRecordingManager: NSObject, ObservableObject {
       "windowTarget": windowTarget.map { "\($0.windowID)" } ?? "none",
       "format": format.rawValue,
       "quality": quality.rawValue,
+      "codec": codec.rawValue,
       "fps": "\(fps)",
+      "fastStart": "\(fastStart)",
+      "inputSourceMode": inputSourceMode.rawValue,
       "systemAudio": "\(captureSystemAudio)",
       "microphone": "\(captureMicrophone)",
       "microphoneDevice": microphoneDeviceID ?? RecordingMicrophoneDevice.systemDefaultID,
@@ -764,12 +818,16 @@ final class ScreenRecordingManager: NSObject, ObservableObject {
       "excludeDesktopIcons": "\(excludeDesktopIcons)",
       "excludeDesktopWidgets": "\(excludeDesktopWidgets)",
       "excludedWindows": "\(excludedWindowIDs.count)",
+      "initialExceptedWindows": "\(initialExceptedWindowIDs.count)",
       "saveDirectory": saveDirectory.lastPathComponent,
       "processingDirectory": processingDirectory?.lastPathComponent ?? "same-as-final",
     ])
 
     self.videoFormat = format
     self.videoQuality = quality
+    self.videoCodec = codec
+    self.fastStart = fastStart
+    self.inputSourceMode = inputSourceMode
     self.fps = fps
     self.captureSystemAudio = captureSystemAudio
     self.captureMicrophone = captureMicrophone
@@ -782,12 +840,14 @@ final class ScreenRecordingManager: NSObject, ObservableObject {
     self.followsCaptureWindow = followsWindowTarget && windowTarget != nil
     self.includesCaptureWindowApplication = includesWindowTargetApplication && windowTarget != nil
     self.excludedWindowIDs = Set(excludedWindowIDs)
-    self.exceptedWindowIDs.removeAll()
+    self.exceptedWindowIDs = initialExceptedWindowIDs
+
+    audioLevelMeter.setActive(enableAudioMetering ?? captureMicrophone)
 
     let captureManager = ScreenCaptureManager.shared
-    await captureManager.checkPermission()
+    await captureManager.checkPermission(allowPrompt: allowPermissionPrompt)
 
-    if case .notGranted = captureManager.permissionStatus {
+    if allowPermissionPrompt, case .notGranted = captureManager.permissionStatus {
       _ = await captureManager.requestPermission()
     }
 
@@ -808,10 +868,14 @@ final class ScreenRecordingManager: NSObject, ObservableObject {
       break
     }
 
-    // Permission is available; now load shareable content for actual setup.
+    // Permission is available; reuse prefetched shareable content when provided.
     let content: SCShareableContent
     do {
-      content = try await loadShareableContentForCurrentFilters()
+      if let prefetchedContent {
+        content = prefetchedContent
+      } else {
+        content = try await loadShareableContentForCurrentFilters()
+      }
     } catch {
       DiagnosticLogger.shared.logError(.recording, error, "Failed to load shareable content for recording")
       state = .idle
@@ -998,7 +1062,11 @@ final class ScreenRecordingManager: NSObject, ObservableObject {
         microphoneCapturer = capturer
       }
 
-      mouseTracker = RecordingMouseTracker(recordingRect: captureGeometry.globalCaptureRect, fps: fps)
+      mouseTracker = RecordingMouseTracker(
+        recordingRect: captureGeometry.globalCaptureRect,
+        fps: fps,
+        inputSourceMode: inputSourceMode
+      )
       DiagnosticLogger.shared.log(.info, .recording, "Recording prepare completed", context: [
         "file": outputURL?.lastPathComponent ?? "nil",
         "outputSize": "\(captureGeometry.outputWidth)x\(captureGeometry.outputHeight)",
@@ -1048,9 +1116,13 @@ final class ScreenRecordingManager: NSObject, ObservableObject {
       let now = CMClockGetTime(CMClockGetHostTimeClock())
       let lag = session.firstVideoTimestamp.map { CMTimeSubtract(now, $0).seconds } ?? 0
       let firstFrameAt = Date().addingTimeInterval(-(lag.isFinite ? min(max(lag, 0), 1) : 0))
+      let anchorHostTime = session.firstVideoHostTime ?? now.seconds
       Task { @MainActor [weak self] in
-        self?.mouseTracker?.start()
-        self?.lifecycle.send(.firstFrame(firstFrameAt))
+        guard let self, self.state == .recording || self.state == .paused else { return }
+        self.mouseTracker?.start(anchorHostTime: anchorHostTime)
+        self.hasReceivedFirstFrame = true
+        self.resolveFirstFrameWaiters(with: true)
+        self.lifecycle.send(.firstFrame(firstFrameAt))
       }
     }
 
@@ -1087,6 +1159,128 @@ final class ScreenRecordingManager: NSObject, ObservableObject {
     pausedDuration = 0
     startTimer()
     lifecycle.send(.started(startTime ?? Date()))
+  }
+
+  /// Waits until video frame 0 has been received by `RecordingSession`, returning `true`
+  /// immediately if already received, or `false` on stop, cancel, error, or timeout.
+  func waitForFirstFrame(timeout: TimeInterval = 5.0) async -> Bool {
+    if hasReceivedFirstFrame {
+      return true
+    }
+    guard state == .recording || state == .paused || state == .preparing, timeout > 0 else {
+      return false
+    }
+
+    let token = UUID()
+    return await withTaskCancellationHandler {
+      await withCheckedContinuation { continuation in
+        if hasReceivedFirstFrame {
+          continuation.resume(returning: true)
+          return
+        }
+        guard state == .recording || state == .paused || state == .preparing else {
+          continuation.resume(returning: false)
+          return
+        }
+        firstFrameWaiters[token] = continuation
+        let clampedTimeout = min(max(timeout, 0.01), 60.0)
+        Task { @MainActor [weak self] in
+          try? await Task.sleep(nanoseconds: UInt64(clampedTimeout * 1_000_000_000))
+          guard let self, let pending = self.firstFrameWaiters.removeValue(forKey: token) else { return }
+          pending.resume(returning: self.hasReceivedFirstFrame)
+        }
+      }
+    } onCancel: {
+      Task { @MainActor [weak self] in
+        guard let self, let pending = self.firstFrameWaiters.removeValue(forKey: token) else { return }
+        pending.resume(returning: false)
+      }
+    }
+  }
+
+  private func resolveFirstFrameWaiters(with value: Bool) {
+    guard !firstFrameWaiters.isEmpty else { return }
+    let waiters = firstFrameWaiters
+    firstFrameWaiters.removeAll()
+    for continuation in waiters.values {
+      continuation.resume(returning: value)
+    }
+  }
+
+  // MARK: - Telemetry Injection
+
+  func injectSyntheticPointer(
+    screenPoint: CGPoint? = nil,
+    normalizedPoint: CGPoint? = nil,
+    isInside: Bool = true
+  ) {
+    guard state == .recording else { return }
+    mouseTracker?.injectSyntheticPointer(
+      screenPoint: screenPoint,
+      normalizedPoint: normalizedPoint,
+      isInside: isInside
+    )
+  }
+
+  func injectSyntheticClick(
+    screenPoint: CGPoint? = nil,
+    normalizedPoint: CGPoint? = nil,
+    button: String = "left",
+    clickCount: Int = 1,
+    label: String? = nil,
+    targetScreenRect: CGRect? = nil,
+    targetNormalizedRect: RecordedNormalizedRect? = nil
+  ) {
+    guard state == .recording else { return }
+    mouseTracker?.injectSyntheticClick(
+      screenPoint: screenPoint,
+      normalizedPoint: normalizedPoint,
+      button: button,
+      clickCount: clickCount,
+      label: label,
+      targetScreenRect: targetScreenRect,
+      targetNormalizedRect: targetNormalizedRect
+    )
+  }
+
+  func injectSyntheticKeystroke(
+    display: String,
+    key: String? = nil,
+    modifiers: [String]? = nil
+  ) {
+    guard state == .recording else { return }
+    mouseTracker?.injectSyntheticKeystroke(
+      display: display,
+      key: key,
+      modifiers: modifiers
+    )
+  }
+
+  func injectSyntheticFocusTarget(
+    screenRect: CGRect? = nil,
+    normalizedRect: RecordedNormalizedRect? = nil,
+    label: String? = nil,
+    zoomLevel: Double? = nil
+  ) {
+    guard state == .recording else { return }
+    mouseTracker?.injectSyntheticFocusTarget(
+      screenRect: screenRect,
+      normalizedRect: normalizedRect,
+      label: label,
+      zoomLevel: zoomLevel
+    )
+  }
+
+  /// Forwards hardware click events during interactive recordings (ignored in `.synthetic` mode).
+  func recordHardwareClick(screenPoint: CGPoint, button: String = "left", clickCount: Int = 1) {
+    guard state == .recording else { return }
+    mouseTracker?.recordHardwareClick(screenPoint: screenPoint, button: button, clickCount: clickCount)
+  }
+
+  /// Forwards hardware keystroke events during interactive recordings (ignored in `.synthetic` mode).
+  func recordHardwareKeystroke(display: String, key: String?, modifiers: [String]?) {
+    guard state == .recording else { return }
+    mouseTracker?.recordHardwareKeystroke(display: display, key: key, modifiers: modifiers)
   }
 
   /// Pause the recording
@@ -1206,6 +1400,7 @@ final class ScreenRecordingManager: NSObject, ObservableObject {
 
     session.isCapturing = false
     session.setOnFirstVideoFrame(nil)
+    resolveFirstFrameWaiters(with: false)
     // The video ends now, or where it was paused, even if the screen stopped changing earlier.
     let videoEnd = state == .paused ? pauseStartHostTime : CMClockGetTime(CMClockGetHostTimeClock())
     let recordedSeconds = startTime.map { max(0, (pauseStartTime ?? Date()).timeIntervalSince($0) - pausedDuration) }
@@ -1229,6 +1424,10 @@ final class ScreenRecordingManager: NSObject, ObservableObject {
     let videoWriteStats = session.videoWriteStats()
 
     let mouseSamples = mouseTracker?.stop() ?? []
+    let clickEvents = mouseTracker?.clickEvents ?? []
+    let keystrokeEvents = mouseTracker?.keystrokeEvents ?? []
+    let focusEvents = mouseTracker?.focusEvents ?? []
+    let recordedInputMode = inputSourceMode
     let writerURL = outputURL
     await logRecordingFrameDiagnostics(outputURL: writerURL, stats: videoWriteStats)
     let audioNormalization = await normalizeRecordingAudioForCompatibilityIfNeeded(writerURL: writerURL)
@@ -1244,7 +1443,12 @@ final class ScreenRecordingManager: NSObject, ObservableObject {
         for: editorAudioSourceURL,
         roles: audioSourceTrackRoles
       )
-      if mouseSamples.count >= 2 || editorAudioSourceURL != nil {
+      let hasRichTelemetry =
+        !clickEvents.isEmpty
+        || !keystrokeEvents.isEmpty
+        || !focusEvents.isEmpty
+        || (recordedInputMode != .hardware && !mouseSamples.isEmpty)
+      if mouseSamples.count >= 2 || editorAudioSourceURL != nil || hasRichTelemetry {
         do {
           let metadata = RecordingMetadata(
             coordinateSpace: .topLeftNormalized,
@@ -1253,12 +1457,20 @@ final class ScreenRecordingManager: NSObject, ObservableObject {
             mouseSamples: mouseSamples,
             audioSourceURL: editorAudioSourceURL,
             audioSourceTrackRoles: audioSourceTrackRoles,
-            audioSourceTracks: audioSourceTracks
+            audioSourceTracks: audioSourceTracks,
+            clickEvents: clickEvents.isEmpty ? nil : clickEvents,
+            keystrokeEvents: keystrokeEvents.isEmpty ? nil : keystrokeEvents,
+            focusEvents: focusEvents.isEmpty ? nil : focusEvents,
+            inputSourceMode: recordedInputMode
           )
-          try RecordingMetadataStore.save(metadata, for: url)
+          try await RecordingMetadataStore.saveAsync(metadata, for: url)
           DiagnosticLogger.shared.log(.info, .recording, "Recording metadata saved", context: [
             "file": url.lastPathComponent,
             "samples": "\(mouseSamples.count)",
+            "clicks": "\(clickEvents.count)",
+            "keystrokes": "\(keystrokeEvents.count)",
+            "focusTargets": "\(focusEvents.count)",
+            "inputSourceMode": recordedInputMode.rawValue,
             "hasEditorAudioSource": editorAudioSourceURL == nil ? "false" : "true",
             "editorAudioSourceRoles": audioSourceTrackRoles.map(\.rawValue).joined(separator: ","),
             "editorAudioSourceTrackIDs": audioSourceTracks.map { "\($0.trackID):\($0.role.rawValue)" }.joined(separator: ","),
@@ -1354,7 +1566,8 @@ final class ScreenRecordingManager: NSObject, ObservableObject {
       let result = try await RecordingAudioCompatibilityExporter.normalizeIfNeeded(
         at: writerURL,
         fileType: videoFormat.fileType,
-        appliesMixdownHeadroom: true
+        appliesMixdownHeadroom: true,
+        fastStart: fastStart
       )
       if result.didNormalize {
         DiagnosticLogger.shared.log(.info, .recording, "Recording audio normalized for compatibility", context: [
@@ -1596,7 +1809,7 @@ final class ScreenRecordingManager: NSObject, ObservableObject {
     }
 
     let writer = try AVAssetWriter(outputURL: url, fileType: videoFormat.fileType)
-    writer.shouldOptimizeForNetworkUse = videoFormat == .mp4
+    writer.shouldOptimizeForNetworkUse = (videoFormat == .mp4) && fastStart
     session.assetWriter = writer
     session.configureExpectedVideoDimensions(width: width, height: height)
 
@@ -1646,9 +1859,9 @@ final class ScreenRecordingManager: NSObject, ObservableObject {
       "outputSize": "\(width)x\(height)",
     ])
 
-    // Create pixel buffer adaptor for BGRA input from ScreenCaptureKit
+    // Create pixel buffer adaptor for hardware YUV 4:2:0 (`420v`) input from ScreenCaptureKit
     let sourcePixelBufferAttributes: [String: Any] = [
-      kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+      kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
       kCVPixelBufferWidthKey as String: width,
       kCVPixelBufferHeightKey as String: height,
     ]
@@ -1686,7 +1899,11 @@ final class ScreenRecordingManager: NSObject, ObservableObject {
   }
 
   private func preferredVideoCodec() -> AVVideoCodecType {
-    RecordingVideoEncodingSettings.preferredCodec(format: videoFormat, quality: videoQuality)
+    RecordingVideoEncodingSettings.preferredCodec(
+      format: videoFormat,
+      quality: videoQuality,
+      codec: videoCodec
+    )
   }
 
   private func calculatedVideoBitrate(width: Int, height: Int, codec: AVVideoCodecType) -> Int {
@@ -1774,11 +1991,17 @@ final class ScreenRecordingManager: NSObject, ObservableObject {
       height: alignedRect.height
     )
 
+    // YUV 4:2:0 (`420v`) requires even pixel dimensions for 2x2 chroma subsampling.
+    let rawWidth = max(2, Int((alignedRect.width * scaleFactor).rounded()))
+    let rawHeight = max(2, Int((alignedRect.height * scaleFactor).rounded()))
+    let evenWidth = rawWidth - (rawWidth % 2)
+    let evenHeight = rawHeight - (rawHeight % 2)
+
     return CaptureGeometry(
       sourceRect: sourceRect,
       globalCaptureRect: globalCaptureRect,
-      outputWidth: max(1, Int((alignedRect.width * scaleFactor).rounded())),
-      outputHeight: max(1, Int((alignedRect.height * scaleFactor).rounded()))
+      outputWidth: max(2, evenWidth),
+      outputHeight: max(2, evenHeight)
     )
   }
 
@@ -1815,7 +2038,9 @@ final class ScreenRecordingManager: NSObject, ObservableObject {
     config.width = captureGeometry.outputWidth
     config.height = captureGeometry.outputHeight
     config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
-    config.pixelFormat = kCVPixelFormatType_32BGRA
+    config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+    config.colorSpaceName = CGColorSpace.itur_709
+    config.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
     config.showsCursor = showCursorInRecording
     config.sourceRect = captureGeometry.sourceRect
     let captureResolutionMode: String
@@ -2180,6 +2405,11 @@ final class ScreenRecordingManager: NSObject, ObservableObject {
     activeStreamConfiguration = nil
     activeCaptureDisplay = nil
     session.setOnFirstVideoFrame(nil)
+    hasReceivedFirstFrame = false
+    resolveFirstFrameWaiters(with: false)
+    videoCodec = .auto
+    fastStart = true
+    inputSourceMode = .hardware
     microphoneDeviceID = nil
     showCursorInRecording = true
     excludeOwnApplicationFromCapture = true
@@ -2222,22 +2452,30 @@ final class ScreenRecordingManager: NSObject, ObservableObject {
   /// In display capture this behaves as an "excepted" window. In application capture
   /// it becomes an extra included overlay window so annotation/click effects stay visible.
   func addExceptedWindow(windowID: CGWindowID) async {
+    await addExceptedWindows([windowID])
+  }
+
+  /// Batch-add multiple overlay windows to the active recording filter with a single IPC update.
+  func addExceptedWindows(_ windowIDs: Set<CGWindowID>) async {
+    guard !windowIDs.isEmpty else { return }
     guard let activeStream = stream else {
-      DiagnosticLogger.shared.log(.warning, .recording, "Excepted recording window skipped: no active stream", context: [
-        "windowID": "\(windowID)"
+      DiagnosticLogger.shared.log(.warning, .recording, "Excepted recording windows skipped: no active stream", context: [
+        "count": "\(windowIDs.count)"
       ])
       return
     }
     guard captureWindowTarget != nil || excludeOwnApplicationFromCapture else {
-      DiagnosticLogger.shared.log(.debug, .recording, "Excepted recording window skipped: own app is included", context: [
-        "windowID": "\(windowID)"
+      DiagnosticLogger.shared.log(.debug, .recording, "Excepted recording windows skipped: own app is included", context: [
+        "count": "\(windowIDs.count)"
       ])
       return
     }
 
-    exceptedWindowIDs.insert(windowID)
-    DiagnosticLogger.shared.log(.debug, .recording, "Excepted recording window added", context: [
-      "windowID": "\(windowID)",
+    let previousCount = exceptedWindowIDs.count
+    exceptedWindowIDs.formUnion(windowIDs)
+    guard exceptedWindowIDs.count != previousCount else { return }
+    DiagnosticLogger.shared.log(.debug, .recording, "Excepted recording windows added", context: [
+      "added": "\(windowIDs.count)",
       "exceptedWindows": "\(exceptedWindowIDs.count)",
     ])
     await updateContentFilter(for: activeStream)
@@ -2308,6 +2546,7 @@ extension ScreenRecordingManager: SCStreamDelegate {
     let at = Date(), reason = error.localizedDescription
     Task { @MainActor [weak self] in
       guard let self, self.state == .recording || self.state == .paused else { return }
+      self.resolveFirstFrameWaiters(with: false)
       self.lifecycle.send(.interrupted(at, reason))
     }
   }

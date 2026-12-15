@@ -5,11 +5,14 @@ import {
   agentCursorMarkup,
 } from "@t3tools/shared/agentCursor";
 
+const PROMO_TIP = Math.round(20 * AGENT_CURSOR_SCALE * 100) / 100;
+const PROMO_W = Math.round(480 * AGENT_CURSOR_SCALE * 100) / 100;
+const PROMO_H = Math.round(620 * AGENT_CURSOR_SCALE * 100) / 100;
+const PROMO_ARROW_MARKUP = `<svg data-promo-cursor-arrow xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 620" style="position:absolute;left:${-PROMO_TIP}px;top:${-PROMO_TIP}px;width:${PROMO_W}px;height:${PROMO_H}px;overflow:visible;transform-origin:${PROMO_TIP}px ${PROMO_TIP}px;filter:drop-shadow(0 2px 4px rgba(0,0,0,.38));pointer-events:none;will-change:transform,opacity;display:none"><path d="M39 59 L408 370 L186 371 L39 552 Z" fill="#111" stroke="#fff" stroke-width="54" stroke-linejoin="miter" stroke-miterlimit="8"/></svg>`;
+
 /**
- * The overlay window's page. It only reacts to calls from the main process:
- * `glide` computes cubic Hermite keyframes locally and animates one agent's
- * cursor on a GPU compositor layer (transform/opacity only); `fadeOut` hides it.
- * Nothing runs between calls. Each agent (cursor id) gets its own cursor and name tag.
+ * Overlay window page reacting to main-process `glide` and `fadeOut` calls on a GPU
+ * compositor layer. Promo style (`promo=1`) renders a clean cursor without pills or boxes.
  */
 export const OVERLAY_HTML = `<!doctype html><meta charset="utf-8"><style>
 html,body{margin:0;width:100%;height:100%;overflow:hidden;background:transparent;pointer-events:none;user-select:none;-webkit-user-select:none}
@@ -21,12 +24,13 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:transparent
 .pill{background:#222;border:1px solid rgba(255,255,255,.35);color:#fff;opacity:0;will-change:transform,opacity}
 .scroll{position:absolute;left:-34px;top:2px;width:24px;height:24px;opacity:0;will-change:transform,opacity}
 .hl{position:absolute;left:0;top:0;box-sizing:border-box;border-radius:8px;border:2px solid #c79ff7;box-shadow:0 0 0 3px rgba(142,205,240,.45);opacity:0;contain:strict;will-change:transform,opacity}
-[data-agent-cursor-ring],[data-agent-cursor-arrow]{will-change:transform,opacity}
+[data-agent-cursor-ring],[data-agent-cursor-arrow],[data-promo-cursor-arrow]{will-change:transform,opacity}
 </style>
 <template id="cursor"><div class="hl"></div><div class="c"><div class="k">
 ${AGENT_CURSOR_RING}
 <svg class="scroll" viewBox="0 0 24 24" fill="none" stroke="#222" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6-6 6 6M6 21l6-6 6 6" stroke="#fff" stroke-width="5.5"/><path d="M6 9l6-6 6 6M6 21l6-6 6 6"/></svg>
 ${agentCursorMarkup("stripes")}
+${PROMO_ARROW_MARKUP}
 <div class="tags"><span class="tag"></span><span class="pill"></span></div>
 </div></div></template>
 <script>
@@ -44,9 +48,9 @@ function cursorFor(id){
   const root=template.content.cloneNode(true);
   const q=(s)=>root.querySelector(s);
   const rings=root.querySelectorAll("[data-agent-cursor-ring]");
-  cur={hl:q(".hl"),c:q(".c"),k:q(".k"),arrow:q("[data-agent-cursor-arrow]"),tag:q(".tag"),pill:q(".pill"),scroll:q(".scroll"),
+  cur={hl:q(".hl"),c:q(".c"),k:q(".k"),arrow:q("[data-agent-cursor-arrow]"),promoArrow:q("[data-promo-cursor-arrow]"),tags:q(".tags"),tag:q(".tag"),pill:q(".pill"),scroll:q(".scroll"),
     r1:rings[0],r2:rings[1],motion:null,fade:null,hlAnim:null,pillAnim:null,scrollAnim:null,r1Anim:null,r2Anim:null,press1:null,press2:null,
-    r1AnimC:"",r2AnimC:"",toneBg:"",hlW:-1,hlH:-1,visible:false};
+    r1AnimC:"",r2AnimC:"",toneBg:"",hlW:-1,hlH:-1,visible:false,promo:false};
   document.body.appendChild(root);
   cursors.set(id,cur);
   return cur;
@@ -81,7 +85,7 @@ function ripple(cur,key,ring,delay,color){
   play(cur,key,ring,CLICK.ripple.keyframes,{...CLICK.ripple.timing,delay});
 }
 function press(cur,key,delay){
-  play(cur,key,cur.arrow,CLICK.press.keyframes,{...CLICK.press.timing,delay});
+  play(cur,key,cur.promo?cur.promoArrow:cur.arrow,CLICK.press.keyframes,{...CLICK.press.timing,delay});
 }
 function highlight(cur,bounds,strength,duration){
   if(!bounds)return;
@@ -91,7 +95,23 @@ function highlight(cur,bounds,strength,duration){
   if(cur.hlH!==h){cur.hlH=h;cur.hl.style.height=h+"px";}
   play(cur,"hlAnim",cur.hl,[{opacity:0},{opacity:strength,offset:.15},{opacity:strength,offset:.7},{opacity:0}],{duration,easing:"ease-out"});
 }
+function applyStyle(cur,isPromo){
+  if(cur.promo===isPromo)return;
+  cur.promo=isPromo;
+  cur.tags.style.display=isPromo?"none":"";
+  cur.arrow.style.display=isPromo?"none":"";
+  cur.promoArrow.style.display=isPromo?"":"none";
+  if(isPromo){cancel(cur,"hlAnim");cancel(cur,"pillAnim");cancel(cur,"scrollAnim");}
+}
 function cue(cur,kind,label,bounds){
+  if(cur.promo){
+    if(reduce)return;
+    const ringColor="rgba(255,255,255,.85)";
+    if(kind==="click"){cancel(cur,"press2");cancel(cur,"r2Anim");press(cur,"press1",0);ripple(cur,"r1Anim",cur.r1,0,ringColor);}
+    else if(kind==="doubleClick"){press(cur,"press1",0);press(cur,"press2",220);ripple(cur,"r1Anim",cur.r1,0,ringColor);ripple(cur,"r2Anim",cur.r2,220,ringColor);}
+    else if(kind==="rightClick"||kind==="menu"){cancel(cur,"press2");cancel(cur,"r2Anim");press(cur,"press1",0);ripple(cur,"r1Anim",cur.r1,0,ringColor);}
+    return;
+  }
   if(label){
     if(cur.pill.textContent!==label)cur.pill.textContent=label;
     play(cur,"pillAnim",cur.pill,reduce?[{opacity:1},{opacity:1,offset:.8},{opacity:0}]:[{opacity:0,transform:"translateX(-3px)"},{opacity:1,transform:"none",offset:.12},{opacity:1,offset:.8},{opacity:0}],{duration:1500,easing:"ease-out"});
@@ -123,11 +143,15 @@ function buildFrames(fx,fy,tx,ty,vx,vy,bow,duration,steps){
   return frames;
 }
 // Cubic Hermite glide in display-local px; keyframes are computed locally so IPC stays scalar.
-window.glide=(id,fx,fy,tx,ty,vx,vy,bow,duration,steps,kind,label,bounds,name,tone)=>{
+window.glide=(id,fx,fy,tx,ty,vx,vy,bow,duration,steps,kind,label,bounds,name,tone,promo)=>{
   const cur=cursorFor(id);
-  if(cur.tag.textContent!==name)cur.tag.textContent=name;
-  const bg=TONES[tone%TONES.length];
-  if(cur.toneBg!==bg){cur.toneBg=bg;cur.tag.style.background=bg;}
+  const isPromo=Boolean(promo);
+  applyStyle(cur,isPromo);
+  if(!isPromo){
+    if(cur.tag.textContent!==name)cur.tag.textContent=name;
+    const bg=TONES[tone%TONES.length];
+    if(cur.toneBg!==bg){cur.toneBg=bg;cur.tag.style.background=bg;}
+  }
   cancel(cur,"motion");
   cur.c.style.transform=at(tx,ty);
   show(cur);

@@ -76,15 +76,59 @@ final class AppIdentityManager: ObservableObject {
     issues: []
   )
 
+  private var hasEvaluatedOnce = false
+  private var signatureCheckTask: Task<Void, Never>?
+  private(set) var evaluationCount = 0
+
   private init() {
-    refresh()
+    refresh(force: true)
   }
 
-  func refresh() {
-    health = Self.evaluate()
+  func refresh(force: Bool = false) {
+    if hasEvaluatedOnce && !force {
+      return
+    }
+
+    hasEvaluatedOnce = true
+    evaluationCount += 1
+
+    let fastHealth = Self.evaluateFast()
+    health = fastHealth
+
+    // Skip strict signature validation in debug builds — Xcode uses ad-hoc
+    // signing which always fails kSecCSStrictValidate, blocking the entire
+    // permission flow during development.
+    #if !DEBUG
+    signatureCheckTask?.cancel()
+    let bundleURL = fastHealth.bundleURL
+    signatureCheckTask = Task.detached(priority: .utility) { [weak self] in
+      let isValid = Self.hasValidBundleSignature(bundleURL)
+      guard !Task.isCancelled else { return }
+      await MainActor.run { [weak self] in
+        guard let self, !Task.isCancelled, self.health.bundleURL == bundleURL else { return }
+        var updatedIssues = self.health.issues.filter { $0 != .invalidBundleSignature }
+        if !isValid {
+          updatedIssues.append(.invalidBundleSignature)
+        }
+        let updatedHealth = AppIdentityHealth(bundleURL: bundleURL, issues: updatedIssues)
+        if self.health != updatedHealth {
+          self.health = updatedHealth
+        }
+      }
+    }
+    #endif
   }
 
-  private static func evaluate() -> AppIdentityHealth {
+  #if DEBUG
+  func resetEvaluationCacheForTesting() {
+    signatureCheckTask?.cancel()
+    signatureCheckTask = nil
+    hasEvaluatedOnce = false
+    evaluationCount = 0
+  }
+  #endif
+
+  private static func evaluateFast() -> AppIdentityHealth {
     let bundleURL = Bundle.main.bundleURL.standardizedFileURL
     var issues: [AppIdentityIssue] = []
     let quarantined = isQuarantined(bundleURL)
@@ -111,24 +155,15 @@ final class AppIdentityManager: ObservableObject {
       }
     }
 
-    // Skip strict signature validation in debug builds — Xcode uses ad-hoc
-    // signing which always fails kSecCSStrictValidate, blocking the entire
-    // permission flow during development.
-    #if !DEBUG
-    if !hasValidBundleSignature(bundleURL) {
-      issues.append(.invalidBundleSignature)
-    }
-    #endif
-
     return AppIdentityHealth(bundleURL: bundleURL, issues: issues)
   }
 
-  private static func isQuarantined(_ bundleURL: URL) -> Bool {
+  private nonisolated static func isQuarantined(_ bundleURL: URL) -> Bool {
     let values = try? bundleURL.resourceValues(forKeys: [.quarantinePropertiesKey])
     return values?.quarantineProperties != nil
   }
 
-  private static func hasValidBundleSignature(_ bundleURL: URL) -> Bool {
+  private nonisolated static func hasValidBundleSignature(_ bundleURL: URL) -> Bool {
     var staticCode: SecStaticCode?
     let createStatus = SecStaticCodeCreateWithPath(bundleURL as CFURL, SecCSFlags(), &staticCode)
     guard createStatus == errSecSuccess, let staticCode else {

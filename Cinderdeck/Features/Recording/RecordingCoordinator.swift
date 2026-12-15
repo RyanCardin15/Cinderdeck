@@ -609,6 +609,12 @@ final class RecordingCoordinator: ObservableObject {
           exportDirectory: saveDirectory
         )
 
+        let initialExceptedWindowIDs = try await self.prepareOverlayWindowsForRecording(
+          for: rect,
+          captureCamera: savedCaptureCamera,
+          cameraDeviceID: savedCameraDeviceID
+        )
+
         try await recorder.prepareRecording(
           rect: rect,
           windowTarget: self.selectedWindowTarget,
@@ -625,15 +631,13 @@ final class RecordingCoordinator: ObservableObject {
           excludeDesktopWidgets: DesktopIconManager.shared.isWidgetHidingEnabled,
           excludeOwnApplication: exclusionConfig.excludeOwnApplication,
           excludedWindowIDs: exclusionConfig.excludedWindowIDs,
-          context: self.selectedWindowTarget.map { CaptureContext.fromPID($0.ownerPID, windowTitle: $0.title) } ?? CaptureContext.fromFrontmostApp()
+          initialExceptedWindowIDs: initialExceptedWindowIDs,
+          context: self.selectedWindowTarget.map { CaptureContext.fromPID($0.ownerPID, windowTitle: $0.title) } ?? CaptureContext.fromFrontmostApp(),
+          enableAudioMetering: savedCaptureMicrophone && window.outputMode != .gif
         )
 
-        try await self.setupCameraOverlay(
-          for: rect,
-          enabled: savedCaptureCamera,
-          deviceID: savedCameraDeviceID
-        )
         try await recorder.startRecording()
+        self.startOverlayServicesForRecording(for: rect)
         removeEscapeMonitors()
         DiagnosticLogger.shared.log(.info, .recording, "Recording restart completed")
 
@@ -739,6 +743,14 @@ final class RecordingCoordinator: ObservableObject {
           exportDirectory: saveDirectory
         )
 
+        // Create and order-front all overlay windows upfront so ScreenRecordingManager
+        // includes all of their window IDs in the initial SCContentFilter in a single IPC call.
+        let initialExceptedWindowIDs = try await self.prepareOverlayWindowsForRecording(
+          for: rect,
+          captureCamera: captureCamera,
+          cameraDeviceID: cameraDeviceID
+        )
+
         try await recorder.prepareRecording(
           rect: rect,
           windowTarget: self.selectedWindowTarget,
@@ -755,14 +767,11 @@ final class RecordingCoordinator: ObservableObject {
           excludeDesktopWidgets: DesktopIconManager.shared.isWidgetHidingEnabled,
           excludeOwnApplication: exclusionConfig.excludeOwnApplication,
           excludedWindowIDs: exclusionConfig.excludedWindowIDs,
-          context: self.selectedWindowTarget.map { CaptureContext.fromPID($0.ownerPID, windowTitle: $0.title) } ?? CaptureContext.fromFrontmostApp()
+          initialExceptedWindowIDs: initialExceptedWindowIDs,
+          context: self.selectedWindowTarget.map { CaptureContext.fromPID($0.ownerPID, windowTitle: $0.title) } ?? CaptureContext.fromFrontmostApp(),
+          enableAudioMetering: captureMicrophone && window.outputMode != .gif
         )
 
-        try await self.setupCameraOverlay(
-          for: rect,
-          enabled: captureCamera,
-          deviceID: cameraDeviceID
-        )
         try await recorder.startRecording()
         removeEscapeMonitors()
 
@@ -775,14 +784,8 @@ final class RecordingCoordinator: ObservableObject {
           overlay.setDimEnabled(dimNonSelectedArea)
         }
 
-        // Setup annotation overlay (must be after recording starts so window exists)
-        setupAnnotationOverlay(for: rect)
-
-        // Setup click highlight overlay (must be after recording starts)
-        setupClickHighlightOverlay(for: rect)
-
-        // Setup keystroke overlay (must be after recording starts)
-        setupKeystrokeOverlay(for: rect)
+        // Start annotation auto-clear + click/keystroke monitors (overlays are already in SCContentFilter)
+        startOverlayServicesForRecording(for: rect)
 
         // Switch to status bar
         window.showRecordingStatusBar(recorder: recorder, visible: isHoverBarVisiblePreference)
@@ -889,6 +892,12 @@ final class RecordingCoordinator: ObservableObject {
           exportDirectory: saveDirectory
         )
 
+        let initialExceptedWindowIDs = try await self.prepareOverlayWindowsForRecording(
+          for: rect,
+          captureCamera: captureCamera,
+          cameraDeviceID: cameraDeviceID
+        )
+
         try await recorder.prepareRecording(
           rect: rect,
           windowTarget: self.selectedWindowTarget,
@@ -904,14 +913,12 @@ final class RecordingCoordinator: ObservableObject {
           excludeDesktopWidgets: DesktopIconManager.shared.isWidgetHidingEnabled,
           excludeOwnApplication: exclusionConfig.excludeOwnApplication,
           excludedWindowIDs: exclusionConfig.excludedWindowIDs,
-          context: self.selectedWindowTarget.map { CaptureContext.fromPID($0.ownerPID, windowTitle: $0.title) } ?? CaptureContext.fromFrontmostApp()
-        )
-        try await self.setupCameraOverlay(
-          for: rect,
-          enabled: captureCamera,
-          deviceID: cameraDeviceID
+          initialExceptedWindowIDs: initialExceptedWindowIDs,
+          context: self.selectedWindowTarget.map { CaptureContext.fromPID($0.ownerPID, windowTitle: $0.title) } ?? CaptureContext.fromFrontmostApp(),
+          enableAudioMetering: false
         )
         try await recorder.startRecording()
+        self.startOverlayServicesForRecording(for: rect)
         removeEscapeMonitors()
 
         let dimNonSelectedArea = RecordingToolbarPreferences.dimNonSelectedArea()
@@ -1161,14 +1168,89 @@ final class RecordingCoordinator: ObservableObject {
     sessionEndHandler?()
   }
 
-  private func setupCameraOverlay(
+  /// Creates all active recording overlay windows before `prepareRecording` and returns
+  /// their window IDs so `ScreenRecordingManager` adds them in the initial `SCContentFilter`
+  /// in a single `SCShareableContent` pass instead of 4 separate post-start updates.
+  private func prepareOverlayWindowsForRecording(
+    for rect: CGRect,
+    captureCamera: Bool,
+    cameraDeviceID: String
+  ) async throws -> Set<CGWindowID> {
+    var exceptedIDs = Set<CGWindowID>()
+
+    if let cameraWindowID = try await prepareCameraOverlayWindow(
+      for: rect,
+      enabled: captureCamera,
+      deviceID: cameraDeviceID
+    ) {
+      exceptedIDs.insert(cameraWindowID)
+    }
+
+    if let annotationWindowID = prepareAnnotationOverlayWindow(for: rect) {
+      exceptedIDs.insert(annotationWindowID)
+    }
+
+    if let clickWindowID = prepareClickHighlightOverlayWindow(for: rect) {
+      exceptedIDs.insert(clickWindowID)
+    }
+
+    if let keystrokeWindowID = prepareKeystrokeOverlayWindow(for: rect) {
+      exceptedIDs.insert(keystrokeWindowID)
+    }
+
+    return exceptedIDs
+  }
+
+  /// Starts overlay timers and global click/keystroke monitors once capture is active,
+  /// forwarding hardware click and keystroke telemetry into `ScreenRecordingManager`.
+  private func startOverlayServicesForRecording(for rect: CGRect) {
+    toolbarWindow?.annotationState.startCleanupTimer()
+
+    if let highlightWindow = clickHighlightWindow {
+      clickHighlightService?.stop()
+      let service = MouseClickHighlightService()
+      service.onMouseDown = { [weak highlightWindow] point in
+        highlightWindow?.showClickEffect(at: point)
+      }
+      service.onClickEvent = { [weak self] point, button, clickCount in
+        self?.recorder.recordHardwareClick(screenPoint: point, button: button, clickCount: clickCount)
+      }
+      service.onMouseUp = { [weak highlightWindow] in
+        highlightWindow?.dismissClickEffect()
+      }
+      service.onMouseDragged = { [weak highlightWindow] point in
+        highlightWindow?.moveClickEffect(to: point)
+      }
+      service.start(recordingRect: rect)
+      clickHighlightService = service
+    }
+
+    if let overlayWindow = keystrokeOverlayWindow {
+      keystrokeMonitorService?.stop()
+      let service = KeystrokeMonitorService()
+      service.onKeystroke = { [weak overlayWindow] text in
+        overlayWindow?.showKeystroke(text)
+      }
+      service.onKeystrokeEvent = { [weak self] display, key, modifiers in
+        self?.recorder.recordHardwareKeystroke(
+          display: display,
+          key: key,
+          modifiers: modifiers.isEmpty ? nil : modifiers
+        )
+      }
+      service.start()
+      keystrokeMonitorService = service
+    }
+  }
+
+  private func prepareCameraOverlayWindow(
     for rect: CGRect,
     enabled: Bool,
     deviceID: String
-  ) async throws {
+  ) async throws -> CGWindowID? {
     guard enabled else {
       cleanupCameraOverlay()
-      return
+      return nil
     }
 
     guard await RecordingCameraDeviceProvider.requestAccessIfNeeded() else {
@@ -1176,15 +1258,14 @@ final class RecordingCoordinator: ObservableObject {
     }
 
     if let cameraOverlayWindow {
-      await recorder.addExceptedWindow(windowID: cameraOverlayWindow.overlayWindowID)
-      return
+      return cameraOverlayWindow.overlayWindowID
     }
 
     do {
       let window = try RecordingCameraOverlayWindow(recordingRect: rect, deviceID: deviceID)
       cameraOverlayWindow = window
       window.startPreview()
-      await recorder.addExceptedWindow(windowID: window.overlayWindowID)
+      return window.overlayWindowID
     } catch {
       DiagnosticLogger.shared.logError(.recording, error, "Camera overlay setup failed")
       throw RecordingError.setupFailed(L10n.Camera.unavailable)
@@ -1232,10 +1313,13 @@ final class RecordingCoordinator: ObservableObject {
 
   // MARK: - Annotation Overlay
 
-  private func setupAnnotationOverlay(for rect: CGRect) {
+  private func prepareAnnotationOverlayWindow(for rect: CGRect) -> CGWindowID? {
+    if let existing = annotationOverlayWindow {
+      return existing.overlayWindowID
+    }
     guard let window = toolbarWindow else {
       DiagnosticLogger.shared.log(.warning, .recording, "Annotation overlay setup skipped: toolbar missing")
-      return
+      return nil
     }
     let annotationState = window.annotationState
 
@@ -1265,14 +1349,7 @@ final class RecordingCoordinator: ObservableObject {
       }
     }
 
-    // Start auto-clear timer
-    annotationState.startCleanupTimer()
-
-    // Add overlay window to ScreenCaptureKit's exceptingWindows
-    // so annotations appear in the recorded video
-    Task {
-      await recorder.addExceptedWindow(windowID: overlayWindow.overlayWindowID)
-    }
+    return overlayWindow.overlayWindowID
   }
 
   private func cleanupAnnotationOverlay() {
@@ -1291,38 +1368,26 @@ final class RecordingCoordinator: ObservableObject {
 
   // MARK: - Click Highlight Overlay
 
-  private func setupClickHighlightOverlay(for rect: CGRect) {
+  private func prepareClickHighlightOverlayWindow(for rect: CGRect) -> CGWindowID? {
     let isEnabled = UserDefaults.standard.object(forKey: PreferencesKeys.recordingHighlightClicks) as? Bool ?? false
     guard isEnabled else {
+      cleanupClickHighlightOverlay()
       DiagnosticLogger.shared.log(.debug, .recording, "Click highlight overlay disabled")
-      return
+      return nil
+    }
+
+    if let existing = clickHighlightWindow {
+      return existing.overlayWindowID
     }
 
     let config = MouseHighlightConfiguration()
     let highlightWindow = MouseClickHighlightWindow(recordingRect: rect, configuration: config)
     highlightWindow.orderFrontRegardless()
     clickHighlightWindow = highlightWindow
-
-    let service = MouseClickHighlightService()
-    service.onMouseDown = { [weak highlightWindow] point in
-      highlightWindow?.showClickEffect(at: point)
-    }
-    service.onMouseUp = { [weak highlightWindow] in
-      highlightWindow?.dismissClickEffect()
-    }
-    service.onMouseDragged = { [weak highlightWindow] point in
-      highlightWindow?.moveClickEffect(to: point)
-    }
-    service.start(recordingRect: rect)
-    clickHighlightService = service
-    DiagnosticLogger.shared.log(.info, .recording, "Click highlight overlay started", context: [
+    DiagnosticLogger.shared.log(.info, .recording, "Click highlight overlay prepared", context: [
       "windowID": "\(highlightWindow.overlayWindowID)"
     ])
-
-    // Add to ScreenCaptureKit's exceptingWindows so the effect is captured
-    Task {
-      await recorder.addExceptedWindow(windowID: highlightWindow.overlayWindowID)
-    }
+    return highlightWindow.overlayWindowID
   }
 
   private func cleanupClickHighlightOverlay() {
@@ -1337,32 +1402,26 @@ final class RecordingCoordinator: ObservableObject {
 
   // MARK: - Keystroke Overlay
 
-  private func setupKeystrokeOverlay(for rect: CGRect) {
+  private func prepareKeystrokeOverlayWindow(for rect: CGRect) -> CGWindowID? {
     let isEnabled = UserDefaults.standard.object(forKey: PreferencesKeys.recordingShowKeystrokes) as? Bool ?? false
     guard isEnabled else {
+      cleanupKeystrokeOverlay()
       DiagnosticLogger.shared.log(.debug, .recording, "Keystroke overlay disabled")
-      return
+      return nil
+    }
+
+    if let existing = keystrokeOverlayWindow {
+      return existing.overlayWindowID
     }
 
     let config = KeystrokeOverlayConfiguration()
     let overlayWindow = KeystrokeOverlayWindow(recordingRect: rect, configuration: config)
     overlayWindow.orderFrontRegardless()
     keystrokeOverlayWindow = overlayWindow
-
-    let service = KeystrokeMonitorService()
-    service.onKeystroke = { [weak overlayWindow] text in
-      overlayWindow?.showKeystroke(text)
-    }
-    service.start()
-    keystrokeMonitorService = service
-    DiagnosticLogger.shared.log(.info, .recording, "Keystroke overlay started", context: [
+    DiagnosticLogger.shared.log(.info, .recording, "Keystroke overlay prepared", context: [
       "windowID": "\(overlayWindow.overlayWindowID)"
     ])
-
-    // Add to ScreenCaptureKit's exceptingWindows so keystrokes are captured
-    Task {
-      await recorder.addExceptedWindow(windowID: overlayWindow.overlayWindowID)
-    }
+    return overlayWindow.overlayWindowID
   }
 
   private func cleanupKeystrokeOverlay() {

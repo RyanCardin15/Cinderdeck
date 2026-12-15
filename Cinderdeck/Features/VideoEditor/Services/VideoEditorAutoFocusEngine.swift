@@ -42,9 +42,11 @@ nonisolated enum VideoEditorAutoFocusEngine {
 
     let minimumDelta = 1.0 / Double(max(metadata.samplesPerSecond, 1))
     let maxResampleStep: TimeInterval = 1.0 / 60.0
-    var path: [AutoFocusCameraSample] = [
-      AutoFocusCameraSample(time: samples[0].time, center: currentCenter)
-    ]
+    let totalDuration = max(0, (samples.last?.time ?? samples[0].time) - samples[0].time)
+    let estimatedCapacity = min(max(samples.count, Int(ceil(totalDuration / maxResampleStep)) + 2), 500_000)
+    var path: [AutoFocusCameraSample] = []
+    path.reserveCapacity(estimatedCapacity)
+    path.append(AutoFocusCameraSample(time: samples[0].time, center: currentCenter))
 
     var previousTime = samples[0].time
     var previousCursorPoint = samples[0].point.clampedToUnitRect
@@ -235,19 +237,19 @@ nonisolated enum VideoEditorAutoFocusEngine {
     let startCenter = center(at: trimStart, in: path)
     let endCenter = center(at: trimEnd, in: path)
 
-    var trimmed = path
-      .filter { $0.time > trimStart && $0.time < trimEnd }
-      .map { sample in
+    var trimmed: [AutoFocusCameraSample] = []
+    trimmed.reserveCapacity(path.count + 2)
+    trimmed.append(AutoFocusCameraSample(time: 0, center: startCenter))
+
+    for sample in path where sample.time > trimStart && sample.time < trimEnd {
+      trimmed.append(
         AutoFocusCameraSample(
           time: sample.time - trimStart,
           center: sample.center
         )
-      }
+      )
+    }
 
-    trimmed.insert(
-      AutoFocusCameraSample(time: 0, center: startCenter),
-      at: 0
-    )
     trimmed.append(
       AutoFocusCameraSample(time: trimEnd - trimStart, center: endCenter)
     )
@@ -257,13 +259,15 @@ nonisolated enum VideoEditorAutoFocusEngine {
 
   /// Remap a trim-relative path onto the scaled (speed-adjusted) timeline. `toScaled` is
   /// monotonic increasing so sample order is preserved.
-  @MainActor static func scaledPath(
+  static func scaledPath(
     _ path: [AutoFocusCameraSample],
     map: SpeedTimeMap
   ) -> [AutoFocusCameraSample] {
     guard !path.isEmpty else { return [] }
-    let scaled = path.map { sample in
-      AutoFocusCameraSample(time: map.toScaled(sample.time), center: sample.center)
+    var scaled: [AutoFocusCameraSample] = []
+    scaled.reserveCapacity(path.count)
+    for sample in path {
+      scaled.append(AutoFocusCameraSample(time: map.toScaled(sample.time), center: sample.center))
     }
     return deduplicated(scaled)
   }
@@ -358,6 +362,7 @@ nonisolated enum VideoEditorAutoFocusEngine {
 
   private static func deduplicated(_ path: [AutoFocusCameraSample]) -> [AutoFocusCameraSample] {
     var deduplicatedPath: [AutoFocusCameraSample] = []
+    deduplicatedPath.reserveCapacity(path.count)
 
     for sample in path {
       if let lastSample = deduplicatedPath.last,

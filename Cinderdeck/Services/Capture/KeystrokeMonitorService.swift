@@ -19,6 +19,12 @@ final class KeystrokeMonitorService {
   /// Called with the formatted keystroke string (e.g. "⌘ ⇧ S")
   var onKeystroke: ((String) -> Void)?
 
+  /// Called with the formatted display string, resolved key name, and normalized modifier names
+  var onKeystrokeEvent: ((String, String?, [String]) -> Void)?
+
+  // No actor-bound cleanup: avoid the Swift 6.2 main-actor deinit back-deployment shim.
+  nonisolated deinit {}
+
   func start() {
     guard !isRunning else { return }
     isRunning = true
@@ -49,6 +55,7 @@ final class KeystrokeMonitorService {
     globalKeyDownMonitor = nil
     localKeyDownMonitor = nil
     onKeystroke = nil
+    onKeystrokeEvent = nil
   }
 
   // MARK: - Event Processing
@@ -76,10 +83,23 @@ final class KeystrokeMonitorService {
 
     // Build display string: modifiers first, then key
     var parts: [String] = []
-    if hasControl { parts.append("⌃") }
-    if hasOption { parts.append("⌥") }
-    if hasShift { parts.append("⇧") }
-    if hasCommand { parts.append("⌘") }
+    var modifierNames: [String] = []
+    if hasControl {
+      parts.append("⌃")
+      modifierNames.append("control")
+    }
+    if hasOption {
+      parts.append("⌥")
+      modifierNames.append("option")
+    }
+    if hasShift {
+      parts.append("⇧")
+      modifierNames.append("shift")
+    }
+    if hasCommand {
+      parts.append("⌘")
+      modifierNames.append("command")
+    }
 
     if let keyName {
       parts.append(keyName)
@@ -88,6 +108,7 @@ final class KeystrokeMonitorService {
     guard !parts.isEmpty else { return }
     let displayString = parts.joined(separator: " ")
     onKeystroke?(displayString)
+    onKeystrokeEvent?(displayString, keyName, modifierNames)
   }
 
   // MARK: - Key Code Mapping

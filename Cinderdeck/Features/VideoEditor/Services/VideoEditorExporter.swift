@@ -72,17 +72,49 @@ enum VideoEditorExporter {
     progress: @escaping (Float) -> Void
   ) async throws {
     let timeRange = CMTimeRange(start: state.trimStart, end: state.trimEnd)
+    let targetFileType = outputFileType(for: state.fileExtension)
 
-    print("📹 [Export] Standard export starting")
+    let audioMix = try await makeAudioMix(
+      for: state.asset,
+      settings: state.exportSettings,
+      roles: state.audioTrackRoles,
+      logPrefix: "[Export]"
+    )
+
+    // Passthrough fast path: when trimming only with no resize, no speed change, no audio-mix
+    // change, and High (lossless-preferred) quality, remux compressed samples directly without
+    // re-encoding.
+    let canAttemptPassthrough = state.exportSettings.dimensionPreset == .original
+      && state.exportSettings.quality == .high
+      && audioMix == nil
+
+    let resolvedSession: AVAssetExportSession?
+    let usedPassthrough: Bool
+    if canAttemptPassthrough,
+       let passthroughSession = AVAssetExportSession(
+         asset: state.asset,
+         presetName: AVAssetExportPresetPassthrough
+       ),
+       passthroughSession.supportedFileTypes.contains(targetFileType)
+    {
+      resolvedSession = passthroughSession
+      usedPassthrough = true
+    } else {
+      resolvedSession = AVAssetExportSession(
+        asset: state.asset,
+        presetName: state.exportSettings.quality.exportPreset
+      )
+      usedPassthrough = false
+    }
+
+    print("📹 [Export] Standard export starting (passthrough=\(usedPassthrough))")
     DiagnosticLogger.shared.log(.info, .export, "Standard export", context: [
       "trim": "\(String(format: "%.1f", CMTimeGetSeconds(state.trimStart)))s-\(String(format: "%.1f", CMTimeGetSeconds(state.trimEnd)))s",
-      "output": outputURL.lastPathComponent
+      "output": outputURL.lastPathComponent,
+      "passthrough": usedPassthrough ? "true" : "false",
     ])
 
-    guard let exportSession = AVAssetExportSession(
-      asset: state.asset,
-      presetName: state.exportSettings.quality.exportPreset
-    ) else {
+    guard let exportSession = resolvedSession else {
       DiagnosticLogger.shared.log(.error, .export, "Standard video export session creation failed")
       throw ExportError.sessionCreationFailed
     }
@@ -91,14 +123,10 @@ enum VideoEditorExporter {
     try? FileManager.default.removeItem(at: outputURL)
 
     exportSession.outputURL = outputURL
-    exportSession.outputFileType = outputFileType(for: state.fileExtension)
+    exportSession.outputFileType = targetFileType
     exportSession.timeRange = timeRange
-    if let audioMix = try await makeAudioMix(
-      for: state.asset,
-      settings: state.exportSettings,
-      roles: state.audioTrackRoles,
-      logPrefix: "[Export]"
-    ) {
+    exportSession.shouldOptimizeForNetworkUse = true
+    if let audioMix {
       exportSession.audioMix = audioMix
     }
 
@@ -332,7 +360,7 @@ enum VideoEditorExporter {
       print("🔍 [ZoomExport] Using original dimensions: \(baseRenderSize)")
     }
 
-    // Create zoom compositor with correct render size from the start
+    // Create zoom compositor with correct render size and drop-shadow parity from the start
     print("🔍 [ZoomExport] Creating ZoomCompositor with renderSize: \(baseRenderSize)")
     let zoomCompositor = ZoomCompositor(
       zooms: adjustedZooms,
@@ -342,7 +370,8 @@ enum VideoEditorExporter {
       transitionDuration: state.zoomTransitionDuration,
       backgroundStyle: state.backgroundStyle,
       backgroundPadding: state.backgroundPadding,
-      cornerRadius: state.backgroundCornerRadius
+      cornerRadius: state.backgroundCornerRadius,
+      backgroundShadowIntensity: Double(state.backgroundShadowIntensity)
     )
 
     // Use actual composition duration to prevent frame boundary issues
@@ -396,6 +425,7 @@ enum VideoEditorExporter {
     try? FileManager.default.removeItem(at: outputURL)
     exportSession.outputURL = outputURL
     exportSession.outputFileType = outputFileType(for: state.fileExtension)
+    exportSession.shouldOptimizeForNetworkUse = true
     exportSession.videoComposition = videoComposition
     if let audioMix = audioMix {
       exportSession.audioMix = audioMix

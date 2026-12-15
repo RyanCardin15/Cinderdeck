@@ -19,6 +19,7 @@ import * as DesktopTelemetryPublisher from "../telemetry/DesktopTelemetryPublish
 import {
   glideBounds,
   glideStepsForHz,
+  nearestDisplay,
   planGlide,
   sampleGlide,
   type Glide,
@@ -54,6 +55,35 @@ type Overlay = {
   readonly loaded: Promise<void>;
   readonly isReady: () => boolean;
 };
+
+/** Live cursor overlay BrowserWindows across displays, for window-ID coordination. */
+const activeOverlayWindows = new Set<Electron.BrowserWindow>();
+
+/** Extracts a macOS CGWindowID from Electron's mediaSourceId (`window:<cgWindowId>:0`). */
+export function parseNativeWindowId(mediaSourceId: string): number | undefined {
+  const match = /^window:(\d+):/.exec(mediaSourceId);
+  if (!match) return undefined;
+  const id = Number(match[1]);
+  return Number.isSafeInteger(id) && id > 0 ? id : undefined;
+}
+
+/**
+ * Returns macOS native window numbers (`CGWindowID`) for active agent-cursor overlay windows,
+ * so screen recorders can include or exclude them cleanly.
+ */
+export function getOverlayWindowIds(): number[] {
+  const ids: number[] = [];
+  for (const win of activeOverlayWindows) {
+    if (win.isDestroyed()) continue;
+    try {
+      const id = parseNativeWindowId(win.getMediaSourceId());
+      if (id !== undefined) ids.push(id);
+    } catch {
+      // Ignore windows whose native handle is not yet or no longer accessible.
+    }
+  }
+  return ids;
+}
 type Cursor = {
   glide: { readonly path: Glide; readonly startedAt: number } | undefined;
   visible: boolean;
@@ -100,6 +130,10 @@ function createOverlay(bounds: Electron.Rectangle): Overlay {
   });
   window.setIgnoreMouseEvents(true);
   window.excludedFromShownWindowsMenu = true;
+  activeOverlayWindows.add(window);
+  window.once("closed", () => {
+    activeOverlayWindows.delete(window);
+  });
   let ready = false;
   const loaded = window
     .loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(OVERLAY_HTML)}`)
@@ -178,7 +212,10 @@ export const listen: Effect.Effect<
       Electron.screen.off("display-added", onDisplayAdded);
       Electron.screen.off("display-removed", onDisplayRemoved);
       Electron.screen.off("display-metrics-changed", onDisplayChanged);
-      for (const { window } of overlays.values()) if (!window.isDestroyed()) window.destroy();
+      for (const { window } of overlays.values()) {
+        activeOverlayWindows.delete(window);
+        if (!window.isDestroyed()) window.destroy();
+      }
       overlays.clear();
     }),
   );
@@ -273,8 +310,8 @@ export const listen: Effect.Effect<
     const durationMs = Math.max(0, Math.round(rawDurationMs));
     const path =
       durationMs === 0
-        ? planGlide(target, target, 1)
-        : planGlide(from, target, durationMs, velocity);
+        ? planGlide(target, target, 1, undefined, { style: request.style })
+        : planGlide(from, target, durationMs, velocity, { style: request.style });
     cursor.glide = { path, startedAt: now };
     cursor.visible = true;
 
@@ -285,12 +322,14 @@ export const listen: Effect.Effect<
       maxX: pathBounds.maxX + MARGIN,
       maxY: pathBounds.maxY + MARGIN,
     };
-    const cueMessage = request.cue ? CUE_LABELS[request.cue] : undefined;
+    const isPromo = request.style === "promo";
+    const cueMessage = !isPromo && request.cue ? CUE_LABELS[request.cue] : undefined;
     const cueLabel = cueMessage ? quote(m(cueMessage)) : "null";
     const cue = request.cue ? quote(request.cue) : "null";
     const quotedId = quote(id);
     const quotedTag = quote(cursor.tag);
     const tone = cursor.tone;
+    const promoFlag = isPromo ? 1 : 0;
     const displays = cachedDisplays.filter((display) => intersects(box, display.bounds));
     cursor.gliding = displays.map((display) => display.id);
 
@@ -316,7 +355,7 @@ export const listen: Effect.Effect<
             const bounds = request.bounds
               ? `[${round(request.bounds.x - origin.x)},${round(request.bounds.y - origin.y)},${round(request.bounds.width)},${round(request.bounds.height)}]`
               : "null";
-            const script = `glide(${quotedId},${round(path.from.x - origin.x)},${round(path.from.y - origin.y)},${round(path.to.x - origin.x)},${round(path.to.y - origin.y)},${roundVelocity(path.velocity.x)},${roundVelocity(path.velocity.y)},${round(path.bow)},${durationMs},${steps},${cue},${cueLabel},${bounds},${quotedTag},${tone})`;
+            const script = `glide(${quotedId},${round(path.from.x - origin.x)},${round(path.from.y - origin.y)},${round(path.to.x - origin.x)},${round(path.to.y - origin.y)},${roundVelocity(path.velocity.x)},${roundVelocity(path.velocity.y)},${round(path.bow)},${durationMs},${steps},${cue},${cueLabel},${bounds},${quotedTag},${tone},${promoFlag})`;
             const exec = overlay.window.webContents.executeJavaScript(script);
             yield* Effect.promise(() => exec);
             if (
@@ -343,10 +382,13 @@ export const listen: Effect.Effect<
       yield* Effect.sleep(durationMs + 50);
       if (cursor.generation !== generation) return;
       cursor.gliding = [];
-      cursor.home = Electron.screen.getDisplayNearestPoint({
-        x: Math.round(target.x),
-        y: Math.round(target.y),
-      }).id;
+      const nearest =
+        nearestDisplay(cachedDisplays, target) ??
+        Electron.screen.getDisplayNearestPoint({
+          x: Math.round(target.x),
+          y: Math.round(target.y),
+        });
+      cursor.home = nearest.id;
       hideIdleWindows();
       yield* Effect.sleep(IDLE_MS);
       if (cursor.generation !== generation) return;

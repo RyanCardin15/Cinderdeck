@@ -1,10 +1,7 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Loaded only by the isolated native worker.
+// oxlint-disable effecttsgo/node-builtin-import -- Loaded only by the isolated native worker.
 /**
- * Direct macOS calls xa11y lacks: per-process events, window list, menu bar, hit test,
- * batched accessibility reads, and zero-disk in-memory window capture.
- * Posted pointer events reach a background window only with its number (fields 51, 91, 92), the
- * poster (41, checked by Chromium) and SkyLight's window-relative location; the pointer stays put.
- * All native symbols are pre-bound once via koffi with deterministic CoreFoundation ownership.
+ * Direct macOS FFI via koffi with balanced CoreFoundation ownership: per-process events,
+ * window list, menu bar, hit test, batched AX reads, and zero-disk window capture.
  */
 import type * as Koffi from "koffi";
 import * as NodeFSP from "node:fs/promises";
@@ -38,6 +35,19 @@ export type MenuItem = {
   readonly hasSubmenu: () => boolean;
 };
 export type PointerWindow = { readonly id: number; readonly bounds: Rect };
+export type ListedWindow = {
+  readonly id: number;
+  readonly app: string;
+  readonly title: string | null;
+  readonly bounds: Rect;
+};
+export type WindowImageFormat = "png" | "jpeg";
+export type WindowImageResult = {
+  readonly data: Buffer;
+  readonly mimeType: "image/png" | "image/jpeg";
+  readonly width: number;
+  readonly height: number;
+};
 export type DirectAxElement = {
   readonly axRole: string | null;
   readonly axSubrole: string | null;
@@ -195,6 +205,11 @@ function createMacNative() {
     "int64_t",
     "double *",
   ]) as (ref: CfRef, numberType: number, out: Float64Array) => boolean;
+  const CFNumberCreate = cf.func("CFNumberCreate", "void *", [
+    "void *",
+    "int64_t",
+    "const double *",
+  ]) as (alloc: null, numberType: number, valuePtr: Float64Array) => CfRef | null;
   const CFBooleanGetValue = cf.func("CFBooleanGetValue", "bool", ["void *"]) as (
     ref: CfRef,
   ) => boolean;
@@ -215,6 +230,21 @@ function createMacNative() {
     values: readonly CfRef[],
     numValues: number,
     callBacks: CfRef,
+  ) => CfRef | null;
+  const CFDictionaryCreate = cf.func("CFDictionaryCreate", "void *", [
+    "void *",
+    VoidPtrInArray,
+    VoidPtrInArray,
+    "int64_t",
+    "void *",
+    "void *",
+  ]) as (
+    alloc: null,
+    keys: readonly CfRef[],
+    values: readonly CfRef[],
+    numValues: number,
+    keyCallBacks: CfRef,
+    valueCallBacks: CfRef,
   ) => CfRef | null;
   const CFDictionaryGetValue = cf.func("CFDictionaryGetValue", "void *", ["void *", "void *"]) as (
     dict: CfRef,
@@ -239,8 +269,29 @@ function createMacNative() {
 
   const kCFBooleanTrue = koffi.decode(cf.symbol("kCFBooleanTrue"), "void *") as CfRef;
   const kCFTypeArrayCallBacks = cf.symbol("kCFTypeArrayCallBacks") as CfRef;
+  const kCFTypeDictionaryKeyCallBacks = cf.symbol("kCFTypeDictionaryKeyCallBacks") as CfRef;
+  const kCFTypeDictionaryValueCallBacks = cf.symbol("kCFTypeDictionaryValueCallBacks") as CfRef;
+  const kCGImageDestinationLossyCompressionQuality = koffi.decode(
+    io.symbol("kCGImageDestinationLossyCompressionQuality"),
+    "void *",
+  ) as CfRef;
 
   // CoreGraphics bindings
+  const CGMainDisplayID = cg.func("CGMainDisplayID", "uint32_t", []) as () => number;
+  const CGDisplayBounds = cg.func("CGDisplayBounds", CGRectType, ["uint32_t"]) as (
+    display: number,
+  ) => Rect;
+  const CGGetDisplaysWithRect = cg.func("CGGetDisplaysWithRect", "int32_t", [
+    CGRectType,
+    "uint32_t",
+    "uint32_t *",
+    "uint32_t *",
+  ]) as (
+    rect: Rect,
+    maxDisplays: number,
+    displays: Uint32Array,
+    matchingDisplayCount: Uint32Array,
+  ) => number;
   const CGWindowListCopyWindowInfo = cg.func("CGWindowListCopyWindowInfo", "void *", [
     "uint32_t",
     "uint32_t",
@@ -434,6 +485,10 @@ function createMacNative() {
     pidOut: Int32Array,
   ) => number;
   const AXValueGetTypeID = ax.func("AXValueGetTypeID", "uint64_t", []) as () => number | bigint;
+  const AXValueCreate = ax.func("AXValueCreate", "void *", ["uint32_t", "const double *"]) as (
+    valueType: number,
+    valuePtr: Float64Array,
+  ) => CfRef | null;
   const AXValueGetValue = ax.func("AXValueGetValue", "bool", [
     "void *",
     "uint32_t",
@@ -475,7 +530,7 @@ function createMacNative() {
     "void *",
     "void *",
     "void *",
-  ]) as (destination: CfRef, image: CfRef, properties: null) => void;
+  ]) as (destination: CfRef, image: CfRef, properties: CfRef | null) => void;
   const CGImageDestinationFinalize = io.func("CGImageDestinationFinalize", "bool", [
     "void *",
   ]) as Koffi.KoffiFunc<(destination: CfRef) => boolean>;
@@ -525,10 +580,12 @@ function createMacNative() {
 
   const kCGWindowOwnerPID = cfString("kCGWindowOwnerPID");
   const kCGWindowOwnerName = cfString("kCGWindowOwnerName");
+  const kCGWindowName = cfString("kCGWindowName");
   const kCGWindowNumber = cfString("kCGWindowNumber");
   const kCGWindowBounds = cfString("kCGWindowBounds");
   const kCGWindowLayer = cfString("kCGWindowLayer");
   const kPublicPng = cfString("public.png");
+  const kPublicJpeg = cfString("public.jpeg");
   const kAXChildren = cfString("AXChildren");
   const kAXParent = cfString("AXParent");
   const kAXRole = cfString("AXRole");
@@ -546,6 +603,7 @@ function createMacNative() {
   const kAXSelectedText = cfString("AXSelectedText");
   const kAXFocusedUIElement = cfString("AXFocusedUIElement");
   const kAXFocusedWindow = cfString("AXFocusedWindow");
+  const kAXMainWindow = cfString("AXMainWindow");
   const kAXFrontmost = cfString("AXFrontmost");
   const kAXEnhancedUserInterface = cfString("AXEnhancedUserInterface");
   const kAXManualAccessibility = cfString("AXManualAccessibility");
@@ -599,6 +657,9 @@ function createMacNative() {
   const psnScratch = new BigUint64Array(1);
   const connectionScratch = new Int32Array(1);
   const pidScratch = new Int32Array(1);
+  const displayIdScratch = new Uint32Array(1);
+  const displayCountScratch = new Uint32Array(1);
+  const qualityScratch = new Float64Array(1);
 
   // Bounded LRU cache of AXUIElementRef per PID (evicted entries are CFReleased).
   const appCache = new Map<number, CfRef>();
@@ -949,16 +1010,20 @@ function createMacNative() {
 
   /**
    * Captures one window, at most `maxSide` pixels on its long edge, directly into an in-memory PNG
-   * Buffer with zero disk I/O. Undefined when the window server gives no image within `timeoutMs`,
-   * or none at all, such as for a window on another Space.
+   * or JPEG Buffer with zero disk I/O. Undefined when the window server gives no image within
+   * `timeoutMs`, or none at all, such as for a window on another Space.
    */
-  const windowPngBuffer = async (
+  const windowImageBuffer = async (
     windowId: number,
     maxSide: number,
     timeoutMs: number,
-  ): Promise<
-    { readonly data: Buffer; readonly width: number; readonly height: number } | undefined
-  > => {
+    options?: {
+      readonly format?: WindowImageFormat | undefined;
+      readonly quality?: number | undefined;
+    },
+  ): Promise<WindowImageResult | undefined> => {
+    const format: WindowImageFormat = options?.format === "jpeg" ? "jpeg" : "png";
+    const quality = Math.min(1, Math.max(0.1, options?.quality ?? 0.82));
     // On macOS 26 the window server can route this through ScreenCaptureKit and wait up to
     // 30 seconds; run off the JS thread so the caller can give up within `timeoutMs`.
     const capture = new Promise<CfRef | null>((resolve, reject) => {
@@ -995,6 +1060,8 @@ function createMacNative() {
     let context: CfRef | null = null;
     let cfData: CfRef | null = null;
     let destination: CfRef | null = null;
+    let qualityNum: CfRef | null = null;
+    let encodeProps: CfRef | null = null;
     try {
       let width = Number(CGImageGetWidth(image));
       let height = Number(CGImageGetHeight(image));
@@ -1021,10 +1088,29 @@ function createMacNative() {
       }
       cfData = CFDataCreateMutable(null, 0);
       if (!cfData) return undefined;
-      destination = CGImageDestinationCreateWithData(cfData, kPublicPng, 1, null);
+      destination = CGImageDestinationCreateWithData(
+        cfData,
+        format === "jpeg" ? kPublicJpeg : kPublicPng,
+        1,
+        null,
+      );
       if (!destination) return undefined;
-      CGImageDestinationAddImage(destination, shown, null);
-      // Run PNG zlib encoding off the JS thread so it overlaps completely with the AX walk.
+      if (format === "jpeg") {
+        qualityScratch[0] = quality;
+        qualityNum = CFNumberCreate(null, CF_NUMBER_FLOAT64, qualityScratch);
+        if (qualityNum) {
+          encodeProps = CFDictionaryCreate(
+            null,
+            [kCGImageDestinationLossyCompressionQuality],
+            [qualityNum],
+            1,
+            kCFTypeDictionaryKeyCallBacks,
+            kCFTypeDictionaryValueCallBacks,
+          );
+        }
+      }
+      CGImageDestinationAddImage(destination, shown, encodeProps);
+      // Run image encoding off the JS thread so it overlaps completely with the AX walk.
       const finalized = await new Promise<boolean>((resolve, reject) => {
         CGImageDestinationFinalize.async(destination!, (error, result) => {
           if (error) reject(error);
@@ -1039,8 +1125,15 @@ function createMacNative() {
       // Copy into a Node-owned Buffer before releasing cfData.
       const data = Buffer.allocUnsafe(byteLength);
       data.set(new Uint8Array(koffi.view(bytePtr, byteLength)));
-      return { data, width, height };
+      return {
+        data,
+        mimeType: format === "jpeg" ? "image/jpeg" : "image/png",
+        width,
+        height,
+      };
     } finally {
+      release(encodeProps);
+      release(qualityNum);
       release(destination);
       release(cfData);
       if (shown !== image) release(shown);
@@ -1049,11 +1142,155 @@ function createMacNative() {
     }
   };
 
+  /** Zero-disk in-memory window PNG capture. */
+  const windowPngBuffer = async (
+    windowId: number,
+    maxSide: number,
+    timeoutMs: number,
+  ): Promise<
+    { readonly data: Buffer; readonly width: number; readonly height: number } | undefined
+  > => {
+    const result = await windowImageBuffer(windowId, maxSide, timeoutMs, { format: "png" });
+    return result ? { data: result.data, width: result.width, height: result.height } : undefined;
+  };
+
+  const readAxWindowBounds = (win: CfRef): Rect | null => {
+    const values = copyMultipleAttributes(win, WINDOW_BOUNDS_ATTRS);
+    if (!values) return null;
+    try {
+      if (Number(CFArrayGetCount(values)) < 2) return null;
+      const posRef = CFArrayGetValueAtIndex(values, 0);
+      const sizeRef = CFArrayGetValueAtIndex(values, 1);
+      if (
+        posRef &&
+        sizeRef &&
+        typeId(posRef) === TYPE.axValue &&
+        typeId(sizeRef) === TYPE.axValue &&
+        AXValueGetValue(posRef, AX_VALUE_CGPOINT, pointScratch) &&
+        AXValueGetValue(sizeRef, AX_VALUE_CGSIZE, sizeScratch)
+      ) {
+        return {
+          x: pointScratch[0]!,
+          y: pointScratch[1]!,
+          width: sizeScratch[0]!,
+          height: sizeScratch[1]!,
+        };
+      }
+      return null;
+    } finally {
+      release(values);
+    }
+  };
+
+  /** Copies an owned AXWindow ref for `pid`'s primary window; caller MUST CFRelease it. */
+  const copyPrimaryAxWindow = (pid: number): CfRef | null => {
+    const app = application(pid);
+    if (!app) return null;
+    const focused = copyAttribute(app, kAXFocusedWindow);
+    if (focused) return focused;
+    const main = copyAttribute(app, kAXMainWindow);
+    if (main) return main;
+    const children = copyAttribute(app, kAXChildren);
+    if (!children) return null;
+    try {
+      if (!isArray(children)) return null;
+      const count = Number(CFArrayGetCount(children));
+      for (let i = 0; i < count; i++) {
+        const child = CFArrayGetValueAtIndex(children, i);
+        if (!child) continue;
+        if (readStringAttribute(child, kAXRole) === "AXWindow") {
+          return CFRetain(child);
+        }
+      }
+      return null;
+    } finally {
+      release(children);
+    }
+  };
+
   return {
     /** On-screen windows of `pid`, front to back. */
     windows: (pid: number) => onScreenWindows(pid),
     /** Every app's normal on-screen windows, front to back. */
     stack: () => onScreenWindows(undefined, 0),
+    /**
+     * Visible normal (layer-0) on-screen windows across all apps in front-to-back order,
+     * with app name, optional window title, and logical bounds. In-process (~<2 ms).
+     */
+    listWindows(): ListedWindow[] {
+      const list = CGWindowListCopyWindowInfo(ON_SCREEN_NO_DESKTOP, 0);
+      if (!list) return [];
+      try {
+        if (!isArray(list)) return [];
+        const count = Number(CFArrayGetCount(list));
+        const results: ListedWindow[] = [];
+        for (let i = 0; i < count; i++) {
+          const entry = CFArrayGetValueAtIndex(list, i);
+          if (!entry) continue;
+          const layer = toNumber(CFDictionaryGetValue(entry, kCGWindowLayer)) ?? 0;
+          if (layer !== 0) continue;
+          const app = toString(CFDictionaryGetValue(entry, kCGWindowOwnerName));
+          if (!app) continue;
+          const id = toNumber(CFDictionaryGetValue(entry, kCGWindowNumber));
+          if (id === null || !Number.isSafeInteger(id)) continue;
+          const boundsDict = CFDictionaryGetValue(entry, kCGWindowBounds);
+          if (
+            !boundsDict ||
+            typeId(boundsDict) !== TYPE.dictionary ||
+            !CGRectMakeWithDictionaryRepresentation(boundsDict, rectScratch)
+          ) {
+            continue;
+          }
+          const width = rectScratch[2]!;
+          const height = rectScratch[3]!;
+          if (width < 1 || height < 1) continue;
+          const rawTitle = toString(CFDictionaryGetValue(entry, kCGWindowName));
+          const title = rawTitle && rawTitle.length > 0 ? rawTitle.slice(0, 200) : null;
+          results.push({
+            id,
+            app,
+            title,
+            bounds: { x: rectScratch[0]!, y: rectScratch[1]!, width, height },
+          });
+        }
+        return results;
+      } finally {
+        release(list);
+      }
+    },
+    /**
+     * Fast early-exit check for whether `pid` currently owns an on-screen normal (layer-0) window
+     * (optionally matching `ownerName`), avoiding cross-process AX IPC on Tier-1 pidCache hits.
+     */
+    hasOnScreenWindow(pid: number, ownerName?: string): boolean {
+      const list = CGWindowListCopyWindowInfo(ON_SCREEN_NO_DESKTOP, 0);
+      if (!list) return false;
+      const targetName =
+        ownerName !== undefined && ownerName.length > 0
+          ? CFStringCreateWithCString(null, ownerName, UTF8)
+          : null;
+      try {
+        if (!isArray(list)) return false;
+        const count = Number(CFArrayGetCount(list));
+        for (let i = 0; i < count; i++) {
+          const entry = CFArrayGetValueAtIndex(list, i);
+          if (!entry) continue;
+          const entryPid = toNumber(CFDictionaryGetValue(entry, kCGWindowOwnerPID));
+          if (entryPid !== pid) continue;
+          const layer = toNumber(CFDictionaryGetValue(entry, kCGWindowLayer)) ?? 0;
+          if (layer !== 0) continue;
+          if (targetName) {
+            const owner = CFDictionaryGetValue(entry, kCGWindowOwnerName);
+            if (!owner || !CFEqual(owner, targetName)) continue;
+          }
+          return true;
+        }
+        return false;
+      } finally {
+        release(targetName);
+        release(list);
+      }
+    },
     /**
      * Deduplicated PIDs owning windows whose `kCGWindowOwnerName` equals `name`,
      * with layer-0 windows ordered before non-layer-0 windows.
@@ -1239,6 +1476,8 @@ function createMacNative() {
         return granted;
       };
     })(),
+    /** Zero-disk in-memory window PNG/JPEG capture. */
+    windowImageBuffer,
     /** Zero-disk in-memory window PNG capture. */
     windowPngBuffer,
     /**
@@ -1388,31 +1627,89 @@ function createMacNative() {
       const win = copyAttribute(app, kAXFocusedWindow);
       if (!win) return null;
       try {
-        const values = copyMultipleAttributes(win, WINDOW_BOUNDS_ATTRS);
-        if (!values) return null;
-        try {
-          if (Number(CFArrayGetCount(values)) < 2) return null;
-          const posRef = CFArrayGetValueAtIndex(values, 0);
-          const sizeRef = CFArrayGetValueAtIndex(values, 1);
-          if (
-            posRef &&
-            sizeRef &&
-            typeId(posRef) === TYPE.axValue &&
-            typeId(sizeRef) === TYPE.axValue &&
-            AXValueGetValue(posRef, AX_VALUE_CGPOINT, pointScratch) &&
-            AXValueGetValue(sizeRef, AX_VALUE_CGSIZE, sizeScratch)
-          ) {
-            return {
-              x: pointScratch[0]!,
-              y: pointScratch[1]!,
-              width: sizeScratch[0]!,
-              height: sizeScratch[1]!,
-            };
+        return readAxWindowBounds(win);
+      } finally {
+        release(win);
+      }
+    },
+    /**
+     * Sizes and/or positions `pid`'s primary window via AXPosition and AXSize,
+     * optionally centering it on the display it occupies.
+     */
+    stageWindow(
+      pid: number,
+      opts: {
+        readonly width?: number | undefined;
+        readonly height?: number | undefined;
+        readonly x?: number | undefined;
+        readonly y?: number | undefined;
+        readonly center?: boolean | undefined;
+      },
+    ): { readonly bounds: Rect } | undefined {
+      const win = copyPrimaryAxWindow(pid);
+      if (!win) return undefined;
+      try {
+        const current = readAxWindowBounds(win);
+        if (!current) return undefined;
+        const targetWidth = opts.width ?? current.width;
+        const targetHeight = opts.height ?? current.height;
+        let targetX = opts.x ?? current.x;
+        let targetY = opts.y ?? current.y;
+        if (opts.center) {
+          displayCountScratch[0] = 0;
+          displayIdScratch[0] = 0;
+          const err = CGGetDisplaysWithRect(current, 1, displayIdScratch, displayCountScratch);
+          const displayId =
+            err === 0 && displayCountScratch[0]! > 0 ? displayIdScratch[0]! : CGMainDisplayID();
+          const mainId = CGMainDisplayID();
+          const screen = CGDisplayBounds(displayId);
+          const menuBarOffset = displayId === mainId ? 25 : 0;
+          if (opts.x === undefined) {
+            targetX = Math.round(screen.x + (screen.width - targetWidth) / 2);
           }
-          return null;
-        } finally {
-          release(values);
+          if (opts.y === undefined) {
+            const usableHeight = Math.max(100, screen.height - menuBarOffset);
+            targetY = Math.max(
+              screen.y + menuBarOffset,
+              Math.round(screen.y + menuBarOffset + (usableHeight - targetHeight) / 2),
+            );
+          }
         }
+        const setPosition = (x: number, y: number) => {
+          pointScratch[0] = x;
+          pointScratch[1] = y;
+          const posVal = AXValueCreate(AX_VALUE_CGPOINT, pointScratch);
+          if (!posVal) return false;
+          try {
+            return AXUIElementSetAttributeValue(win, kAXPosition, posVal) === 0;
+          } finally {
+            release(posVal);
+          }
+        };
+        const setSize = (width: number, height: number) => {
+          sizeScratch[0] = width;
+          sizeScratch[1] = height;
+          const sizeVal = AXValueCreate(AX_VALUE_CGSIZE, sizeScratch);
+          if (!sizeVal) return false;
+          try {
+            return AXUIElementSetAttributeValue(win, kAXSize, sizeVal) === 0;
+          } finally {
+            release(sizeVal);
+          }
+        };
+        const wantsMove = opts.x !== undefined || opts.y !== undefined || opts.center === true;
+        const wantsResize = opts.width !== undefined || opts.height !== undefined;
+        if (wantsMove) setPosition(targetX, targetY);
+        if (wantsResize) setSize(targetWidth, targetHeight);
+        // Re-apply position after resize in case macOS clamped the initial move against old size.
+        if (wantsMove && wantsResize) setPosition(targetX, targetY);
+        const finalBounds = readAxWindowBounds(win) ?? {
+          x: targetX,
+          y: targetY,
+          width: targetWidth,
+          height: targetHeight,
+        };
+        return { bounds: finalBounds };
       } finally {
         release(win);
       }

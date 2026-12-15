@@ -3,6 +3,7 @@ import AppKit
 import Combine
 import Foundation
 import ImageIO
+import ScreenCaptureKit
 import UniformTypeIdentifiers
 
 /// Records a screen or Chromium page without the selection toolbar, for agents
@@ -25,6 +26,17 @@ final class ReproRecordingController: ObservableObject {
     var systemAudio = false
     var note: String?
     var browser: BrowserReproOptions?
+    var fps: Int?
+    var quality: String?
+    var codec: RecordingVideoCodec?
+    var rect: CGRect?
+    var showCursor: Bool?
+    var showControlsPanel: Bool = true
+    var fastStart: Bool?
+    var inputSourceMode: RecordingInputSourceMode?
+    var exceptedWindowIDs: Set<CGWindowID>?
+    var waitForFirstFrame: Bool = true
+    var allowPermissionPrompt: Bool = false
   }
 
   static let maximumSeconds: Double = 3600
@@ -39,6 +51,7 @@ final class ReproRecordingController: ObservableObject {
   private var runWatch: AnyCancellable?
   private var stopping = false
   private var starting = false
+  private var activeShowsControlsPanel = true
   private var browser: BrowserReproCapture?
   @Published private(set) var browserInfo: BrowserReproCapture.Info?
 
@@ -55,6 +68,11 @@ final class ReproRecordingController: ObservableObject {
     starting = true
     defer { starting = false }
     if let browserOptions = options.browser { return try await startBrowser(options, browserOptions: browserOptions, origin: origin, actor: actor) }
+    if let unavailableError = await ScreenCaptureManager.shared.ensureCaptureAvailability(
+      allowPermissionPrompt: options.allowPermissionPrompt
+    ) {
+      throw StackControlError(code: "recording_failed", message: Self.explain(unavailableError))
+    }
     let target = try await resolveTarget(options)
     // A toolbar recording that just stopped may still be saving its log; this one would get no log.
     if let previous = repros.stoppingSessionID { _ = await repros.waitUntilSaved(previous) }
@@ -64,15 +82,42 @@ final class ReproRecordingController: ObservableObject {
     let request = ReproRequest(id: id, title: options.title?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
       origin: origin, actor: actor, workspaces: options.workspaces, capture: target.description, note: options.note)
     repros.expect(request)
-    var fps = UserDefaults.standard.integer(forKey: PreferencesKeys.recordingFPS)
-    if fps <= 0 { fps = 30 }
-    let quality = VideoQuality(rawValue: UserDefaults.standard.string(forKey: PreferencesKeys.recordingQuality) ?? "high") ?? .high
+    let defaultFPS = UserDefaults.standard.integer(forKey: PreferencesKeys.recordingFPS)
+    let resolvedFPS = options.fps.flatMap { $0 > 0 ? min(max($0, 1), 120) : nil } ?? (defaultFPS > 0 ? defaultFPS : 30)
+    let qualityName = options.quality ?? UserDefaults.standard.string(forKey: PreferencesKeys.recordingQuality) ?? "high"
+    let quality = VideoQuality(rawValue: qualityName.lowercased()) ?? .high
+    let codec = options.codec ?? .auto
+    let showCursor = options.showCursor ?? true
+    let fastStart = options.fastStart ?? true
+    let inputSourceMode = options.inputSourceMode ?? .hardware
+    let exceptedWindowIDs = options.exceptedWindowIDs ?? []
     do {
-      try await recorder.prepareRecording(rect: target.rect, windowTarget: target.window, format: .mp4, quality: quality, fps: fps,
-        captureSystemAudio: options.systemAudio, captureMicrophone: false, showCursor: true,
-        saveDirectory: store.folder(id), fileName: "recording", excludeOwnApplication: true,
-        followsWindowTarget: target.window != nil, includesWindowTargetApplication: target.window != nil)
+      try await recorder.prepareRecording(
+        rect: target.rect,
+        windowTarget: target.window,
+        format: .mp4,
+        quality: quality,
+        codec: codec,
+        fps: resolvedFPS,
+        captureSystemAudio: options.systemAudio,
+        captureMicrophone: false,
+        showCursor: showCursor,
+        saveDirectory: store.folder(id),
+        fileName: "recording",
+        excludeOwnApplication: true,
+        initialExceptedWindowIDs: exceptedWindowIDs,
+        followsWindowTarget: target.window != nil,
+        includesWindowTargetApplication: target.window != nil,
+        fastStart: fastStart,
+        allowPermissionPrompt: options.allowPermissionPrompt,
+        prefetchedContent: target.prefetchedContent,
+        inputSourceMode: inputSourceMode,
+        enableAudioMetering: false
+      )
       try await recorder.startRecording()
+      if options.waitForFirstFrame {
+        _ = await recorder.waitForFirstFrame(timeout: 5.0)
+      }
     } catch {
       repros.clearExpectation(id)
       if recorder.state != .idle { await recorder.cancelRecording() }
@@ -86,8 +131,11 @@ final class ReproRecordingController: ObservableObject {
     }
     activeID = id
     activeActor = actor
+    activeShowsControlsPanel = options.showControlsPanel
     scheduleStop(id: id, maxSeconds: options.maxSeconds)
-    ReproControlsPanel.shared.showRecording()
+    if options.showControlsPanel {
+      ReproControlsPanel.shared.showRecording()
+    }
     return session
   }
 
@@ -105,7 +153,10 @@ final class ReproRecordingController: ObservableObject {
     if let previous = repros.stoppingSessionID { _ = await repros.waitUntilSaved(previous) }
     let id = UUID()
     try repros.store.prepare(id)
-    let capture = BrowserReproCapture(options: browserOptions,
+    var resolvedBrowserOptions = browserOptions
+    if let codec = options.codec { resolvedBrowserOptions.codec = codec }
+    if let fastStart = options.fastStart { resolvedBrowserOptions.fastStart = fastStart }
+    let capture = BrowserReproCapture(options: resolvedBrowserOptions,
       videoURL: repros.store.folder(id).appendingPathComponent("recording.mp4"),
       onLog: { [weak self] logs in
         await self?.receiveBrowserLogs(logs, id: id)
@@ -117,6 +168,7 @@ final class ReproRecordingController: ObservableObject {
     catch { await capture.cancel(); try? repros.store.delete(id); throw error }
     browser = capture; browserInfo = info
     activeID = id; activeActor = actor
+    activeShowsControlsPanel = options.showControlsPanel
     let request = ReproRequest(id: id, title: options.title, origin: origin, actor: actor,
       workspaces: options.workspaces, capture: "Browser: \(info.url)", note: options.note)
     repros.beginBrowser(request, at: Date())
@@ -125,8 +177,10 @@ final class ReproRecordingController: ObservableObject {
       scheduleStop(id: id, maxSeconds: options.maxSeconds)
       let firstFrame = try await capture.start()
       repros.browserEvent(.firstFrame(firstFrame), id: id)
-      ReproControlsPanel.shared.showRecording()
-      if let url = browserOptions.url { try await capture.navigate(url) }
+      if options.showControlsPanel {
+        ReproControlsPanel.shared.showRecording()
+      }
+      if let url = resolvedBrowserOptions.url { try await capture.navigate(url) }
       guard activeID == id, let session = repros.current(id) else { throw StackControlError(code: "browser_disconnected", message: "The browser closed while recording started") }
       return session
     } catch {
@@ -172,6 +226,29 @@ final class ReproRecordingController: ObservableObject {
       await browser.setPaused(paused, at: date)
       repros.browserEvent(paused ? .paused(date) : .resumed(date), id: id)
     } else { recorder.togglePause() }
+  }
+
+  func setPaused(_ paused: Bool) async {
+    guard !stopping else { return }
+    if let browser, let id = activeID {
+      guard isPaused != paused else { return }
+      let date = Date()
+      await browser.setPaused(paused, at: date)
+      repros.browserEvent(paused ? .paused(date) : .resumed(date), id: id)
+    } else if paused {
+      recorder.pauseRecording()
+    } else {
+      recorder.resumeRecording()
+    }
+  }
+
+  /// Forwards programmatic telemetry into the active browser capture if one is running.
+  func forwardBrowserTelemetry(_ action: @escaping @Sendable (BrowserReproCapture) async -> Void) -> Bool {
+    guard let browser, !stopping else { return false }
+    Task {
+      await action(browser)
+    }
+    return true
   }
 
   /// Agents can use these small controls, or drive the returned CDP endpoint with their own tools.
@@ -228,14 +305,22 @@ final class ReproRecordingController: ObservableObject {
     }
     stopping = true
     defer { stopping = false }
+    let showsPanel = activeShowsControlsPanel
     autoStop?.cancel(); autoStop = nil
     runWatch = nil
-    ReproControlsPanel.shared.showFinalizing()
+    if showsPanel {
+      ReproControlsPanel.shared.showFinalizing()
+    }
     if let browser {
       let date = Date()
       repros.browserEvent(.stopping(date), id: id)
-      do { repros.browserEvent(.finished(try await browser.stop(at: date)), id: id) }
-      catch {
+      do {
+        let videoURL = try await browser.stop(at: date)
+        if let metadata = await browser.collectRecordingMetadata() {
+          try? await RecordingMetadataStore.saveAsync(metadata, for: videoURL)
+        }
+        repros.browserEvent(.finished(videoURL), id: id)
+      } catch {
         repros.captureFailed(error.localizedDescription)
         repros.browserEvent(.noVideo, id: id)
       }
@@ -243,11 +328,14 @@ final class ReproRecordingController: ObservableObject {
     // Saved even without a video: the log is kept, and its detail says what happened.
     let saved = await repros.waitUntilSaved(id)
     activeID = nil; activeActor = nil; linkedRun = nil; browser = nil; browserInfo = nil
+    activeShowsControlsPanel = true
     guard let saved else {
-      ReproControlsPanel.shared.hide()
+      if showsPanel { ReproControlsPanel.shared.hide() }
       throw StackControlError(code: "recording_failed", message: "The recording produced no video. Check Screen Recording permission for Cinderdeck.")
     }
-    ReproControlsPanel.shared.showSaved(saved)
+    if showsPanel {
+      ReproControlsPanel.shared.showSaved(saved)
+    }
     return saved
   }
 
@@ -255,6 +343,7 @@ final class ReproRecordingController: ObservableObject {
     guard let id = activeID, !stopping else { return }
     stopping = true
     defer { stopping = false }
+    let showsPanel = activeShowsControlsPanel
     autoStop?.cancel(); autoStop = nil
     runWatch = nil
     if let browser {
@@ -263,7 +352,10 @@ final class ReproRecordingController: ObservableObject {
       _ = await repros.waitUntilSaved(id)
     } else { await recorder.cancelRecording() }
     activeID = nil; activeActor = nil; linkedRun = nil; browser = nil; browserInfo = nil
-    ReproControlsPanel.shared.hide()
+    activeShowsControlsPanel = true
+    if showsPanel {
+      ReproControlsPanel.shared.hide()
+    }
   }
 
   // MARK: Targets
@@ -272,6 +364,7 @@ final class ReproRecordingController: ObservableObject {
     let rect: CGRect
     let window: WindowCaptureTarget?
     let description: String
+    let prefetchedContent: SCShareableContent?
   }
 
   /// Windows that can be recorded, frontmost first.
@@ -283,15 +376,37 @@ final class ReproRecordingController: ObservableObject {
   }
 
   private func resolveTarget(_ options: Options) async throws -> Target {
+    // Prefetch SCShareableContent once so both window resolution and ScreenRecordingManager.prepareRecording
+    // share the same snapshot without paying 2x cold SCShareableContent IPC.
+    let prefetchedContent = try? await SCShareableContent.current
+
     if let windowID = options.windowID {
-      guard let match = try await windows().first(where: { $0.target.windowID == windowID }) else {
+      let candidates: [WindowSelectionCandidate]
+      if let prefetchedContent {
+        let snapshot = await WindowSelectionQueryService.prepareSnapshot(content: prefetchedContent, excludeOwnApplication: true)
+        candidates = snapshot.orderedCandidates.filter { $0.target.kind == .normal }
+      } else {
+        candidates = try await windows()
+      }
+      guard let match = candidates.first(where: { $0.target.windowID == windowID }) else {
         throw StackControlError.notFound("Window \(windowID) is not visible. Run `cinderdeck repro windows` (MCP list_repro_windows) for current ids; ids change when a window is closed and reopened.")
       }
       let title = match.target.title.map { " — \($0)" } ?? ""
-      return Target(rect: match.target.frame, window: match.target, description: "Window: \(match.ownerName)\(title)")
+      return Target(
+        rect: match.target.frame,
+        window: match.target,
+        description: "Window: \(match.ownerName)\(title)",
+        prefetchedContent: prefetchedContent
+      )
     }
     if let query = options.window?.trimmingCharacters(in: .whitespacesAndNewlines), !query.isEmpty {
-      let candidates = try await windows()
+      let candidates: [WindowSelectionCandidate]
+      if let prefetchedContent {
+        let snapshot = await WindowSelectionQueryService.prepareSnapshot(content: prefetchedContent, excludeOwnApplication: true)
+        candidates = snapshot.orderedCandidates.filter { $0.target.kind == .normal }
+      } else {
+        candidates = try await windows()
+      }
       let lower = query.lowercased()
       func owner(_ candidate: WindowSelectionCandidate) -> String { candidate.ownerName.lowercased() }
       func title(_ candidate: WindowSelectionCandidate) -> String { (candidate.target.title ?? "").lowercased() }
@@ -302,7 +417,23 @@ final class ReproRecordingController: ObservableObject {
         throw StackControlError.notFound("No visible window matches \"\(query)\". Visible apps: \(names.prefix(15).joined(separator: ", ")). Run `cinderdeck repro windows` to see titles and ids.")
       }
       let title = match.target.title.map { " — \($0)" } ?? ""
-      return Target(rect: match.target.frame, window: match.target, description: "Window: \(match.ownerName)\(title)")
+      return Target(
+        rect: match.target.frame,
+        window: match.target,
+        description: "Window: \(match.ownerName)\(title)",
+        prefetchedContent: prefetchedContent
+      )
+    }
+    if let rect = options.rect {
+      guard rect.width > 0, rect.height > 0 else {
+        throw StackControlError.invalid("rect width and height must be positive")
+      }
+      return Target(
+        rect: rect,
+        window: nil,
+        description: "Area (\(Int(rect.width))×\(Int(rect.height)))",
+        prefetchedContent: prefetchedContent
+      )
     }
     let screens = NSScreen.screens
     guard !screens.isEmpty else { throw StackControlError(code: "recording_failed", message: "No display is available") }
@@ -316,11 +447,19 @@ final class ReproRecordingController: ObservableObject {
     }
     let scale = screen.backingScaleFactor
     let size = "\(Int(screen.frame.width * scale))×\(Int(screen.frame.height * scale))"
-    return Target(rect: screen.frame, window: nil, description: screens.count > 1 ? "Display \(number) (\(size))" : "Screen (\(size))")
+    return Target(
+      rect: screen.frame,
+      window: nil,
+      description: screens.count > 1 ? "Display \(number) (\(size))" : "Screen (\(size))",
+      prefetchedContent: prefetchedContent
+    )
   }
 
   private static func explain(_ error: Error) -> String {
     if let error = error as? RecordingError, case .permissionDenied = error {
+      return "Cinderdeck needs Screen Recording permission. Grant it in System Settings → Privacy & Security → Screen & System Audio Recording, then try again."
+    }
+    if let error = error as? CaptureError, case .permissionDenied = error {
       return "Cinderdeck needs Screen Recording permission. Grant it in System Settings → Privacy & Security → Screen & System Audio Recording, then try again."
     }
     return error.localizedDescription
@@ -345,7 +484,9 @@ nonisolated enum ReproFrames {
 
   /// Frames at `seconds`, saved as JPEGs in `folder`. `names` (without extension) replaces
   /// the default `frame-<ms>ms` file names, one per moment.
+  /// Extracts frames via `AVAssetImageGenerator.images(for:)` and encodes JPEGs concurrently.
   static func extract(video: URL, at seconds: [Double], maxDimension: Int, into folder: URL, names: [String]? = nil) async throws -> [Frame] {
+    guard !seconds.isEmpty else { return [] }
     let asset = AVURLAsset(url: video)
     let duration = try await asset.load(.duration).seconds
     let generator = AVAssetImageGenerator(asset: asset)
@@ -355,23 +496,65 @@ nonisolated enum ReproFrames {
     generator.requestedTimeToleranceBefore = tolerance
     generator.requestedTimeToleranceAfter = tolerance
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-    var frames: [Frame] = []
-    for (index, value) in seconds.enumerated() {
+
+    struct Slot: Sendable {
+      let index: Int
+      let t: Double
+      let cmTime: CMTime
+      let name: String
+    }
+
+    let slots: [Slot] = seconds.enumerated().map { index, value in
       // The very last instant has no frame; step just inside the video.
       let t = min(max(0, value), max(0, (duration.isFinite ? duration : value) - 0.05))
-      let (image, _) = try await generator.image(at: CMTime(seconds: t, preferredTimescale: 600))
-      let data = NSMutableData()
-      guard let destination = CGImageDestinationCreateWithData(data as CFMutableData, UTType.jpeg.identifier as CFString, 1, nil) else {
-        throw StackError.message("Could not encode the frame")
-      }
-      CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.72] as CFDictionary)
-      guard CGImageDestinationFinalize(destination) else { throw StackError.message("Could not encode the frame") }
+      let cmTime = CMTime(seconds: t, preferredTimescale: 600)
       let name = names.flatMap { index < $0.count ? $0[index] : nil } ?? "frame-\(Int((t * 1000).rounded()))ms"
-      let url = folder.appendingPathComponent(name + ".jpg")
-      try (data as Data).write(to: url, options: .atomic)
-      frames.append(Frame(url: url, data: data as Data, t: t, width: image.width, height: image.height))
+      return Slot(index: index, t: t, cmTime: cmTime, name: name)
     }
-    return frames
+
+    // Group requested indices by quantized CMTime value so duplicate timestamps preserve every slot.
+    var slotsByTicks: [Int64: [Slot]] = [:]
+    for slot in slots {
+      slotsByTicks[slot.cmTime.value, default: []].append(slot)
+    }
+
+    var decodedImages: [(slot: Slot, image: CGImage)] = []
+    decodedImages.reserveCapacity(slots.count)
+    for await result in generator.images(for: slots.map(\.cmTime)) {
+      let requestedTime = result.requestedTime
+      let image = try result.image
+      if var queue = slotsByTicks[requestedTime.value], !queue.isEmpty {
+        let slot = queue.removeFirst()
+        slotsByTicks[requestedTime.value] = queue
+        decodedImages.append((slot: slot, image: image))
+      }
+    }
+
+    return try await withThrowingTaskGroup(of: (Int, Frame).self) { group in
+      for item in decodedImages {
+        group.addTask {
+          let data = NSMutableData()
+          guard let destination = CGImageDestinationCreateWithData(data as CFMutableData, UTType.jpeg.identifier as CFString, 1, nil) else {
+            throw StackError.message("Could not encode the frame")
+          }
+          CGImageDestinationAddImage(destination, item.image, [kCGImageDestinationLossyCompressionQuality: 0.72] as CFDictionary)
+          guard CGImageDestinationFinalize(destination) else {
+            throw StackError.message("Could not encode the frame")
+          }
+          let url = folder.appendingPathComponent(item.slot.name + ".jpg")
+          try (data as Data).write(to: url, options: .atomic)
+          let frame = Frame(url: url, data: data as Data, t: item.slot.t, width: item.image.width, height: item.image.height)
+          return (item.slot.index, frame)
+        }
+      }
+
+      var ordered: [(Int, Frame)] = []
+      ordered.reserveCapacity(decodedImages.count)
+      for try await entry in group {
+        ordered.append(entry)
+      }
+      return ordered.sorted { $0.0 < $1.0 }.map(\.1)
+    }
   }
 }
 

@@ -69,6 +69,17 @@ final class AppCoordinator {
     RecordingMetadataCleanupScheduler.shared.start()
     CaptureHistoryRetentionService.shared.start()
     ClipboardTextHistoryStore.shared.start()
+    ReproRecorder.shared.start()
+    CinderdeckRuntimeNativeUI.configure(environment.screenCaptureViewModel)
+    do {
+      try CinderdeckNativeControlServer.shared.start()
+    } catch {
+      DiagnosticLogger.shared.logError(
+        .lifecycle,
+        error,
+        "Native control server failed to start"
+      )
+    }
     _ = CinderdeckRuntimeController.shared.startIfAvailable()
 
     AppStatusBarController.shared.setup(
@@ -92,6 +103,7 @@ final class AppCoordinator {
     RecordingMetadataCleanupScheduler.shared.stop()
     CinderdeckConfigurationSyncCoordinator.shared.stop()
     ClipboardTextHistoryStore.shared.stop()
+    CinderdeckNativeControlServer.shared.stop()
     CinderdeckRuntimeController.shared.closeInputOnTermination()
   }
 

@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off globalTimers:off -- Native addon isolation requires a killable child process.
+// oxlint-disable effecttsgo/node-builtin-import effecttsgo/global-timers -- Native addon isolation requires a killable child process.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
@@ -12,6 +12,7 @@ import * as Semaphore from "effect/Semaphore";
 import {
   captureFilePrefix,
   ComputerUseError,
+  type ListedWindowInfo,
   MAX_REQUEST_BYTES,
   type NativeSnapshot,
   type WorkerRequest,
@@ -40,6 +41,7 @@ const VALID_VIA = new Set([
   "pointer_event",
   "pointer",
   "launch_services",
+  "wait_for",
 ]);
 const VALID_ERROR_CODES = new Set([
   "unavailable",
@@ -136,6 +138,16 @@ function isElementTarget(value: unknown): boolean {
   return true;
 }
 
+function isListedWindowInfo(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    isInt(value.id) &&
+    typeof value.app === "string" &&
+    (value.title === null || typeof value.title === "string") &&
+    isBounds(value.bounds)
+  );
+}
+
 function isNativeSnapshot(value: unknown): boolean {
   if (!isRecord(value)) return false;
   if (
@@ -155,7 +167,7 @@ function isNativeSnapshot(value: unknown): boolean {
     if (
       !isRecord(image) ||
       typeof image.data !== "string" ||
-      image.mimeType !== "image/png" ||
+      (image.mimeType !== "image/png" && image.mimeType !== "image/jpeg") ||
       !isInt(image.width) ||
       !isInt(image.height) ||
       !isRecord(image.window) ||
@@ -204,6 +216,17 @@ export function parseWorkerResponse(raw: string): WorkerResponse {
         throw failure("worker_response");
       }
     }
+    if ("windows" in parsed) {
+      if (
+        !Array.isArray(parsed.windows) ||
+        !parsed.windows.every((entry) => isListedWindowInfo(entry))
+      ) {
+        throw failure("worker_response");
+      }
+    }
+    if ("targetBounds" in parsed && !isBounds(parsed.targetBounds)) {
+      throw failure("worker_response");
+    }
     if ("via" in parsed && (typeof parsed.via !== "string" || !VALID_VIA.has(parsed.via))) {
       throw failure("worker_response");
     }
@@ -218,6 +241,12 @@ export function parseWorkerResponse(raw: string): WorkerResponse {
               accessibility: (parsed.permissions as { accessibility: boolean }).accessibility,
               screenRecording: (parsed.permissions as { screenRecording: boolean }).screenRecording,
             },
+          }
+        : {}),
+      ...("windows" in parsed ? { windows: parsed.windows as readonly ListedWindowInfo[] } : {}),
+      ...("targetBounds" in parsed
+        ? {
+            targetBounds: parsed.targetBounds as NonNullable<OkResponse["targetBounds"]>,
           }
         : {}),
       ...("via" in parsed ? { via: parsed.via as NonNullable<OkResponse["via"]> } : {}),
@@ -371,7 +400,26 @@ function start(execPath: string, args: string[], env: NodeJS.ProcessEnv): Sessio
               )
                 return reject(new ComputerUseError({ code: "invalid_input" }));
               const abort = () => stop(failure("worker_exit"));
-              const timer = setTimeout(abort, request.kind === "open" ? 25_000 : 12_000);
+              let timeoutMs = request.kind === "open" ? 25_000 : 12_000;
+              if (request.kind === "action") {
+                if (request.action.kind === "wait_for") {
+                  timeoutMs = Math.max(timeoutMs, request.action.timeoutMs + 5_000);
+                } else if (
+                  request.action.kind === "type" &&
+                  request.action.typingDelayMs &&
+                  request.action.typingDelayMs > 0
+                ) {
+                  timeoutMs = Math.min(
+                    60_000,
+                    Math.max(
+                      timeoutMs,
+                      Math.ceil(request.action.text.length * request.action.typingDelayMs * 1.3) +
+                        8_000,
+                    ),
+                  );
+                }
+              }
+              const timer = setTimeout(abort, timeoutMs);
               const finish = () => {
                 clearTimeout(timer);
                 signal.removeEventListener("abort", abort);
@@ -568,9 +616,7 @@ const make = Effect.gen(function* () {
     (worker) => Effect.promise(() => worker.close()),
   );
   const withSession: Driver["Service"]["withSession"] = (effect) =>
-    Effect.scoped(
-      Effect.flatMap(session, (worker) => Effect.provideService(effect, CurrentSession, worker)),
-    );
+    Effect.scoped(Effect.provideServiceEffect(effect, CurrentSession, session));
   const execute = Effect.fn("ComputerUse.Driver.execute")(function* (request: WorkerRequest) {
     const worker = yield* CurrentSession;
     if (worker) return yield* worker.execute(request);

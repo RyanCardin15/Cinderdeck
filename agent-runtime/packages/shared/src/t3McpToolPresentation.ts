@@ -419,6 +419,31 @@ const T3_MCP_TOOL_DEFINITIONS = {
     "device",
     "device",
   ),
+  cinderdeck_capture: tool(
+    ["Capture", "Capturing", "Captured", "macOS screen"],
+    "computer",
+    "computer",
+  ),
+  cinderdeck_record_start: tool(
+    ["Start", "Starting", "Started", "a screen recording"],
+    "computer",
+    "computer",
+  ),
+  cinderdeck_record_control: tool(
+    ["Control", "Controlling", "Controlled", "a screen recording"],
+    "computer",
+    "computer",
+  ),
+  cinderdeck_record_inspect: tool(
+    ["Inspect", "Inspecting", "Inspected", "a screen recording"],
+    "computer",
+    "computer",
+  ),
+  cinderdeck_promo_render: tool(
+    ["Render", "Rendering", "Rendered", "a promo video"],
+    "computer",
+    "computer",
+  ),
   computer_status: tool(
     ["Check", "Checking", "Checked", "computer access"],
     "computer",

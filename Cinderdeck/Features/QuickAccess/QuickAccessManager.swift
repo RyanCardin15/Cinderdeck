@@ -1263,6 +1263,9 @@ final class QuickAccessManager: ObservableObject {
           from: tempURL.path,
           to: savedURL.path
         )
+        if item.isVideo {
+          ReproRecorder.shared.videoMoved(from: tempURL, to: savedURL)
+        }
         if !AnnotationSessionStore.shared.moveSession(from: tempURL, to: savedURL),
            let cachedSessionData,
            AnnotationSessionStore.shared.shouldPersist(for: savedURL) {

@@ -22,6 +22,7 @@ import { AiError, McpProtocol, McpSchema, McpServer, Tool, Toolkit } from "effec
 import { HttpBody, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import {
   AuthSessionId,
+  CinderdeckNativeError,
   DeviceToolError,
   ExternalDebugError,
   managedCapabilityDenial,
@@ -42,6 +43,7 @@ import * as ServerConfig from "../config.ts";
 import * as ComputerUse from "../computerUse/ComputerUse.ts";
 import * as ComputerDriver from "../computerUse/Driver.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as CinderdeckNativeBridge from "../cinderdeck/NativeBridge.ts";
 import * as DeviceService from "../device/DeviceService.ts";
 import * as ExternalDebug from "../excel/ExternalDebug.ts";
 import { externalDebugMcpResult } from "../excel/ExternalDebugMcpResult.ts";
@@ -139,6 +141,21 @@ import {
 } from "./toolkits/device/tools.ts";
 import * as ExcelHandlers from "./toolkits/excel/handlers.ts";
 import { ExcelReadTool, ExcelReadToolkit, ExcelStandardToolkit } from "./toolkits/excel/tools.ts";
+import * as CinderdeckHandlers from "./toolkits/cinderdeck/handlers.ts";
+import {
+  cinderdeckCaptureMcpResult,
+  cinderdeckPromoRenderMcpResult,
+  cinderdeckRecordInspectMcpResult,
+} from "./toolkits/cinderdeck/result.ts";
+import {
+  CinderdeckCaptureTool,
+  CinderdeckCaptureToolkit,
+  CinderdeckPromoRenderTool,
+  CinderdeckPromoRenderToolkit,
+  CinderdeckRecordInspectTool,
+  CinderdeckRecordInspectToolkit,
+  CinderdeckStandardToolkit,
+} from "./toolkits/cinderdeck/tools.ts";
 import * as HtmlHandlers from "./toolkits/html/handlers.ts";
 import { MessageToolkit } from "./toolkits/message/tools.ts";
 import * as MessageHandlers from "./toolkits/message/handlers.ts";
@@ -1071,6 +1088,116 @@ const registerDeviceScreenshot = Effect.fn("McpHttpServer.registerDeviceScreensh
 const isOrchestratorMcpFailure = Schema.is(OrchestratorMcpFailure);
 const isDeviceToolError = Schema.is(DeviceToolError);
 const isExternalDebugError = Schema.is(ExternalDebugError);
+const isCinderdeckNativeError = Schema.is(CinderdeckNativeError);
+
+const registerCinderdeckMultimodalTool = Effect.fn(
+  "McpHttpServer.registerCinderdeckMultimodalTool",
+)(function* <E>(options: {
+  readonly tool: Tool.Any;
+  readonly handle: (
+    payload: Schema.Json,
+  ) => Effect.Effect<
+    { readonly encodedResult: unknown },
+    E,
+    | CinderdeckNativeBridge.CinderdeckNativeBridge
+    | ThreadManagementService.ThreadManagementService
+    | McpInvocationContext.McpInvocationContext
+  >;
+  readonly operation: string;
+  readonly fallbackErrorMessage: string;
+  readonly formatResult: (value: unknown) => McpSchema.CallToolResult;
+}) {
+  const server = yield* McpServer.McpServer;
+  const bridge = yield* CinderdeckNativeBridge.CinderdeckNativeBridge;
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const { tool } = options;
+  yield* server.addTool({
+    tool: new McpSchema.Tool({
+      name: tool.name,
+      description: Tool.getDescription(tool),
+      inputSchema: advertisedJsonSchema(tool),
+      annotations: {
+        ...Context.getOption(tool.annotations, Tool.Title).pipe(
+          Option.map((title) => ({ title })),
+          Option.getOrUndefined,
+        ),
+        readOnlyHint: Context.get(tool.annotations, Tool.Readonly),
+        destructiveHint: Context.get(tool.annotations, Tool.Destructive),
+        idempotentHint: Context.get(tool.annotations, Tool.Idempotent),
+        openWorldHint: Context.get(tool.annotations, Tool.OpenWorld),
+      },
+    }),
+    annotations: tool.annotations,
+    handle: (payload) =>
+      Effect.withFiber((fiber) => {
+        const invocation = Context.getUnsafe(
+          fiber.context,
+          McpInvocationContext.McpInvocationContext,
+        );
+        return options.handle(payload).pipe(
+          Effect.provideService(CinderdeckNativeBridge.CinderdeckNativeBridge, bridge),
+          Effect.provideService(ThreadManagementService.ThreadManagementService, threads),
+          Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
+          Effect.matchCauseEffect({
+            onFailure: imageToolFailure(tool.name, options.operation, (error) =>
+              isCinderdeckNativeError(error) || isOrchestratorMcpFailure(error)
+                ? error.message
+                : (parameterValidationMessage(error) ?? options.fallbackErrorMessage),
+            ),
+            onSuccess: ({ encodedResult }) => Effect.succeed(options.formatResult(encodedResult)),
+          }),
+        );
+      }),
+  });
+});
+
+const registerCinderdeckCapture = Effect.fn("McpHttpServer.registerCinderdeckCapture")(
+  function* () {
+    const built = yield* decodeAsAdvertised(CinderdeckCaptureToolkit);
+    yield* registerCinderdeckMultimodalTool({
+      tool: CinderdeckCaptureTool,
+      handle: (payload) =>
+        built
+          .handle("cinderdeck_capture", payload)
+          .pipe(Stream.unwrap, Stream.run(Sink.last()), Effect.flatMap(Effect.fromOption)),
+      operation: "capture",
+      fallbackErrorMessage: "Cinderdeck capture failed.",
+      formatResult: cinderdeckCaptureMcpResult,
+    });
+  },
+);
+
+const registerCinderdeckRecordInspect = Effect.fn("McpHttpServer.registerCinderdeckRecordInspect")(
+  function* () {
+    const built = yield* decodeAsAdvertised(CinderdeckRecordInspectToolkit);
+    yield* registerCinderdeckMultimodalTool({
+      tool: CinderdeckRecordInspectTool,
+      handle: (payload) =>
+        built
+          .handle("cinderdeck_record_inspect", payload)
+          .pipe(Stream.unwrap, Stream.run(Sink.last()), Effect.flatMap(Effect.fromOption)),
+      operation: "inspect",
+      fallbackErrorMessage: "Cinderdeck recording inspection failed.",
+      formatResult: cinderdeckRecordInspectMcpResult,
+    });
+  },
+);
+
+const registerCinderdeckPromoRender = Effect.fn("McpHttpServer.registerCinderdeckPromoRender")(
+  function* () {
+    const built = yield* decodeAsAdvertised(CinderdeckPromoRenderToolkit);
+    yield* registerCinderdeckMultimodalTool({
+      tool: CinderdeckPromoRenderTool,
+      handle: (payload) =>
+        built
+          .handle("cinderdeck_promo_render", payload)
+          .pipe(Stream.unwrap, Stream.run(Sink.last()), Effect.flatMap(Effect.fromOption)),
+      operation: "promo_render",
+      fallbackErrorMessage: "Cinderdeck promo render failed.",
+      formatResult: cinderdeckPromoRenderMcpResult,
+    });
+  },
+);
 
 const registerExcelRead = Effect.fn("McpHttpServer.registerExcelRead")(function* () {
   const server = yield* McpServer.McpServer;
@@ -1461,6 +1588,9 @@ const SCREENSHOT_TOOLS: ReadonlySet<string> = new Set([
   "device_screenshot",
   "html_preview",
   "cinderdeck_excel_read",
+  "cinderdeck_capture",
+  "cinderdeck_record_inspect",
+  "cinderdeck_promo_render",
 ]);
 
 /** A screenshot tool's images and details, in the shape an MCP result takes on a tool item. */
@@ -1841,6 +1971,33 @@ export const layerExcelToolkit = Layer.mergeAll(
   layerExcelReadRegistration,
 );
 
+const layerCinderdeckStandardToolkitRegistration = servedToolkitRegistration(
+  CinderdeckStandardToolkit,
+  CinderdeckHandlers.layerStandard,
+);
+
+const layerCinderdeckCaptureRegistration = imageToolRegistration(
+  registerCinderdeckCapture(),
+  CinderdeckHandlers.layerCapture,
+);
+
+const layerCinderdeckRecordInspectRegistration = imageToolRegistration(
+  registerCinderdeckRecordInspect(),
+  CinderdeckHandlers.layerRecordInspect,
+);
+
+const layerCinderdeckPromoRenderRegistration = imageToolRegistration(
+  registerCinderdeckPromoRender(),
+  CinderdeckHandlers.layerPromoRender,
+);
+
+export const layerCinderdeckToolkit = Layer.mergeAll(
+  layerCinderdeckStandardToolkitRegistration,
+  layerCinderdeckCaptureRegistration,
+  layerCinderdeckRecordInspectRegistration,
+  layerCinderdeckPromoRenderRegistration,
+);
+
 /**
  * `McpServer` for in-process calls, which provide `McpInvocationContext`
  * around `callTool` as the auth middleware does for each /mcp request.
@@ -2157,7 +2314,11 @@ export const layerMilestoneEvents = Layer.effectDiscard(
 );
 
 export const layer = layerMcpTransport(
-  Layer.mergeAll(layerTools, layerExcelToolkit, layerToolSearch, layerMilestoneEvents).pipe(
-    Layer.provide(ToolFailures.layer),
-  ),
+  Layer.mergeAll(
+    layerTools,
+    layerExcelToolkit,
+    layerCinderdeckToolkit,
+    layerToolSearch,
+    layerMilestoneEvents,
+  ).pipe(Layer.provide(ToolFailures.layer)),
 );

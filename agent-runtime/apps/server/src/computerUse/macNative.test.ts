@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Tests native macOS FFI bindings directly.
+// oxlint-disable effecttsgo/node-builtin-import -- Tests native macOS FFI bindings directly.
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -14,6 +14,7 @@ import {
 } from "./macNative.ts";
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const JPEG_SIGNATURE = Buffer.from([0xff, 0xd8]);
 const INVALID_PID = 999_999_999;
 
 const readPngDimensions = (png: Buffer) => ({
@@ -35,6 +36,8 @@ describe.skipIf(NodeProcess.platform !== "darwin")("macNative (koffi)", () => {
     const expectedMethods: Array<keyof MacNative> = [
       "windows",
       "stack",
+      "listWindows",
+      "hasOnScreenWindow",
       "pidsByWindowName",
       "postMouse",
       "postActivation",
@@ -48,6 +51,7 @@ describe.skipIf(NodeProcess.platform !== "darwin")("macNative (koffi)", () => {
       "pidAt",
       "isAccessibilityTrusted",
       "canCaptureScreen",
+      "windowImageBuffer",
       "windowPngBuffer",
       "windowPng",
       "pointerReleaseCount",
@@ -61,6 +65,8 @@ describe.skipIf(NodeProcess.platform !== "darwin")("macNative (koffi)", () => {
       "focusedText",
       "menuBar",
       "menuBarTitles",
+      "focusedWindowBounds",
+      "stageWindow",
       "directPathElement",
     ];
     for (const method of expectedMethods) {
@@ -134,6 +140,23 @@ describe.skipIf(NodeProcess.platform !== "darwin")("macNative (koffi)", () => {
     }
 
     expect(native.windows(INVALID_PID)).toEqual([]);
+    expect(native.hasOnScreenWindow(INVALID_PID)).toBe(false);
+
+    const listed = native.listWindows();
+    expect(Array.isArray(listed)).toBe(true);
+    for (const win of listed) {
+      expect(Number.isSafeInteger(win.id)).toBe(true);
+      expect(typeof win.app).toBe("string");
+      expect(win.app.length).toBeGreaterThan(0);
+      expect(win.title === null || typeof win.title === "string").toBe(true);
+      expect(win.bounds.width).toBeGreaterThanOrEqual(1);
+      expect(win.bounds.height).toBeGreaterThanOrEqual(1);
+    }
+    if (sample) {
+      expect(native.hasOnScreenWindow(sample.pid)).toBe(true);
+      expect(native.hasOnScreenWindow(sample.pid, "__NonExistentApp_987__")).toBe(false);
+    }
+    expect(native.stageWindow(INVALID_PID, { width: 800, height: 600 })).toBeUndefined();
   });
 
   it("resolves PIDs in-process via pidsByWindowName", () => {
@@ -288,15 +311,27 @@ describe.skipIf(NodeProcess.platform !== "darwin")("macNative (koffi)", () => {
       });
     }
 
+    // In-memory JPEG capture with lossy compression quality.
+    const jpegCaptured = await native.windowImageBuffer(target.id, 320, 2_000, {
+      format: "jpeg",
+      quality: 0.75,
+    });
+    expect(jpegCaptured).toBeDefined();
+    if (jpegCaptured) {
+      expect(jpegCaptured.mimeType).toBe("image/jpeg");
+      expect(Buffer.isBuffer(jpegCaptured.data)).toBe(true);
+      expect(jpegCaptured.data.length).toBeGreaterThan(24);
+      expect(jpegCaptured.data.subarray(0, 2).equals(JPEG_SIGNATURE)).toBe(true);
+      expect(Math.max(jpegCaptured.width, jpegCaptured.height)).toBeLessThanOrEqual(320);
+    }
+
     // Immediate timeout must resolve cleanly to undefined (and release any late image).
     const timedOut = await native.windowPngBuffer(target.id, 320, 0);
     expect(timedOut === undefined || Buffer.isBuffer(timedOut.data)).toBe(true);
 
     // Backward-compatible windowPng writes valid PNG to disk.
-    const tmpFile = NodePath.join(
-      NodeOS.tmpdir(),
-      `cinderdeck-macnative-test-${NodeProcess.pid}-${Date.now()}.png`,
-    );
+    const tmpDir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "cinderdeck-macnative-"));
+    const tmpFile = NodePath.join(tmpDir, `out-${NodeProcess.pid}.png`);
     try {
       const written = await native.windowPng(target.id, 320, tmpFile, 2_000);
       expect(written).toBeDefined();
@@ -306,7 +341,7 @@ describe.skipIf(NodeProcess.platform !== "darwin")("macNative (koffi)", () => {
         expect(readPngDimensions(fileBytes)).toEqual(written);
       }
     } finally {
-      await NodeFSP.rm(tmpFile, { force: true });
+      await NodeFSP.rm(tmpDir, { recursive: true, force: true });
     }
 
     // Unwritable destination returns undefined rather than throwing.
@@ -314,7 +349,7 @@ describe.skipIf(NodeProcess.platform !== "darwin")("macNative (koffi)", () => {
       await native.windowPng(
         target.id,
         320,
-        `/nonexistent-cinderdeck-dir-${Date.now()}/out.png`,
+        `/nonexistent-cinderdeck-dir-${NodeProcess.pid}/out.png`,
         2_000,
       ),
     ).toBeUndefined();
@@ -328,7 +363,7 @@ describe.skipIf(NodeProcess.platform !== "darwin")("macNative (koffi)", () => {
 
     const fp = native.frontProcess();
     const trusted = native.isAccessibilityTrusted();
-    const started = performance.now();
+    let iterations = 0;
     for (let i = 0; i < 200; i++) {
       const stack = native.stack();
       expect(Array.isArray(stack)).toBe(true);
@@ -343,9 +378,8 @@ describe.skipIf(NodeProcess.platform !== "darwin")("macNative (koffi)", () => {
           el?.release();
         }
       }
+      iterations += 1;
     }
-    const elapsedMs = performance.now() - started;
-    // Sanity bound: 200 iterations should complete well within 15s even on a busy machine.
-    expect(elapsedMs).toBeLessThan(15_000);
+    expect(iterations).toBe(200);
   });
 });

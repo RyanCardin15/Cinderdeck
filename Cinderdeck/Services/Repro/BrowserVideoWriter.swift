@@ -6,6 +6,10 @@ import ImageIO
 /// frames; idle pages cost no decoding work and the final image holds until stop.
 actor BrowserVideoWriter {
   private let url: URL
+  private let maxWidth: Int
+  private let maxHeight: Int
+  private let codec: RecordingVideoCodec
+  private let fastStart: Bool
   private var writer: AVAssetWriter?
   private var input: AVAssetWriterInput?
   private var adaptor: AVAssetWriterInputPixelBufferAdaptor?
@@ -16,7 +20,19 @@ actor BrowserVideoWriter {
   private var finished = false
   private(set) var droppedFrames = 0
 
-  init(url: URL) { self.url = url }
+  init(
+    url: URL,
+    maxWidth: Int = 1920,
+    maxHeight: Int = 1080,
+    codec: RecordingVideoCodec = .auto,
+    fastStart: Bool = true
+  ) {
+    self.url = url
+    self.maxWidth = max(240, min(maxWidth, 3840))
+    self.maxHeight = max(240, min(maxHeight, 2160))
+    self.codec = codec
+    self.fastStart = fastStart
+  }
 
   @discardableResult
   func append(jpeg: Data, at seconds: Double) async throws -> Bool {
@@ -68,17 +84,37 @@ actor BrowserVideoWriter {
   }
 
   private func prepare(width: Int, height: Int) throws {
-    let scale = min(1, 1920.0 / Double(width), 1080.0 / Double(height))
+    let scale = min(1, Double(maxWidth) / Double(width), Double(maxHeight) / Double(height))
     self.width = max(2, Int(Double(width) * scale) / 2 * 2)
     self.height = max(2, Int(Double(height) * scale) / 2 * 2)
     let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
-    let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
-      AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: self.width, AVVideoHeightKey: self.height,
-      AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: min(12_000_000, self.width * self.height * 4),
-        AVVideoExpectedSourceFrameRateKey: 30, AVVideoMaxKeyFrameIntervalKey: 60,
-        AVVideoAllowFrameReorderingKey: false],
-    ])
-    input.expectsMediaDataInRealTime = true
+    writer.shouldOptimizeForNetworkUse = fastStart
+    let selectedCodec = RecordingVideoEncodingSettings.preferredCodec(
+      format: .mp4,
+      quality: .high,
+      codec: codec
+    )
+    let bitrateCap = (self.width > 1920 || self.height > 1080) ? 30_000_000 : 12_000_000
+    func makeInput(codecType: AVVideoCodecType) -> AVAssetWriterInput {
+      let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+        AVVideoCodecKey: codecType,
+        AVVideoWidthKey: self.width,
+        AVVideoHeightKey: self.height,
+        AVVideoCompressionPropertiesKey: [
+          AVVideoAverageBitRateKey: min(bitrateCap, self.width * self.height * 4),
+          AVVideoExpectedSourceFrameRateKey: 30,
+          AVVideoMaxKeyFrameIntervalKey: 60,
+          AVVideoMaxKeyFrameIntervalDurationKey: 2.0,
+          AVVideoAllowFrameReorderingKey: false,
+        ],
+      ])
+      input.expectsMediaDataInRealTime = true
+      return input
+    }
+    var input = makeInput(codecType: selectedCodec)
+    if !writer.canAdd(input), selectedCodec == .hevc {
+      input = makeInput(codecType: .h264)
+    }
     let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
       kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
       kCVPixelBufferWidthKey as String: self.width, kCVPixelBufferHeightKey as String: self.height,

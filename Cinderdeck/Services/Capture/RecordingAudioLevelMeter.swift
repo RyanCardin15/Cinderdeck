@@ -11,6 +11,7 @@
 import AVFoundation
 import Combine
 import CoreMedia
+import os
 
 enum AudioLevelSource {
   case system
@@ -19,11 +20,34 @@ enum AudioLevelSource {
 
 /// Thread-safe audio-level meter. `ingest(_:source:)` is safe to call from the
 /// `nonisolated` capture delegate queues; only the final `level` publish hops to main.
-final class RecordingAudioLevelMeter: ObservableObject, @unchecked Sendable {
+nonisolated final class RecordingAudioLevelMeter: ObservableObject, @unchecked Sendable {
   /// Smoothed, normalized level in `0...1`, published on the main thread ~30Hz.
   @Published private(set) var level: Float = 0
 
   private let queue = DispatchQueue(label: "com.ryancardin.cinderdeck.recording.audiolevel", qos: .userInteractive)
+  private let activeLock: OSAllocatedUnfairLock<Bool>
+
+  init(isActive: Bool = true) {
+    self.activeLock = OSAllocatedUnfairLock(initialState: isActive)
+  }
+
+  /// Fast lock-free-style active gate checked before decoding/allocating PCM buffers.
+  /// Set to `false` during silent/Repro/agent recordings with no waveform UI attached.
+  nonisolated var isActive: Bool {
+    get { activeLock.withLock { $0 } }
+    set { setActive(newValue) }
+  }
+
+  nonisolated func setActive(_ active: Bool) {
+    let changed = activeLock.withLock { current -> Bool in
+      guard current != active else { return false }
+      current = active
+      return true
+    }
+    if changed, !active {
+      reset()
+    }
+  }
 
   // Per-source most-recent RMS (guarded by `queue`).
   private var systemRMS: Float = 0
@@ -49,7 +73,8 @@ final class RecordingAudioLevelMeter: ObservableObject, @unchecked Sendable {
   // MARK: - Ingest
 
   /// Compute RMS off the caller's queue (cheap, read-only) then update state serially.
-  func ingest(_ sampleBuffer: CMSampleBuffer, source: AudioLevelSource) {
+  nonisolated func ingest(_ sampleBuffer: CMSampleBuffer, source: AudioLevelSource) {
+    guard activeLock.withLock({ $0 }) else { return }
     guard let rms = Self.rms(from: sampleBuffer) else { return }
     queue.async { [weak self] in
       guard let self, !self.isFrozen else { return }
@@ -64,17 +89,17 @@ final class RecordingAudioLevelMeter: ObservableObject, @unchecked Sendable {
   // MARK: - Lifecycle
 
   /// Hold the current level (called on pause) — stops decaying to 0.
-  func freeze() {
+  nonisolated func freeze() {
     queue.async { [weak self] in self?.isFrozen = true }
   }
 
   /// Resume metering (called on resume).
-  func unfreeze() {
+  nonisolated func unfreeze() {
     queue.async { [weak self] in self?.isFrozen = false }
   }
 
   /// Zero everything (called on stop/cleanup).
-  func reset() {
+  nonisolated func reset() {
     queue.async { [weak self] in
       guard let self else { return }
       systemRMS = 0

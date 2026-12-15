@@ -43,12 +43,93 @@ actor BrowserReproCapture {
   private var flushTask: Task<Void, Never>?
   private var requests: [String: String] = [:]
   private var requestOrder: [String] = []
+  private var mouseSamples: [RecordedMouseSample] = []
+  private var clickEvents: [RecordedClickEvent] = []
+  private var keystrokeEvents: [RecordedKeystrokeEvent] = []
+  private var focusEvents: [RecordedFocusEvent] = []
+
+  private static let telemetryBindingName = "__cinderdeckTelemetry"
+  private static let telemetryScript = """
+    (() => {
+      if (window.__cinderdeckTelemetryInstalled) return;
+      window.__cinderdeckTelemetryInstalled = true;
+      const send = (payload) => {
+        try {
+          if (typeof window.__cinderdeckTelemetry === 'function') {
+            window.__cinderdeckTelemetry(JSON.stringify(payload));
+          }
+        } catch (_) {}
+      };
+      const norm = (x, y) => {
+        const w = Math.max(window.innerWidth || 1, 1);
+        const h = Math.max(window.innerHeight || 1, 1);
+        return {
+          x: Math.min(Math.max(x / w, 0), 1),
+          y: Math.min(Math.max(y / h, 0), 1)
+        };
+      };
+      window.addEventListener('click', (e) => {
+        try {
+          const p = norm(e.clientX, e.clientY);
+          const btn = e.button === 2 ? 'right' : (e.button === 1 ? 'middle' : 'left');
+          let rect = null;
+          let label = null;
+          const el = e.target && e.target.closest ? (e.target.closest('button,a,input,select,textarea,[role="button"]') || e.target) : e.target;
+          if (el && el.getBoundingClientRect) {
+            const r = el.getBoundingClientRect();
+            const w = Math.max(window.innerWidth || 1, 1);
+            const h = Math.max(window.innerHeight || 1, 1);
+            if (r.width > 0 && r.height > 0) {
+              rect = {
+                x: Math.min(Math.max(r.left / w, 0), 1),
+                y: Math.min(Math.max(r.top / h, 0), 1),
+                width: Math.min(Math.max(r.width / w, 0), 1),
+                height: Math.min(Math.max(r.height / h, 0), 1)
+              };
+            }
+            const rawLabel = (el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('placeholder'))) || el.innerText || el.tagName || '';
+            const trimmed = String(rawLabel).trim().slice(0, 80);
+            if (trimmed) label = trimmed;
+          }
+          send({ type: 'click', x: p.x, y: p.y, button: btn, clickCount: e.detail || 1, label, rect });
+        } catch (_) {}
+      }, { capture: true, passive: true });
+      window.addEventListener('keydown', (e) => {
+        try {
+          if (e.repeat) return;
+          const mods = [];
+          if (e.ctrlKey) mods.push('control');
+          if (e.altKey) mods.push('option');
+          if (e.shiftKey) mods.push('shift');
+          if (e.metaKey) mods.push('command');
+          const special = ['Enter', 'Tab', 'Escape', 'Backspace', 'Delete', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
+          if (!mods.some(m => m !== 'shift') && !special.includes(e.key)) return;
+          const parts = [];
+          if (e.ctrlKey) parts.push('⌃');
+          if (e.altKey) parts.push('⌥');
+          if (e.shiftKey) parts.push('⇧');
+          if (e.metaKey) parts.push('⌘');
+          parts.push(e.key.length === 1 ? e.key.toUpperCase() : e.key);
+          send({ type: 'keystroke', display: parts.join(' '), key: e.key, modifiers: mods });
+        } catch (_) {}
+      }, { capture: true, passive: true });
+    })();
+    """
 
   init(options: BrowserReproOptions, videoURL: URL,
     onLog: @escaping @Sendable ([Log]) async -> Void,
     onDisconnect: @escaping @Sendable (String) async -> Void) {
     self.options = options
-    video = BrowserVideoWriter(url: videoURL)
+    let scale = min(max(options.deviceScaleFactor, 1.0), 2.0)
+    let writerMaxW = min(3840, max(1920, Int((Double(options.width) * scale).rounded())))
+    let writerMaxH = min(2160, max(1080, Int((Double(options.height) * scale).rounded())))
+    video = BrowserVideoWriter(
+      url: videoURL,
+      maxWidth: writerMaxW,
+      maxHeight: writerMaxH,
+      codec: options.codec,
+      fastStart: options.fastStart
+    )
     self.onLog = onLog; self.onDisconnect = onDisconnect
   }
 
@@ -76,10 +157,14 @@ actor BrowserReproCapture {
       _ = try await connection.call("Page.enable")
       _ = try await connection.call("Runtime.enable")
       _ = try await connection.call("Network.enable", ["maxTotalBufferSize": .number(0), "maxResourceBufferSize": .number(0)])
+      _ = try? await connection.call("Runtime.addBinding", ["name": .string(Self.telemetryBindingName)])
+      _ = try? await connection.call("Page.addScriptToEvaluateOnNewDocument", ["source": .string(Self.telemetryScript)])
+      _ = try? await connection.call("Runtime.evaluate", ["expression": .string(Self.telemetryScript)])
       if options.endpoint == nil {
+        let clampedScale = min(max(options.deviceScaleFactor, 1.0), 2.0)
         _ = try await connection.call("Emulation.setDeviceMetricsOverride", [
           "width": .number(Double(options.width)), "height": .number(Double(options.height)),
-          "deviceScaleFactor": .number(1), "mobile": .bool(false),
+          "deviceScaleFactor": .number(clampedScale), "mobile": .bool(false),
         ])
       }
       return Info(endpoint: endpoint, pageID: id, url: BrowserReproOptions.logURL(options.url ?? page["url"]?.stringValue ?? "about:blank"), launched: process != nil)
@@ -95,7 +180,8 @@ actor BrowserReproCapture {
     try Task.checkCancellation()
     guard !stopped, !stopping else { throw CancellationError() }
     guard let connection else { throw StackControlError.notFound("No browser is connected") }
-    let screenshot = try await connection.call("Page.captureScreenshot", ["format": .string("jpeg"), "quality": .number(80)])
+    let quality = clampedJPEGQuality
+    let screenshot = try await connection.call("Page.captureScreenshot", ["format": .string("jpeg"), "quality": .number(Double(quality))])
     guard !stopped, !stopping else { throw CancellationError() }
     guard let base64 = screenshot["data"]?.stringValue, let data = Data(base64Encoded: base64) else {
       throw StackControlError(code: "browser_video_failed", message: "The browser did not return a first frame")
@@ -123,6 +209,11 @@ actor BrowserReproCapture {
     guard let connection, !stopped else { throw StackControlError.notFound("No browser is recording") }
     let result = try await connection.call("Page.navigate", ["url": .string(url)])
     if let error = result["errorText"]?.stringValue, !error.isEmpty { throw StackControlError(code: "browser_navigation_failed", message: error) }
+    injectFocus(
+      rect: RecordedNormalizedRect(x: 0, y: 0, width: 1, height: 1),
+      label: "Navigate: \(BrowserReproOptions.logURL(url))",
+      zoomLevel: 1.0
+    )
   }
 
   func evaluate(_ expression: String) async throws -> JSONValue {
@@ -147,9 +238,138 @@ actor BrowserReproCapture {
     return data
   }
 
+  private var clampedJPEGQuality: Int {
+    min(max(options.jpegQuality, 30), 95)
+  }
+
   private var screencastOptions: [String: JSONValue] {
-    ["format": .string("jpeg"), "quality": .number(80), "maxWidth": .number(1920),
-      "maxHeight": .number(1080), "everyNthFrame": .number(1)]
+    let scale = min(max(options.deviceScaleFactor, 1.0), 2.0)
+    let maxW = min(3840, max(1920, Int((Double(options.width) * scale).rounded())))
+    let maxH = min(2160, max(1080, Int((Double(options.height) * scale).rounded())))
+    return [
+      "format": .string("jpeg"),
+      "quality": .number(Double(clampedJPEGQuality)),
+      "maxWidth": .number(Double(maxW)),
+      "maxHeight": .number(Double(maxH)),
+      "everyNthFrame": .number(1),
+    ]
+  }
+
+  // MARK: - Telemetry & RecordingMetadata
+
+  func injectPointer(normalizedPoint: CGPoint, isInside: Bool = true) {
+    guard let t = currentTelemetryTime() else { return }
+    let nx = min(max(normalizedPoint.x, 0), 1)
+    let ny = min(max(normalizedPoint.y, 0), 1)
+    mouseSamples.append(RecordedMouseSample(time: t, normalizedX: nx, normalizedY: ny, isInsideCapture: isInside))
+  }
+
+  func injectClick(
+    normalizedPoint: CGPoint,
+    button: String = "left",
+    clickCount: Int = 1,
+    label: String? = nil,
+    targetRect: RecordedNormalizedRect? = nil
+  ) {
+    guard let t = currentTelemetryTime() else { return }
+    let nx = min(max(Double(normalizedPoint.x), 0), 1)
+    let ny = min(max(Double(normalizedPoint.y), 0), 1)
+    mouseSamples.append(RecordedMouseSample(time: t, normalizedX: CGFloat(nx), normalizedY: CGFloat(ny), isInsideCapture: true))
+    clickEvents.append(
+      RecordedClickEvent(
+        time: t,
+        normalizedX: nx,
+        normalizedY: ny,
+        button: button,
+        clickCount: max(1, clickCount),
+        label: label,
+        targetRect: targetRect
+      )
+    )
+  }
+
+  func injectKeystroke(display: String, key: String? = nil, modifiers: [String]? = nil) {
+    guard let t = currentTelemetryTime() else { return }
+    let trimmed = display.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+    keystrokeEvents.append(
+      RecordedKeystrokeEvent(
+        time: t,
+        display: trimmed,
+        key: key,
+        modifiers: modifiers?.isEmpty == false ? modifiers : nil
+      )
+    )
+  }
+
+  func injectFocus(rect: RecordedNormalizedRect, label: String? = nil, zoomLevel: Double? = nil) {
+    guard let t = currentTelemetryTime() else { return }
+    focusEvents.append(RecordedFocusEvent(time: t, rect: rect, label: label, zoomLevel: zoomLevel))
+  }
+
+  func collectRecordingMetadata() -> RecordingMetadata? {
+    guard !mouseSamples.isEmpty || !clickEvents.isEmpty || !keystrokeEvents.isEmpty || !focusEvents.isEmpty else {
+      return nil
+    }
+    let scale = min(max(options.deviceScaleFactor, 1.0), 2.0)
+    return RecordingMetadata(
+      coordinateSpace: .topLeftNormalized,
+      captureSize: CGSize(
+        width: Double(options.width) * scale,
+        height: Double(options.height) * scale
+      ),
+      samplesPerSecond: 30,
+      mouseSamples: mouseSamples,
+      clickEvents: clickEvents.isEmpty ? nil : clickEvents,
+      keystrokeEvents: keystrokeEvents.isEmpty ? nil : keystrokeEvents,
+      focusEvents: focusEvents.isEmpty ? nil : focusEvents,
+      inputSourceMode: .synthetic
+    )
+  }
+
+  private func currentTelemetryTime() -> Double? {
+    guard let clock, !clock.isPaused else { return nil }
+    return clock.position(at: Date()).t
+  }
+
+  private func handleTelemetryBinding(_ payloadString: String) {
+    guard let data = payloadString.data(using: .utf8),
+          let payload = try? JSONDecoder().decode(JSONValue.self, from: data),
+          let type = payload["type"]?.stringValue
+    else {
+      return
+    }
+    switch type {
+    case "click":
+      guard let x = payload["x"]?.doubleValue, let y = payload["y"]?.doubleValue else { return }
+      let button = payload["button"]?.stringValue ?? "left"
+      let clickCount = payload["clickCount"]?.intValue ?? 1
+      let label = payload["label"]?.stringValue
+      let targetRect: RecordedNormalizedRect?
+      if let rectObj = payload["rect"],
+         let rx = rectObj["x"]?.doubleValue,
+         let ry = rectObj["y"]?.doubleValue,
+         let rw = rectObj["width"]?.doubleValue,
+         let rh = rectObj["height"]?.doubleValue {
+        targetRect = RecordedNormalizedRect(x: rx, y: ry, width: rw, height: rh)
+      } else {
+        targetRect = nil
+      }
+      injectClick(
+        normalizedPoint: CGPoint(x: x, y: y),
+        button: button,
+        clickCount: clickCount,
+        label: label,
+        targetRect: targetRect
+      )
+    case "keystroke":
+      guard let display = payload["display"]?.stringValue else { return }
+      let key = payload["key"]?.stringValue
+      let modifiers = payload["modifiers"]?.arrayValue?.compactMap(\.stringValue)
+      injectKeystroke(display: display, key: key, modifiers: modifiers)
+    default:
+      break
+    }
   }
 
   func setPaused(_ paused: Bool, at date: Date) async {
@@ -174,7 +394,7 @@ actor BrowserReproCapture {
     // Capture the settled last paint as well: Chromium may coalesce the very last
     // invalidation of an animation. This is a single final snapshot, never polling.
     if !wasPaused, let connection,
-      let snapshot = try? await connection.call("Page.captureScreenshot", ["format": .string("jpeg"), "quality": .number(80)], timeout: 3),
+      let snapshot = try? await connection.call("Page.captureScreenshot", ["format": .string("jpeg"), "quality": .number(Double(clampedJPEGQuality))], timeout: 3),
       let raw = snapshot["data"]?.stringValue, let data = Data(base64Encoded: raw) {
       try? await video.appendFinal(jpeg: data, at: clock?.duration ?? 0)
     }
@@ -215,6 +435,11 @@ actor BrowserReproCapture {
     }
     guard clock != nil, !stopped else { return }
     switch method {
+    case "Runtime.bindingCalled":
+      if params["name"]?.stringValue == Self.telemetryBindingName,
+         let payload = params["payload"]?.stringValue {
+        handleTelemetryBinding(payload)
+      }
     case "Runtime.consoleAPICalled":
       let type = params["type"]?.stringValue ?? "log"
       let text = (params["args"]?.arrayValue ?? []).map { argument in

@@ -29,11 +29,17 @@ final class MouseClickHighlightService {
   /// Called on mouse-down with screen-space position
   var onMouseDown: ((NSPoint) -> Void)?
 
+  /// Called on mouse-down with screen-space position, button ("left"/"right"/"other"), and click count
+  var onClickEvent: ((NSPoint, String, Int) -> Void)?
+
   /// Called on mouse-up
   var onMouseUp: (() -> Void)?
 
   /// Called while mouse is held and dragged, with updated screen-space position
   var onMouseDragged: ((NSPoint) -> Void)?
+
+  // No actor-bound cleanup: avoid the Swift 6.2 main-actor deinit back-deployment shim.
+  nonisolated deinit {}
 
   func start(recordingRect: CGRect) {
     guard !isRunning else { return }
@@ -113,6 +119,7 @@ final class MouseClickHighlightService {
     localDragMonitor = nil
 
     onMouseDown = nil
+    onClickEvent = nil
     onMouseUp = nil
     onMouseDragged = nil
   }
@@ -126,6 +133,16 @@ final class MouseClickHighlightService {
     guard recordingRect.contains(location) else { return }
     isMouseDown = true
     onMouseDown?(location)
+    let button: String
+    switch event.type {
+    case .leftMouseDown:
+      button = "left"
+    case .rightMouseDown:
+      button = "right"
+    default:
+      button = "other"
+    }
+    onClickEvent?(location, button, max(1, event.clickCount))
   }
 
   private func handleMouseUp() {

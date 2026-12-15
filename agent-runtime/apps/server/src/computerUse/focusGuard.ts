@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off globalTimers:off -- Runs in the isolated native worker, before an Effect runtime exists.
+// oxlint-disable effecttsgo/node-builtin-import effecttsgo/global-timers -- Runs in the isolated native worker, before an Effect runtime exists.
 import * as NodeTimersPromises from "node:timers/promises";
 import type { FrontProcess } from "./macNative.ts";
 import type { WorkerRequest } from "./protocol.ts";
@@ -236,8 +236,13 @@ export function makeFocusGuard(desktop: FocusDesktop) {
       target = pid;
       check();
     },
-    /** Called when a request ends. */
-    finish() {
+    /**
+     * Called when a request ends. Pass `{ intermediate: true }` on intermediate
+     * batch steps so a target that did not self-activate avoids redundant full
+     * window-stack scans (`CGWindowListCopyWindowInfo`); final steps and session
+     * close still run the full `uncover` check.
+     */
+    finish(options?: { readonly intermediate?: boolean | undefined }) {
       const checked = check();
       if (
         !checked ||
@@ -247,6 +252,7 @@ export function makeFocusGuard(desktop: FocusDesktop) {
         restores >= MAX_RESTORES
       )
         return;
+      if (options?.intermediate && !checked.restored) return;
       guarded(() => uncover(checked.front, checked.stack, checked.restored));
     },
     /** Keeps watching for `ms` before the request ends, for apps that come forward late. */

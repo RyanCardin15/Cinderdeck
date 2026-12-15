@@ -6,9 +6,10 @@
 //
 
 import AVFoundation
+import CoreGraphics
 import Foundation
 
-enum VideoEditorExportLayout {
+nonisolated enum VideoEditorExportLayout {
   private static let minimumEvenDimension = 2
 
   static func evenSize(_ size: CGSize) -> CGSize {
@@ -95,7 +96,7 @@ enum VideoEditorExportLayout {
 
 // MARK: - Export Quality
 
-enum ExportQuality: String, CaseIterable, Identifiable {
+nonisolated enum ExportQuality: String, CaseIterable, Identifiable, Codable, Sendable {
   case low = "Low"
   case medium = "Medium"
   case high = "High"
@@ -112,22 +113,69 @@ enum ExportQuality: String, CaseIterable, Identifiable {
     }
   }
 
-  /// Maps to AVAssetExportSession preset
+  /// Target bits-per-pixel-per-frame used for explicit VideoToolbox bitrate calculations.
+  var bitsPerPixelPerFrame: Double {
+    switch self {
+    case .low: 0.08
+    case .medium: 0.13
+    case .high: 0.20
+    }
+  }
+
+  /// Maps to distinct AVAssetExportSession presets so Low, Medium, and High produce genuinely
+  /// distinct output quality and file sizes.
   var exportPreset: String {
     switch self {
-    case .low: AVAssetExportPresetMediumQuality
-    case .medium: AVAssetExportPresetHighestQuality
+    case .low: AVAssetExportPresetLowQuality
+    case .medium: AVAssetExportPresetMediumQuality
     case .high: AVAssetExportPresetHighestQuality
     }
   }
 
-  /// Bitrate multiplier for file size estimation
+  /// Bitrate multiplier for file size estimation (normalized against High).
   var bitrateMultiplier: Float {
     switch self {
-    case .low: 0.3
-    case .medium: 0.6
+    case .low: 0.40
+    case .medium: 0.65
     case .high: 1.0
     }
+  }
+
+  /// Compute target average video bitrate (bits/sec) from resolution, frame rate, and codec.
+  func targetVideoBitrate(
+    width: Int,
+    height: Int,
+    fps: Double,
+    codec: AVVideoCodecType = .h264
+  ) -> Int {
+    let clampedWidth = Double(max(width, 2))
+    let clampedHeight = Double(max(height, 2))
+    let clampedFPS = max(fps, 1.0)
+    let codecEfficiency: Double = (codec == .hevc) ? 0.72 : 1.0
+    let rawBitrate = clampedWidth * clampedHeight * clampedFPS * bitsPerPixelPerFrame * codecEfficiency
+    let clampedBitrate = min(max(rawBitrate, 500_000), 60_000_000)
+    return Int(clampedBitrate.rounded())
+  }
+
+  /// Hardware-accelerated VideoToolbox compression settings for AVAssetWriter.
+  func videoCompressionProperties(
+    width: Int,
+    height: Int,
+    fps: Double,
+    codec: AVVideoCodecType = .h264
+  ) -> [String: Any] {
+    let bitrate = targetVideoBitrate(width: width, height: height, fps: fps, codec: codec)
+    let keyframeInterval = max(Int((max(fps, 1.0) * 2.0).rounded()), 30)
+    var properties: [String: Any] = [
+      AVVideoAverageBitRateKey: bitrate,
+      AVVideoMaxKeyFrameIntervalKey: keyframeInterval,
+      AVVideoExpectedSourceFrameRateKey: max(Int(fps.rounded()), 1),
+      AVVideoAllowFrameReorderingKey: false,
+    ]
+    if codec == .h264 {
+      properties[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel
+    }
+    return properties
   }
 }
 

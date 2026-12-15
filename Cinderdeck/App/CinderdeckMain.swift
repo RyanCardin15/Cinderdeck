@@ -6,6 +6,9 @@ import SwiftUI
 @main
 enum CinderdeckMain {
   static func main() {
+    if let exitCode = CinderdeckCLI.runIfRequested(CommandLine.arguments) {
+      exit(exitCode)
+    }
     do {
       #if DEBUG
       try CinderdeckMigration.repairIdentity()

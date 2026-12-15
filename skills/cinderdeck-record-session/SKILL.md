@@ -1,167 +1,144 @@
 ---
 name: cinderdeck-record-session
-description: Record a screen, app window, or headless Chromium session on macOS with Cinderdeck, with video and synchronized logs. Use for recorded bug repros, browser flows, or end-to-end test evidence. Supports launching a headless browser, attaching over CDP, and recording Playwright tasks.
+description: Record a macOS app window, display, region, or headless Chromium session with Cinderdeck, drive UI walkthroughs with Computer Use, render studio promo videos and GIFs, and capture bug repros with synchronized logs and single-call visual QA.
 ---
 
 # Record a session with Cinderdeck
 
-Cinderdeck records a screen, window, or headless Chromium page and saves a log next to the video. The log holds everything the chosen workspaces' services and tasks printed, plus any lines you add, such as the browser console. Every line is stamped with its **video time**. You drive the app and mark each action. Then you read the verdict, look at frames, and hand the user a bundle.
+Cinderdeck captures hardware-accelerated macOS video (window, display, region, or headless/CDP Chromium), syncs timeline markers, logs, and Computer Use interaction telemetry into `RecordingMetadata` v6, inspects recordings via single-call contact sheets, and renders studio-grade promo videos and GIFs on Metal + VideoToolbox.
 
-**Headless recording:** after preflight and choosing workspace logs, follow the [headless agent workflow](references/headless.md). It covers the short CLI/MCP path, bounded readiness waits, efficient screenshots, and failure recovery. Skip window discovery and screen-permission steps. For a repeatable Playwright task, use the [existing-page recipe](references/browser-recipes.md#headless-playwright-task-with-video-and-synchronized-logs).
+- **In-app agents:** discover the 5 `cinderdeck_*` MCP tools and `computer_*` tools via `tool_search` (`"cinderdeck"` or `"computer"`).
+- **Shell / external agents:** use the native `cinderdeck` CLI (`cinderdeck status`, `cinderdeck windows`, `cinderdeck capture`, `cinderdeck repro ...`, `cinderdeck promo ...`).
+- **End-to-end recipes:** see [promo & walkthrough workflows](references/promo-workflows.md) for copy-pasteable native app promo, fast bug-repro, and headless Retina browser recipes.
+- **Reviewing finished recordings:** use the `cinderdeck-review-recording` skill.
 
-Use the `cinderdeck` CLI. It works the same in Claude Code, Codex, Cursor, and any shell. If the `cinderdeck` MCP server is connected, the tools map one to one:
+## Fast path: 4-step studio promo & app walkthrough
 
-| CLI | MCP |
-| --- | --- |
-| `repro status` | `repro_status` |
-| `workspace list` | `list_workspaces` |
-| `repro windows` | `list_repro_windows` |
-| `repro start` (including `--headless` / `--cdp`) | `start_repro_recording` |
-| `repro browser` | `repro_browser` |
-| `repro pause` / `resume` | `pause_repro_recording` / `resume_repro_recording` |
-| `repro mark` | `mark_repro` |
-| `repro append` | `add_repro_logs` |
-| `repro stop` / `cancel` | `stop_repro_recording` / `cancel_repro_recording` |
-| `repro run <ws> <task> --wait` | `start_repro_recording` with `workspace` + `task` (or `workflow`), then `wait_for_repro` |
-| `repro frame` / `logs` / `export` | `repro_frame` / `repro_logs` / `export_repro` |
-| `workspace task <ws> <task> --wait` | `run_workspace_task`, then `wait_for_workspace_run` |
+1. **Discover & stage:** call `computer_status({ includeWindows: true })` (`<2ms`) to get the target `windowId`, take a fast `computer_snapshot({ app, includeImage: true, imageFormat: "jpeg" })`, and frame the window cleanly with `computer_action` `stage` (`1280×720` or `1440×900`, `center: true`).
+2. **Start recording:** call `cinderdeck_record_start({ preset: "promo", windowId, title })` — captures at 60 fps HEVC with `waitForFirstFrame: true`, hides floating controls, and enables `autoSyncComputerUse: true` so every click, drag, keystroke, and pointer path lands in `RecordingMetadata` v6.
+3. **Choreograph & stop:** drive the flow with `computer_action({ snapshotId, cursorMode: "cinematic", snapshot: "none", steps: [...] })` using `wait_for`, `typingDelayMs`, `smooth: true` scrolls, and dynamic `{ name, role }` targets; drop beats with `cinderdeck_record_control({ action: "mark", ... })`, then call `cinderdeck_record_control({ action: "stop" })`.
+4. **Render & visually QA:** call `cinderdeck_promo_render({ recordingId, preset: "studio", includeContactSheet: true })` (or `"social_vertical"`, `"gif_demo"`, `"minimal"`) and verify the single inline 4×3 contact sheet before delivering.
 
-Every command prints JSON unless noted. To investigate a recording afterwards, including one the user made, use the `cinderdeck-review-recording` skill.
+See [references/promo-workflows.md](references/promo-workflows.md) for full copy-pasteable tool calls, CLI commands, and custom render specs.
 
-## 0. Preflight (every time)
+## Tool & CLI reference
 
-```bash
-cinderdeck repro status        # must show "recording": false. Only one recording at a time
-cinderdeck workspace list      # only if you need to discover workspace ids (MCP list_workspaces)
-```
+| Task | In-App MCP Tool | Native `cinderdeck` CLI |
+| --- | --- | --- |
+| Status, permissions, windows, silent screenshots | `cinderdeck_capture` (`mode: "status" \| "windows" \| "screenshot"`) | `cinderdeck status`, `cinderdeck windows [query]`, `cinderdeck capture ...` |
+| Fast `<2ms` window list + Computer Use permissions | `computer_status({ includeWindows: true })` | `cinderdeck windows [query]` |
+| Start recording (window / display / area / headless / CDP) | `cinderdeck_record_start` (`preset: "promo" \| "repro" \| "fast"`) | `cinderdeck repro start ...` |
+| Control, mark, append logs, list, summary, logs, export, open | `cinderdeck_record_control` (`action: "status" \| "mark" \| "append_logs" \| "pause" \| "resume" \| "stop" \| "cancel" \| "list" \| "summary" \| "logs" \| "export" \| "open"`) | `cinderdeck repro status\|mark\|append\|pause\|resume\|stop\|cancel\|list\|show\|logs\|export\|open` |
+| Visual QA (4×3 contact sheet or specific frames) | `cinderdeck_record_inspect` (`mode: "contact_sheet" \| "frames"`) | `cinderdeck repro contact-sheet`, `cinderdeck repro frame`, `cinderdeck promo qa` |
+| Studio promo MP4 / vertical social / streaming GIF | `cinderdeck_promo_render` (`preset: "studio" \| "minimal" \| "social_vertical" \| "gif_demo"`) | `cinderdeck promo render --spec <json> \| --source <mp4> --out <mp4> ...` |
 
-- `cinderdeck: command not found`: the app or its CLI link is missing. Ask the user to install Cinderdeck.
-- `Could not list windows` or `needs Screen Recording permission`: tell the user to grant **Cinderdeck** access in System Settings → Privacy & Security → Screen & System Audio Recording, then relaunch Cinderdeck. You cannot grant this yourself. Do not retry in a loop.
-- `busy`: someone else is recording. Do not cancel their recording. Wait, or ask the user.
-- `repro status` also shows which workspaces the user's own toolbar recordings capture. That setting is theirs: change it (`repro scope`, MCP `repro_recording_scope`) only when they ask. It does not affect your recordings.
-- `Unknown command "windows"` or `Unknown option --window-id`: the installed Cinderdeck is older than this skill. Fall back to `--window "<title>"` and to putting console output in mark `--detail`.
+CLI commands print JSON unless noted. `cinderdeck promo render` and `cinderdeck promo qa` also work standalone without the GUI running.
 
-## 1. Choose the capture target
+## Recording presets (`cinderdeck_record_start`)
+
+| Preset | Video settings | Defaults | Best for |
+| --- | --- | --- | --- |
+| `promo` | 60 fps, `high`, `hevc` | `inputSourceMode: "synthetic"`, `showControlsPanel: false`, `waitForFirstFrame: true`, `autoSyncComputerUse: true`, headless `deviceScaleFactor: 2` | Product demos, app walkthroughs, studio promo renders |
+| `repro` | 30 fps, `medium`, `h264` | `showControlsPanel: false`, `waitForFirstFrame: true` | Bug repros, UI verification, synced log evidence |
+| `fast` | 30 fps, `low`, `h264` | `fastStart: false`, `waitForFirstFrame: true` | Rapid automated checks and tight iteration loops |
+
+## 0. Preflight
+
+Check recording state and permissions once before starting:
+
+- **MCP:** `cinderdeck_record_control({ action: "status" })` and `computer_status({ includeWindows: true })` (or `cinderdeck_capture({ mode: "status" })`).
+- **CLI:**
+  ```bash
+  cinderdeck status
+  cinderdeck repro status        # must show idle / not recording (only one recording at a time)
+  ```
+
+Handle blockers immediately:
+- `cinderdeck: command not found`: ask the user to install Cinderdeck or enable its CLI link.
+- Missing **Screen Recording** or **Accessibility** permission: tell the user which permission to grant in System Settings → Privacy & Security, then relaunch Cinderdeck. Never alter system settings or retry in a loop. (Headless Chromium recording does not require Screen Recording permission.)
+- `busy`: another recording is already running. Never cancel someone else's recording — wait or ask the user.
+
+## 1. Choose & stage the capture target
 
 | Situation | Target |
 | --- | --- |
-| A browser or app window that is already open | that window, by id |
-| You need a clean browser window | open a new one (see the [browser recipes](references/browser-recipes.md)), wait until it loads, then record it by id |
-| Playwright MCP, Puppeteer, or a Playwright script, run **headed** | the automation window, by id (app is often `Chromium` or `Google Chrome for Testing`) |
-| Claude in Chrome, or the user's own Chrome | the window of the tab you drive, by id |
-| Several apps or windows, or a window that will appear after recording starts | a display: `--display main` (default) or `--display 2` |
-| A workspace task or workflow that launches the browser itself | `cinderdeck repro run …` (step 6) |
-| A new **headless Chromium** browser | `--headless <url>`; use the [headless agent workflow](references/headless.md) |
-| An existing headless Chromium browser controlled by Playwright/Puppeteer | `--cdp <http-endpoint>` and `--page-id` when several tabs exist |
+| A running macOS app or browser window | `windowId` from `computer_status({ includeWindows: true })` or `cinderdeck_capture({ mode: "windows" })` (`cinderdeck repro windows [query]`) |
+| Multiple windows, cross-app flows, or a window that opens later | `display: "main"` (or display index) or `rect: { x, y, width, height }` |
+| A silent still screenshot (no video needed) | `cinderdeck_capture({ mode: "screenshot", target: "window" \| "display" \| "area" \| "active_window", format: "jpeg" })` |
+| A clean headless Chromium page (no screen permission needed) | `headlessUrl: "http://localhost:3000"` (`cinderdeck repro start --headless <url>`); pair with `preset: "promo"` for Retina `deviceScaleFactor: 2` |
+| An existing Playwright / Puppeteer Chromium instance | `cdpEndpoint: "http://127.0.0.1:9222"` + `pageId` (`cinderdeck repro start --cdp ... --page-id ...`) |
 
-**Record windows by id:**
+**Window capture rules:**
+- **Never steal user focus.** `cinderdeck_capture`, `cinderdeck_record_*`, and `computer_*` operate in the background. Do not activate or foreground windows unless the user explicitly asks.
+- **Stage before recording.** Use `computer_action` `stage` (`width: 1280, height: 720, center: true` or `1440×900`) before `cinderdeck_record_start`. The recording follows window moves and keeps the starting dimensions.
+- Window capture includes the target app's menus, popovers, dropdowns, and sheets while excluding overlapping windows of other apps and Cinderdeck's own windows.
+- Window IDs change when a window closes and reopens; re-list windows after reopening. Prefer `windowId` over fuzzy `window` title matching.
 
-```bash
-cinderdeck repro windows localhost        # filters by app or title text; order 0 is frontmost
-# → {"windows":[{"id":4312,"app":"Google Chrome","title":"Checkout – localhost:3000","order":0,"display":1,…}]}
-cinderdeck repro start --window-id 4312 --title "Checkout with saved card" --max 180
-```
+## 2. Record, drive, and mark
 
-- The recording **follows the window** if it moves or resizes. The video keeps the size from the start, and a resized window is scaled to fit it.
-- The recording includes the window's **app**: its menus, `<select>` dropdowns, autofill popups, and sheets. Windows of other apps that pass over it are left out.
-- The window must be **visible on the current Space**, not minimized. Cinderdeck's own windows never appear.
-- Window ids change when a window is closed and reopened. List the windows again after you open or close a window.
-- `--window "<text>"` also works. It matches the exact app name, then the exact title, then text contained in either. It takes the frontmost match, so `--window Chrome` can pick the wrong window. Prefer `--window-id`.
+- Always set `title` and a task-appropriate `maxSeconds` (default `300`, max `3600`).
+- All presets enable `waitForFirstFrame: true`, so `cinderdeck_record_start` returns only after the first video frame is written — no blind startup sleep needed.
+- **Pair with `computer_*` cleanly:**
+  - Use `imageFormat: "jpeg"` on `computer_snapshot` (3–5× faster encode, 5–10× smaller payloads).
+  - Use `cursorMode: "cinematic"` for promo recordings (clean cursor with smooth 180–420 ms glides, no agent name pill or highlight box), and `"instant"` or `"hidden"` (0 ms overhead) for fast bug repros.
+  - Set `snapshot: "none"` on mid-recording `computer_action` batches to skip the closing AX walk (50–90% faster choreography).
+  - Use `wait_for` (`name`, `role`, `text`, `disappear`, `timeoutMs`) instead of fixed sleeps, `typingDelayMs` on `type` for natural demo typing, `smooth: true` on `scroll` for 60 Hz ease-out motion, and `{ name, role }` targets to re-resolve newly opened dialogs/popovers within a single batch.
+  - With `preset: "promo"` (`autoSyncComputerUse: true`), pointer motion, clicks, drags, keystrokes, and window staging are synced automatically into `RecordingMetadata` v6 to drive auto-zoom, click ripples, and keystroke HUDs during promo rendering.
+- **Mark *before* each action**, and record check outcomes with pass/fail + observations:
+  ```bash
+  cinderdeck repro mark "Click 'Pay'"
+  # ...perform action and wait for settled state...
+  cinderdeck repro mark "Order confirmation visible" --pass
+  cinderdeck repro mark "Total shows \$42.00" --fail --detail "Shows \$0.00"
+  ```
+  Over MCP: `cinderdeck_record_control({ action: "mark", label: "...", kind: "pass" | "fail" | "note", detail: "..." })`. Any `fail` mark sets the recording verdict to **failed**.
 
-## 2. Choose the logs (workspace scope)
+## 3. Sync logs on the timeline
 
-| User wants | Flag (CLI) | MCP |
-| --- | --- | --- |
-| One workspace | `--workspace shop` | `workspace: "shop"` |
-| Several workspaces | `--workspace shop,billing` (or repeat `--workspace`) | `workspaces: ["shop", "billing"]` |
-| Everything running (default) | nothing | nothing |
-| **No workspace logs** | `--no-logs` | `logs: false` |
+- **Headless / CDP recordings** capture browser console messages, uncaught exceptions, failed requests, and HTTP 4xx/5xx automatically — do not append duplicates.
+- **Screen / window recordings** can attach browser, network, or process logs live:
+  - MCP: `cinderdeck_record_control({ action: "append_logs", lines: [...], source: "browser" | "network" | "app", level: "info" | "warning" | "error" })`
+  - CLI:
+    ```bash
+    cinderdeck repro append "Uncaught TypeError: price is undefined (cart.js:42)" --source browser
+    cinderdeck repro append "POST /api/pay 500" --source network --level error
+    some-command | cinderdeck repro append --source app
+    ```
+- Append right after observing new errors so timestamps stay tight to the action, and flush once more right before stopping.
 
-With `--no-logs`, workspace output is not recorded, but your marks and `repro append` lines still are. Headless/CDP capture also retains automatic browser logs. If the user said "no workspace" or "just the video", use it and describe the retained evidence accurately.
+## 4. Stop, visually QA in one call, and render or export
 
-**Recording a session using a Git worktree:** choose the workspace whose services supply the logs, such as `--workspace shop`; add any other workspace whose API or database the flow uses. Sessions and worktrees are not separate log scopes and do not automatically allocate service ports. Read `workspace_details` for configured service URLs. If you start a preview in the worktree yourself, use its actual URL and capture window/page, and append its output with `repro append` when Cinderdeck does not manage it.
+Stop **before** closing the recorded window or browser:
 
-## 3. Record, and mark every action
-
-```bash
-cinderdeck repro start --window-id 4312 --workspace shop --title "Checkout with saved card" \
-  --max 180 --note "Steps: open cart, pay with saved card"
-```
-
-- Always pass `--title` and a `--max` sized to the task. The default is 300 s and the limit is 3600 s. Recording stops by itself at the limit.
-- The user sees floating controls with Pause, Mark, and Stop, and can stop you at any time.
-- For screen/window recordings, leave about one second for the initial view before acting.
-- Headless `start` returns after its first video frame is written. Wait for the page state needed by the next action; no fixed startup sleep is required.
-
-**Mark *before* each action**, so the marker lands on the frame just before the change. Mark again after each check:
-
-```bash
-cinderdeck repro mark "Click 'Pay'"
-#   …perform the click with your browser tool…
-cinderdeck repro mark "Order confirmation visible" --pass
-cinderdeck repro mark "Total shows \$42.00" --fail --detail "Shows \$0.00"
-```
-
-- A plain mark is one step or action. Use `--pass` or `--fail` for a check. Any `--fail` makes the verdict **Failed**.
-- Use one mark per user-visible action: navigate, click, type, submit, wait. Keep labels short and imperative. Put what you observed in `--detail`.
-- Wait for network activity to settle, or for the element to appear, before you mark the result, so the frame shows the outcome.
-
-## 4. Put browser output on the timeline
-
-Cinderdeck captures workspace output by itself. **Headless/CDP recordings also capture console messages, uncaught exceptions, failed requests, and HTTP 4xx/5xx automatically. Do not append those again.** Screen/window recordings need browser output added explicitly:
-
-```bash
-cinderdeck repro append "Uncaught TypeError: price is undefined (cart.js:42)" --source browser
-cinderdeck repro append "POST /api/pay 500" --source network --level error
-some-command | cinderdeck repro append --source app      # streams each line until input ends
-```
-
-- After each important action, read the console and failed requests with your browser tool. Examples: Playwright MCP `browser_console_messages` and `browser_network_requests`; Claude in Chrome `read_console_messages` and `read_network_requests`. Then append what's new. Use `--source browser` for console output and `--source network` for requests.
-- The level is detected from the text: `Error`, `TypeError`, and HTTP 5xx lines become errors, and HTTP 4xx lines become warnings. Errors count toward the verdict. Pass `--level` to override the detected level.
-- Lines are stamped when they arrive. Append right after reading them, so they stay close to the action that caused them.
-- MCP: `add_repro_logs` with `lines: [...]` or `text`, plus `source` and `level`.
-- Read the console one last time and append it **before** you stop. A call that races the stop, or comes up to 2 minutes after it, still lands in that recording's log (the result says `"late": true`), but lines without a time are then placed at the end of the video. After that, pass `--repro <id>` (MCP `repro`).
-
-## 5. Stop, inspect, and deliver
-
-```bash
-cinderdeck repro stop                 # verdict: clean | errors | failed; exits 1 when failed; status "failed" + detail if no video was saved
-cinderdeck repro frame --first-error --out /tmp/first-error.jpg
-cinderdeck repro frame --at "marker:Total shows,end"       # up to 6 moments, comma-separated
-cinderdeck repro logs --around first_error --span 5 --level warning
-cinderdeck repro dump --path          # the plain-text .log: every line stamped [video time  clock time]
-cinderdeck repro export --zip         # ~/Downloads/Cinderdeck Repros/<title>-<date>.zip
-```
-
-- Stop **before** you close the browser or window you recorded. A browser disconnect saves available evidence with a failed recording check. A closed screen-captured window produces a `Screen capture stopped` mark and holds its last frame.
-- **Look at the frames before claiming success.** `repro frame` returns images (MCP) or writes files (CLI `--out`). Check that the video shows what your marks claim.
-- Time formats: seconds, `mm:ss.sss`, `first_error`, `last_error`, `start`, `end`, and `marker:<label prefix>`.
-- Report to the user: verdict, headline, the export path, the `logFile` path, and the video timestamps of any failure.
-- `cinderdeck repro cancel` discards a recording you started, for example after a mistake. It never touches a recording the user started.
-- `cinderdeck repro open` opens the recording in Cinderdeck's editor with the logs synced to the playhead. Use it only when the user asks to see it.
-
-## 6. The best result: a scripted browser run as a workspace task
-
-For a fully repeatable session, run the browser script as a workspace task. Actions, browser console, network errors, and server logs then land on one timeline. Cinderdeck captures the script's stdout, turns each workflow step into a marker, and stops about 1.5 s after the run ends:
-
-```bash
-cinderdeck repro run shop browser-session --wait            # a task
-cinderdeck repro run shop e2e --workflow --wait             # a workflow (start:web → task:browser-session)
-```
-
-- To also capture another workspace's output, such as the API the browser calls, add `--workspace api` (MCP: `workspaces: ["api"]`). The run's own workspace is always captured.
-- With `--headless about:blank`, `repro run` launches a browser before the task, supplies `CINDERDECK_BROWSER_ENDPOINT`, `CINDERDECK_BROWSER_PAGE_ID`, and `CINDERDECK_REPRO` to its task steps, and records that page. The task must connect to that endpoint and use the existing page (see the browser recipes). Services are not given these transient variables.
-- Without browser options, `repro run` records a **display**. The task opens the browser after recording has started, so leave out `--window` and `--window-id`. Use `--display N` for a display other than the main one.
-- For display capture, the script must run the browser **headed** and print browser events to stdout. See the [Playwright script and task](references/browser-recipes.md#scripted-run-with-console-and-network-logs).
-- If the task does not exist yet, ask the user before adding it to their workspace. With the MCP server, use `save_workspace_task` and `save_workspace_workflow`: they validate the definition and start nothing.
-- Exit status 1 means a service crashed, a check failed, or the run failed.
+- **Stop:** `cinderdeck_record_control({ action: "stop" })` / `cinderdeck repro stop` — returns `recordingId`, video path, `logFile`, metadata path, verdict, and marker/error times.
+- **Single-call visual QA (always inspect before claiming success):**
+  - MCP: `cinderdeck_record_inspect({ recordingId, mode: "contact_sheet" })` returns a 4×3 timestamped JPEG grid with burned-in marker badges in ONE image read. Drill into full-res frames only when needed: `cinderdeck_record_inspect({ recordingId, mode: "frames", moments: ["first_error", "end"] })` (or `timestamps: [4.2, 11.8]`).
+  - CLI:
+    ```bash
+    cinderdeck repro contact-sheet <id> --out /tmp/qa.jpg
+    cinderdeck repro frame <id> --at "marker:Total shows,first_error,end"
+    cinderdeck repro logs <id> --around first_error --span 5 --level warning
+    ```
+- **Render studio promo, vertical cut, or GIF:**
+  - MCP: `cinderdeck_promo_render({ recordingId, preset: "studio" | "minimal" | "social_vertical" | "gif_demo", includeContactSheet: true })` automatically loads the recording and its v6 `RecordingMetadata` and returns the output file path plus an inline QA contact sheet.
+  - CLI:
+    ```bash
+    cinderdeck promo render --source /path/to/recording.mp4 --out /tmp/promo.mp4 \
+      --gif /tmp/demo.gif --contact-sheet /tmp/promo-qa.jpg
+    cinderdeck promo qa --video /tmp/promo.mp4 --out /tmp/promo-qa.jpg --columns 4 --rows 3
+    ```
+- **Share / cleanup:**
+  - Export bundle: `cinderdeck_record_control({ action: "export", recordingId, zip: true })` / `cinderdeck repro export <id> --zip`.
+  - Discard your own failed attempt: `cinderdeck_record_control({ action: "cancel" })` / `cinderdeck repro cancel` (never cancels a user-started recording).
+  - Open in Cinderdeck's editor only when the user asks: `cinderdeck_record_control({ action: "open", recordingId })` / `cinderdeck repro open <id>`.
+- **Report to the user:** verdict or render summary, output file paths (MP4 / GIF / export zip / `logFile`), and video timestamps of any issues.
 
 ## Checklist
 
-- [ ] `repro status` is idle, and the chosen capture backend's prerequisites are available
-- [ ] The target window is visible and selected by id, or the browser endpoint and recorded page id are confirmed
-- [ ] Workspace logs match the request: `--workspace`, the default, or `--no-logs`; separately started worktree preview output is appended when needed
-- [ ] `--title` and `--max` are set
-- [ ] A mark before every action, and `--pass` or `--fail` after every check
-- [ ] Browser console and network errors captured automatically (headless/CDP), or appended for screen/window recordings
-- [ ] Stopped, frames reviewed, and the verdict, export path, and log path reported
+- [ ] Preflight clean: recorder is idle and required permissions (or headless Chromium) are ready
+- [ ] Target selected by `windowId` (staged cleanly if demoing), `display`/`rect`, or `headlessUrl`/`cdpEndpoint` — without stealing user focus
+- [ ] Appropriate preset chosen (`promo`, `repro`, or `fast`), with `title` and `maxSeconds` set
+- [ ] Actions driven cleanly (`cursorMode: "cinematic"` + `snapshot: "none"` for promos; `"instant"`/`"hidden"` for fast repros; `wait_for` instead of blind sleeps)
+- [ ] Key beats marked before actions and checks marked pass/fail after settling
+- [ ] Relevant logs captured automatically (headless/CDP) or appended before stop
+- [ ] Stopped, verified via a contact sheet (and targeted frames if needed), rendered/exported, and paths + verdict reported

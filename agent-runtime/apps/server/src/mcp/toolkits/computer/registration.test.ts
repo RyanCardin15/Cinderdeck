@@ -6,18 +6,26 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
-import { McpSchema, McpServer } from "effect/ai";
+import { McpSchema, McpServer, Tool } from "effect/ai";
 import * as ComputerUse from "../../../computerUse/ComputerUse.ts";
 import * as Driver from "../../../computerUse/Driver.ts";
 import type { WorkerRequest } from "../../../computerUse/protocol.ts";
 import * as DesktopTelemetryReceiver from "../../../resourceTelemetry/DesktopTelemetryReceiver.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
+import { advertisedJsonSchema } from "../../advertisedJsonSchema.ts";
 import * as McpHttpServer from "../../McpHttpServer.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
+import * as McpToolExposure from "../../McpToolExposure.ts";
 import { liveThreadsLayer } from "../../McpToolAccess.testkit.ts";
 import * as ComputerHandlers from "./handlers.ts";
-import { ComputerContentToolkit } from "./tools.ts";
+import {
+  ComputerActionTool,
+  ComputerContentToolkit,
+  ComputerOpenTool,
+  ComputerSnapshotTool,
+  ComputerStatusTool,
+} from "./tools.ts";
 
 const invocation: McpInvocationContext.McpInvocationScope = {
   environmentId: EnvironmentId.make("computer-test"),
@@ -61,6 +69,23 @@ const layerComputerUse = (calls: WorkerRequest[], failingAction?: number) =>
               return { ok: false as const, code: "input_requires_foreground" as const };
             if (request.kind === "action" && request.action.kind === "move")
               return { ok: true as const, via: "pointer_event" as const };
+            if (request.kind === "permissions")
+              return {
+                ok: true as const,
+                permissions: { accessibility: true, screenRecording: true },
+                ...(request.includeWindows
+                  ? {
+                      windows: [
+                        {
+                          id: 7,
+                          app: "Calculator",
+                          title: "Calculator",
+                          bounds: { x: 0, y: 0, width: 300, height: 400 },
+                        },
+                      ],
+                    }
+                  : {}),
+              };
             return request.kind !== "snapshot"
               ? { ok: true as const }
               : {
@@ -69,28 +94,33 @@ const layerComputerUse = (calls: WorkerRequest[], failingAction?: number) =>
                     app: "Calculator",
                     pid: 42,
                     truncated: false,
-                    elements: ["7", "8", "9", "Multiply"].map((name, index) => ({
-                      ref: index + 1,
-                      role: "button",
-                      name,
-                      value: null,
-                      enabled: true,
-                      editable: false,
-                      actions: ["press"],
-                      path: [0, index],
-                      stableId: `private-id-${index}`,
-                      bounds: { x: index * 30, y: 0, width: 30, height: 30 },
-                      description: null,
-                      states: [],
-                      depth: 1,
-                    })),
+                    elements: request.imageOnly
+                      ? []
+                      : ["7", "8", "9", "Multiply"].map((name, index) => ({
+                          ref: index + 1,
+                          role: "button",
+                          name,
+                          value: null,
+                          enabled: true,
+                          editable: false,
+                          actions: ["press"],
+                          path: [0, index],
+                          stableId: `private-id-${index}`,
+                          bounds: { x: index * 30, y: 0, width: 30, height: 30 },
+                          description: null,
+                          states: [],
+                          depth: 1,
+                        })),
                     offscreen: 0,
                     frontmost: false,
                     ...(request.includeImage
                       ? {
                           image: {
                             data: png,
-                            mimeType: "image/png" as const,
+                            mimeType:
+                              request.imageFormat === "jpeg"
+                                ? ("image/jpeg" as const)
+                                : ("image/png" as const),
                             width: 1,
                             height: 1,
                             window: { id: 7, bounds: { x: 0, y: 0, width: 30, height: 30 } },
@@ -300,6 +330,103 @@ it.effect(
       const clicked = yield* act(hoveredFull, [{ ref: 1, action: "click" }]);
       expect(clicked).toContain("Completed 1 of 1 steps (accessibility)");
       expect(clicked).not.toContain("real pointer");
+    }).pipe(
+      Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
+      Effect.provideService(McpSchema.McpServerClient, client),
+      Effect.provide(layerTest(calls)),
+    );
+  },
+);
+
+it.effect(
+  "fits all 4 computer tools and their full JSON schemas inside MAX_PROXY_SCHEMA_BYTES (8000)",
+  () =>
+    Effect.gen(function* () {
+      const computerTools = [
+        ComputerStatusTool,
+        ComputerSnapshotTool,
+        ComputerActionTool,
+        ComputerOpenTool,
+      ].map((tool) => ({
+        name: tool.name,
+        description: Tool.getDescription(tool) ?? "",
+        inputSchema: advertisedJsonSchema(tool),
+      }));
+      const totalBytes = Buffer.byteLength(JSON.stringify({ tools: computerTools }), "utf8");
+      expect(totalBytes).toBeLessThanOrEqual(8_000);
+
+      const exposure = McpToolExposure.make(
+        () => computerTools,
+        () => Effect.void,
+      );
+      const found = yield* exposure.search("session-1", "computer", { mode: "deferred-proxy" });
+      expect(found.map((t) => t.name).toSorted()).toEqual([
+        "computer_action",
+        "computer_open",
+        "computer_snapshot",
+        "computer_status",
+      ]);
+      // None of the 4 tools had inputSchema stripped.
+      for (const tool of found) {
+        expect(tool.inputSchema).toBeDefined();
+      }
+    }),
+);
+
+it.effect(
+  "preserves image/jpeg mimeType, snapshot:'none', and computer_status includeWindows",
+  () => {
+    const calls: WorkerRequest[] = [];
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const status = yield* server.callTool({
+        name: "computer_status",
+        arguments: { includeWindows: true },
+      });
+      expect(status.isError).toBe(false);
+      const statusJson = JSON.parse((status.content[0] as { text: string }).text) as {
+        windows?: Array<{ id: number; app: string }>;
+      };
+      expect(statusJson.windows).toEqual([
+        {
+          id: 7,
+          app: "Calculator",
+          title: "Calculator",
+          bounds: { x: 0, y: 0, width: 300, height: 400 },
+        },
+      ]);
+
+      const shot = yield* server.callTool({
+        name: "computer_snapshot",
+        arguments: {
+          app: "Calculator",
+          includeImage: true,
+          imageFormat: "jpeg",
+          imageQuality: 0.8,
+        },
+      });
+      expect(shot.isError).toBe(false);
+      expect(shot.content[1]).toMatchObject({ type: "image", mimeType: "image/jpeg" });
+      const snapshotId = /snapshotId=([\w-]+)/.exec(
+        (shot.content[0] as { text: string }).text,
+      )![1]!;
+
+      const skipped = yield* server.callTool({
+        name: "computer_action",
+        arguments: {
+          snapshotId,
+          steps: [{ action: "click", ref: 1 }],
+          snapshot: "none",
+          includeImage: true,
+          imageFormat: "jpeg",
+          cursorMode: "hidden",
+        },
+      });
+      expect(skipped.isError).toBe(false);
+      expect((skipped.content[0] as { text: string }).text).toContain(
+        `snapshotId=${snapshotId} (snapshot skipped)`,
+      );
+      expect(skipped.content[1]).toMatchObject({ type: "image", mimeType: "image/jpeg" });
     }).pipe(
       Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
       Effect.provideService(McpSchema.McpServerClient, client),

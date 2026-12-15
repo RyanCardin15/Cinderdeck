@@ -2,8 +2,9 @@
 //  GIFResizer.swift
 //  Cinderdeck
 //
-//  Resizes animated GIF files using ImageIO
-//  Preserves frame delays, loop count, and animation metadata
+//  Resizes animated GIF files using ImageIO.
+//  Preserves frame delays, loop count, alpha transparency, and animation metadata
+//  while reusing a single CGContext buffer in O(1) RAM.
 //
 
 import CoreGraphics
@@ -14,31 +15,73 @@ import os.log
 
 private let logger = Logger(subsystem: "Cinderdeck", category: "GIFResizer")
 
-/// Resizes an animated GIF to target dimensions using ImageIO
-@MainActor
-final class GIFResizer {
+/// Resizes an animated GIF to target dimensions using ImageIO.
+nonisolated final class GIFResizer: Sendable {
 
-  /// Resize a GIF file to the specified dimensions
-  /// - Parameters:
-  ///   - sourceURL: URL of the source GIF
-  ///   - targetSize: Desired output dimensions
-  ///   - outputURL: URL for the resized GIF output
-  ///   - onProgress: Progress callback (0.0 - 1.0)
+  /// Async off-MainActor resize entrypoint. Acquires sandbox access on MainActor when needed
+  /// and runs the frame-resizing loop on a detached worker task.
+  static func resizeAsync(
+    sourceURL: URL,
+    targetSize: CGSize,
+    outputURL: URL,
+    onProgress: (@Sendable (Double) -> Void)? = nil
+  ) async throws {
+    let (sourceAccess, outputDirAccess) = await MainActor.run {
+      (
+        SandboxFileAccessManager.shared.beginAccessingURL(sourceURL),
+        SandboxFileAccessManager.shared.beginAccessingURL(outputURL.deletingLastPathComponent())
+      )
+    }
+    defer {
+      sourceAccess.stop()
+      outputDirAccess.stop()
+    }
+
+    try await Task.detached(priority: .userInitiated) {
+      try Self.resizeCore(
+        sourceURL: sourceURL,
+        targetSize: targetSize,
+        outputURL: outputURL,
+        onProgress: onProgress
+      )
+    }.value
+  }
+
+  /// Synchronous resize entrypoint kept source-compatible with `VideoEditorWindowController`.
+  /// Reuses a single CGContext buffer across all frames inside `autoreleasepool` and preserves
+  /// source alpha transparency.
   static func resize(
     sourceURL: URL,
     targetSize: CGSize,
     outputURL: URL,
     onProgress: @escaping (Double) -> Void
   ) throws {
-    let sourceAccess = SandboxFileAccessManager.shared.beginAccessingURL(sourceURL)
-    let outputDirAccess = SandboxFileAccessManager.shared.beginAccessingURL(
-      outputURL.deletingLastPathComponent())
+    let didAccessSource = sourceURL.startAccessingSecurityScopedResource()
+    let outputDirURL = outputURL.deletingLastPathComponent()
+    let didAccessOutputDir = outputDirURL.startAccessingSecurityScopedResource()
     defer {
-      sourceAccess.stop()
-      outputDirAccess.stop()
+      if didAccessSource {
+        sourceURL.stopAccessingSecurityScopedResource()
+      }
+      if didAccessOutputDir {
+        outputDirURL.stopAccessingSecurityScopedResource()
+      }
     }
 
-    // Create image source
+    try resizeCore(
+      sourceURL: sourceURL,
+      targetSize: targetSize,
+      outputURL: outputURL,
+      onProgress: onProgress
+    )
+  }
+
+  private static func resizeCore(
+    sourceURL: URL,
+    targetSize: CGSize,
+    outputURL: URL,
+    onProgress: ((Double) -> Void)?
+  ) throws {
     guard let source = CGImageSourceCreateWithURL(sourceURL as CFURL, nil) else {
       throw GIFResizeError.cannotReadSource
     }
@@ -48,21 +91,16 @@ final class GIFResizer {
       throw GIFResizeError.noFrames
     }
 
-    // Read global GIF properties (loop count)
     let sourceProperties = CGImageSourceCopyProperties(source, nil) as? [String: Any]
     let gifProperties = sourceProperties?[kCGImagePropertyGIFDictionary as String] as? [String: Any]
     let loopCount = gifProperties?[kCGImagePropertyGIFLoopCount as String] as? Int ?? 0
 
-    // Remove existing output if any
     try? FileManager.default.removeItem(at: outputURL)
-
-    // Create output directory if needed
     try FileManager.default.createDirectory(
       at: outputURL.deletingLastPathComponent(),
       withIntermediateDirectories: true
     )
 
-    // Create destination
     guard let destination = CGImageDestinationCreateWithURL(
       outputURL as CFURL,
       UTType.gif.identifier as CFString,
@@ -72,7 +110,6 @@ final class GIFResizer {
       throw GIFResizeError.cannotCreateDestination
     }
 
-    // Set GIF-level properties
     let destGIFProperties: [String: Any] = [
       kCGImagePropertyGIFDictionary as String: [
         kCGImagePropertyGIFLoopCount as String: loopCount,
@@ -81,95 +118,119 @@ final class GIFResizer {
     ]
     CGImageDestinationSetProperties(destination, destGIFProperties as CFDictionary)
 
-    let targetWidth = Int(targetSize.width)
-    let targetHeight = Int(targetSize.height)
+    let targetWidth = max(Int(targetSize.width.rounded()), 1)
+    let targetHeight = max(Int(targetSize.height.rounded()), 1)
+    let targetRect = CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight)
+    let targetCGSize = CGSize(width: targetWidth, height: targetHeight)
 
-    // Process each frame
+    // Allocate ONE reusable CGContext buffer for the entire GIF instead of per frame.
+    let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    guard let sharedContext = CGContext(
+      data: nil,
+      width: targetWidth,
+      height: targetHeight,
+      bitsPerComponent: 8,
+      bytesPerRow: targetWidth * 4,
+      space: colorSpace,
+      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else {
+      throw GIFResizeError.cannotCreateDestination
+    }
+    sharedContext.interpolationQuality = .high
+
+    var writtenFrames = 0
     for i in 0..<frameCount {
-      guard let sourceImage = CGImageSourceCreateImageAtIndex(source, i, nil) else {
-        continue
-      }
+      try Task.checkCancellation()
 
-      // Get frame properties (delay time)
-      let frameProperties = CGImageSourceCopyPropertiesAtIndex(source, i, nil) as? [String: Any]
-      let frameGIFProps = frameProperties?[kCGImagePropertyGIFDictionary as String] as? [String: Any]
+      autoreleasepool {
+        guard let sourceImage = CGImageSourceCreateImageAtIndex(source, i, nil) else {
+          return
+        }
 
-      let delayTime = frameGIFProps?[kCGImagePropertyGIFUnclampedDelayTime as String] as? Double
-        ?? frameGIFProps?[kCGImagePropertyGIFDelayTime as String] as? Double
-        ?? 0.1
+        let frameProperties = CGImageSourceCopyPropertiesAtIndex(source, i, nil) as? [String: Any]
+        let frameGIFProps = frameProperties?[kCGImagePropertyGIFDictionary as String] as? [String: Any]
+        let delayTime = frameGIFProps?[kCGImagePropertyGIFUnclampedDelayTime as String] as? Double
+          ?? frameGIFProps?[kCGImagePropertyGIFDelayTime as String] as? Double
+          ?? 0.1
 
-      // Resize frame
-      let colorSpace = sourceImage.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)!
-      guard let context = CGContext(
-        data: nil,
-        width: targetWidth,
-        height: targetHeight,
-        bitsPerComponent: 8,
-        bytesPerRow: 0,
-        space: colorSpace,
-        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-      ) else {
-        continue
-      }
+        // Preserve source alpha transparency by clearing to transparent rather than filling black.
+        sharedContext.clear(targetRect)
 
-      context.interpolationQuality = .high
-      context.setFillColor(CGColor(gray: 0, alpha: 1))
-      context.fill(CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+        let fittedRect = VideoEditorExportLayout.aspectFitRect(
+          sourceSize: CGSize(width: sourceImage.width, height: sourceImage.height),
+          in: targetCGSize
+        )
+        sharedContext.draw(sourceImage, in: fittedRect)
 
-      let fittedRect = VideoEditorExportLayout.aspectFitRect(
-        sourceSize: CGSize(width: sourceImage.width, height: sourceImage.height),
-        in: CGSize(width: targetWidth, height: targetHeight)
-      )
-      context.draw(sourceImage, in: fittedRect)
+        guard let resizedImage = sharedContext.makeImage() else {
+          return
+        }
 
-      guard let resizedImage = context.makeImage() else {
-        continue
-      }
-
-      // Write frame with preserved delay
-      let outputFrameProperties: [String: Any] = [
-        kCGImagePropertyGIFDictionary as String: [
-          kCGImagePropertyGIFDelayTime as String: delayTime,
-          kCGImagePropertyGIFUnclampedDelayTime as String: delayTime,
+        let outputFrameProperties: [String: Any] = [
+          kCGImagePropertyGIFDictionary as String: [
+            kCGImagePropertyGIFDelayTime as String: delayTime,
+            kCGImagePropertyGIFUnclampedDelayTime as String: delayTime,
+          ]
         ]
-      ]
-      CGImageDestinationAddImage(destination, resizedImage, outputFrameProperties as CFDictionary)
+        CGImageDestinationAddImage(destination, resizedImage, outputFrameProperties as CFDictionary)
+        writtenFrames += 1
+      }
 
-      // Report progress
       let progress = Double(i + 1) / Double(frameCount)
-      onProgress(progress * 0.95) // Reserve 5% for finalization
+      onProgress?(progress * 0.95)
     }
 
-    // Finalize
+    guard writtenFrames > 0 else {
+      throw GIFResizeError.noFrames
+    }
+
     guard CGImageDestinationFinalize(destination) else {
       throw GIFResizeError.finalizationFailed
     }
 
-    onProgress(1.0)
+    onProgress?(1.0)
 
-    // Log result
     let fileSize = (try? FileManager.default.attributesOfItem(atPath: outputURL.path)[.size] as? Int) ?? 0
     let fileSizeMB = String(format: "%.1f", Double(fileSize) / 1_048_576.0)
     logger.info(
-      "GIF resized: \(outputURL.lastPathComponent) — \(frameCount) frames, \(targetWidth)×\(targetHeight), \(fileSizeMB)MB"
+      "GIF resized: \(outputURL.lastPathComponent) — \(writtenFrames) frames, \(targetWidth)×\(targetHeight), \(fileSizeMB)MB"
     )
   }
 
-  /// Get metadata from a GIF file
+  /// Get metadata from a GIF file without decoding all frames into memory.
   static func metadata(for url: URL) -> GIFMetadata? {
-    let access = SandboxFileAccessManager.shared.beginAccessingURL(url)
-    defer { access.stop() }
+    let didStart = url.startAccessingSecurityScopedResource()
+    defer {
+      if didStart {
+        url.stopAccessingSecurityScopedResource()
+      }
+    }
 
     guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
       return nil
     }
 
     let frameCount = CGImageSourceGetCount(source)
-    guard frameCount > 0, let firstFrame = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+    guard frameCount > 0 else {
       return nil
     }
 
-    // Calculate total duration from frame delays
+    let firstProps = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any]
+    let pixelWidth: Int
+    let pixelHeight: Int
+    if let w = firstProps?[kCGImagePropertyPixelWidth as String] as? Int,
+       let h = firstProps?[kCGImagePropertyPixelHeight as String] as? Int,
+       w > 0, h > 0
+    {
+      pixelWidth = w
+      pixelHeight = h
+    } else if let firstFrame = CGImageSourceCreateImageAtIndex(source, 0, nil) {
+      pixelWidth = firstFrame.width
+      pixelHeight = firstFrame.height
+    } else {
+      return nil
+    }
+
     var totalDuration: Double = 0
     for i in 0..<frameCount {
       let props = CGImageSourceCopyPropertiesAtIndex(source, i, nil) as? [String: Any]
@@ -181,8 +242,8 @@ final class GIFResizer {
     }
 
     return GIFMetadata(
-      width: firstFrame.width,
-      height: firstFrame.height,
+      width: pixelWidth,
+      height: pixelHeight,
       frameCount: frameCount,
       duration: totalDuration
     )
@@ -191,7 +252,7 @@ final class GIFResizer {
 
 // MARK: - GIF Metadata
 
-struct GIFMetadata {
+nonisolated struct GIFMetadata: Equatable, Sendable {
   let width: Int
   let height: Int
   let frameCount: Int
@@ -209,7 +270,7 @@ struct GIFMetadata {
 
 // MARK: - Errors
 
-enum GIFResizeError: Error, LocalizedError {
+nonisolated enum GIFResizeError: Error, LocalizedError, Sendable {
   case cannotReadSource
   case noFrames
   case cannotCreateDestination

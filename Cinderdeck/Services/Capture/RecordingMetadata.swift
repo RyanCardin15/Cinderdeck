@@ -48,8 +48,46 @@ nonisolated struct RecordingAudioSourceTrack: Codable, Equatable, Sendable {
   var role: RecordingAudioSourceTrackRole
 }
 
+nonisolated enum RecordingInputSourceMode: String, Codable, Equatable, Sendable {
+  case hardware
+  case synthetic
+  case hybrid
+}
+
+nonisolated struct RecordedNormalizedRect: Codable, Equatable, Sendable {
+  let x: Double
+  let y: Double
+  let width: Double
+  let height: Double
+}
+
+nonisolated struct RecordedClickEvent: Codable, Equatable, Sendable {
+  let time: Double
+  let normalizedX: Double
+  let normalizedY: Double
+  let button: String
+  let clickCount: Int
+  let label: String?
+  let targetRect: RecordedNormalizedRect?
+}
+
+nonisolated struct RecordedKeystrokeEvent: Codable, Equatable, Sendable {
+  let time: Double
+  let display: String
+  let key: String?
+  let modifiers: [String]?
+}
+
+nonisolated struct RecordedFocusEvent: Codable, Equatable, Sendable {
+  let time: Double
+  let rect: RecordedNormalizedRect
+  let label: String?
+  let zoomLevel: Double?
+}
+
 nonisolated struct RecordingMetadata: Codable, Equatable, Sendable {
-  static let currentVersion = 5
+  static let currentVersion = 6
+  static let currentSchemaVersion = 6
 
   var version: Int
   var coordinateSpace: RecordingCoordinateSpace
@@ -59,6 +97,10 @@ nonisolated struct RecordingMetadata: Codable, Equatable, Sendable {
   var audioSourceURL: URL?
   var audioSourceTrackRoles: [RecordingAudioSourceTrackRole]
   var audioSourceTracks: [RecordingAudioSourceTrack]
+  var clickEvents: [RecordedClickEvent]?
+  var keystrokeEvents: [RecordedKeystrokeEvent]?
+  var focusEvents: [RecordedFocusEvent]?
+  var inputSourceMode: RecordingInputSourceMode?
 
   init(
     version: Int = RecordingMetadata.currentVersion,
@@ -68,7 +110,11 @@ nonisolated struct RecordingMetadata: Codable, Equatable, Sendable {
     mouseSamples: [RecordedMouseSample],
     audioSourceURL: URL? = nil,
     audioSourceTrackRoles: [RecordingAudioSourceTrackRole] = [],
-    audioSourceTracks: [RecordingAudioSourceTrack] = []
+    audioSourceTracks: [RecordingAudioSourceTrack] = [],
+    clickEvents: [RecordedClickEvent]? = nil,
+    keystrokeEvents: [RecordedKeystrokeEvent]? = nil,
+    focusEvents: [RecordedFocusEvent]? = nil,
+    inputSourceMode: RecordingInputSourceMode? = nil
   ) {
     self.version = version
     self.coordinateSpace = coordinateSpace
@@ -78,6 +124,10 @@ nonisolated struct RecordingMetadata: Codable, Equatable, Sendable {
     self.audioSourceURL = audioSourceURL
     self.audioSourceTrackRoles = audioSourceTrackRoles
     self.audioSourceTracks = audioSourceTracks
+    self.clickEvents = clickEvents
+    self.keystrokeEvents = keystrokeEvents
+    self.focusEvents = focusEvents
+    self.inputSourceMode = inputSourceMode
   }
 
   private enum CodingKeys: String, CodingKey {
@@ -89,6 +139,10 @@ nonisolated struct RecordingMetadata: Codable, Equatable, Sendable {
     case audioSourceURL
     case audioSourceTrackRoles
     case audioSourceTracks
+    case clickEvents
+    case keystrokeEvents
+    case focusEvents
+    case inputSourceMode
   }
 
   init(from decoder: Decoder) throws {
@@ -117,6 +171,10 @@ nonisolated struct RecordingMetadata: Codable, Equatable, Sendable {
       [RecordingAudioSourceTrack].self,
       forKey: .audioSourceTracks
     ) ?? []
+    clickEvents = try container.decodeIfPresent([RecordedClickEvent].self, forKey: .clickEvents)
+    keystrokeEvents = try container.decodeIfPresent([RecordedKeystrokeEvent].self, forKey: .keystrokeEvents)
+    focusEvents = try container.decodeIfPresent([RecordedFocusEvent].self, forKey: .focusEvents)
+    inputSourceMode = try container.decodeIfPresent(RecordingInputSourceMode.self, forKey: .inputSourceMode)
   }
 
   func encode(to encoder: Encoder) throws {
@@ -133,22 +191,26 @@ nonisolated struct RecordingMetadata: Codable, Equatable, Sendable {
     if !audioSourceTracks.isEmpty {
       try container.encode(audioSourceTracks, forKey: .audioSourceTracks)
     }
+    try container.encodeIfPresent(clickEvents, forKey: .clickEvents)
+    try container.encodeIfPresent(keystrokeEvents, forKey: .keystrokeEvents)
+    try container.encodeIfPresent(focusEvents, forKey: .focusEvents)
+    try container.encodeIfPresent(inputSourceMode, forKey: .inputSourceMode)
   }
 }
 
 @MainActor
 enum RecordingMetadataStore {
-  private struct StoreLocation {
+  private nonisolated struct StoreLocation: Sendable {
     let entriesURL: URL
     let indexURL: URL
     let audioSourcesURL: URL
   }
 
-  private struct MetadataIndex: Codable {
+  private nonisolated struct MetadataIndex: Codable, Sendable {
     var entries: [MetadataIndexEntry] = []
   }
 
-  private struct MetadataIndexEntry: Codable, Equatable {
+  private nonisolated struct MetadataIndexEntry: Codable, Equatable, Sendable {
     var id: UUID
     var lastKnownPath: String
     var bookmarkData: Data
@@ -233,9 +295,7 @@ enum RecordingMetadataStore {
     let metadataURL = self.metadataURL(for: entry.id, location: location)
     let normalizedMetadata = metadata.canonicalizedForCurrentVersion()
 
-    let encoder = JSONEncoder()
-    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-    let data = try encoder.encode(normalizedMetadata)
+    let data = try Self.encodeCompactJSON(normalizedMetadata)
     try data.write(to: metadataURL, options: .atomic)
 
     upsert(entry: entry, into: &index)
@@ -246,6 +306,56 @@ enum RecordingMetadataStore {
       try? deleteStoredMetadata(for: videoURL, location: legacyLocation, index: &legacyIndex)
     }
     try deleteLegacySidecarIfPresent(for: videoURL)
+  }
+
+  /// Persists recording metadata off `@MainActor` (encoding compact JSON and writing atomically
+  /// on a detached utility task) so recording stop never stalls the UI thread.
+  static func saveAsync(_ metadata: RecordingMetadata, for videoURL: URL) async throws {
+    let location = try requiredStoreLocation()
+    let legacyLocation = try storeLocation(layout: .legacy, createIfNeeded: false)
+    let bookmarkData = try videoBookmarkData(for: videoURL)
+    let sidecarURL = legacySidecarURL(for: videoURL)
+    let sidecarAccess = SandboxFileAccessManager.shared.beginAccessingURL(sidecarURL.deletingLastPathComponent())
+
+    try await Task.detached(priority: .utility) {
+      defer { sidecarAccess.stop() }
+      let normalizedPath = Self.normalizedPathOffMain(for: videoURL)
+      var index = Self.loadIndexOffMain(from: location)
+
+      let existingEntryID = Self.resolveEntryIDOffMain(for: normalizedPath, index: index)
+      let entry = MetadataIndexEntry(
+        id: existingEntryID ?? UUID(),
+        lastKnownPath: normalizedPath,
+        bookmarkData: bookmarkData,
+        staleSince: nil
+      )
+      let metadataURL = Self.metadataURLOffMain(for: entry.id, location: location)
+      let normalizedMetadata = metadata.canonicalizedForCurrentVersion()
+
+      let data = try Self.encodeCompactJSON(normalizedMetadata)
+      try data.write(to: metadataURL, options: .atomic)
+
+      if let existingIndex = index.entries.firstIndex(where: { $0.id == entry.id }) {
+        index.entries[existingIndex] = entry
+      } else {
+        index.entries.append(entry)
+      }
+      try Self.saveIndexOffMain(index, to: location)
+
+      if let legacyLocation, legacyLocation.entriesURL != location.entriesURL {
+        var legacyIndex = Self.loadIndexOffMain(from: legacyLocation)
+        if let legacyIdx = legacyIndex.entries.firstIndex(where: { $0.lastKnownPath == normalizedPath }) {
+          let removed = legacyIndex.entries.remove(at: legacyIdx)
+          try? Self.saveIndexOffMain(legacyIndex, to: legacyLocation)
+          let legacyMetaURL = Self.metadataURLOffMain(for: removed.id, location: legacyLocation)
+          try? FileManager.default.removeItem(at: legacyMetaURL)
+        }
+      }
+
+      if FileManager.default.fileExists(atPath: sidecarURL.path) {
+        try? FileManager.default.removeItem(at: sidecarURL)
+      }
+    }.value
   }
 
   static func storeAudioSource(from sourceURL: URL) throws -> URL {
@@ -427,7 +537,13 @@ enum RecordingMetadataStore {
     return locations
   }
 
-  private static func loadIndex(from location: StoreLocation) -> MetadataIndex {
+  private nonisolated static func encodeCompactJSON<T: Encodable>(_ value: T) throws -> Data {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys]
+    return try encoder.encode(value)
+  }
+
+  private nonisolated static func loadIndexOffMain(from location: StoreLocation) -> MetadataIndex {
     guard FileManager.default.fileExists(atPath: location.indexURL.path),
           let data = try? Data(contentsOf: location.indexURL)
     else {
@@ -442,11 +558,49 @@ enum RecordingMetadataStore {
     }
   }
 
-  private static func saveIndex(_ index: MetadataIndex, to location: StoreLocation) throws {
-    let encoder = JSONEncoder()
-    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-    let data = try encoder.encode(index)
+  private nonisolated static func saveIndexOffMain(_ index: MetadataIndex, to location: StoreLocation) throws {
+    let data = try encodeCompactJSON(index)
     try data.write(to: location.indexURL, options: .atomic)
+  }
+
+  private nonisolated static func normalizedPathOffMain(for videoURL: URL) -> String {
+    videoURL.standardizedFileURL.resolvingSymlinksInPath().path
+  }
+
+  private nonisolated static func metadataURLOffMain(for id: UUID, location: StoreLocation) -> URL {
+    location.entriesURL
+      .appendingPathComponent(id.uuidString)
+      .appendingPathExtension("json")
+  }
+
+  private nonisolated static func resolveEntryIDOffMain(
+    for targetPath: String,
+    index: MetadataIndex
+  ) -> UUID? {
+    if let exact = index.entries.first(where: { $0.lastKnownPath == targetPath }) {
+      return exact.id
+    }
+    for entry in index.entries {
+      var isStale = false
+      guard let url = try? URL(
+        resolvingBookmarkData: entry.bookmarkData,
+        options: [.withoutUI, .withoutMounting],
+        relativeTo: nil,
+        bookmarkDataIsStale: &isStale
+      ) else { continue }
+      if normalizedPathOffMain(for: url) == targetPath {
+        return entry.id
+      }
+    }
+    return nil
+  }
+
+  private static func loadIndex(from location: StoreLocation) -> MetadataIndex {
+    loadIndexOffMain(from: location)
+  }
+
+  private static func saveIndex(_ index: MetadataIndex, to location: StoreLocation) throws {
+    try saveIndexOffMain(index, to: location)
   }
 
   private static func loadStoredMetadata(
@@ -653,9 +807,7 @@ enum RecordingMetadataStore {
 
     let entry = try makeEntry(id: UUID(), for: videoURL)
     let metadataURL = self.metadataURL(for: entry.id, location: location)
-    let encoder = JSONEncoder()
-    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-    let data = try encoder.encode(metadata)
+    let data = try Self.encodeCompactJSON(metadata)
 
     try data.write(to: metadataURL, options: .atomic)
     upsert(entry: entry, into: &index)
@@ -716,7 +868,11 @@ private extension RecordingMetadata {
       mouseSamples: normalizedSamples,
       audioSourceURL: audioSourceURL,
       audioSourceTrackRoles: audioSourceTrackRoles,
-      audioSourceTracks: audioSourceTracks
+      audioSourceTracks: audioSourceTracks,
+      clickEvents: clickEvents,
+      keystrokeEvents: keystrokeEvents,
+      focusEvents: focusEvents,
+      inputSourceMode: inputSourceMode
     )
   }
 }

@@ -10,17 +10,19 @@ interface ComputerToolContent {
   readonly isError: boolean;
 }
 
-const imageContent = (observation: ComputerUse.Observation): Content[] => {
-  if (!observation.image) return [];
-  const bytes = Buffer.from(observation.image.data, "base64");
+const imagePart = (image: NativeSnapshot["image"] | undefined): Content[] => {
+  if (!image) return [];
+  const bytes = Buffer.from(image.data, "base64");
   return [
     {
       type: "image",
       data: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
-      mimeType: observation.image.mimeType,
+      mimeType: image.mimeType,
     },
   ];
 };
+const imageContent = (observation: ComputerUse.Observation): Content[] =>
+  imagePart(observation.image);
 const SENT_BACK = "The app came forward on its own and was sent back; the user's app is in front.";
 // macOS fires hover tracking (NSTrackingArea) only for the window under the real pointer, so
 // posted moves never reach it; Chromium and most controls depend on it.
@@ -38,16 +40,31 @@ const observationContent = (observation: ComputerUse.Observation): Content[] => 
   ...imageContent(observation),
 ];
 
-/** Only what changed since `before`, unless the whole tree was asked for or is shorter. */
+/**
+ * Only what changed since `before`, unless the whole tree was asked for or is shorter.
+ * Avoids formatting the entire snapshot string when a provable lower bound on the full
+ * tree length already exceeds `changes.length`.
+ */
 function afterBatch(
   snapshot: ComputerUse.Observation,
   before: NativeSnapshot | undefined,
   full: boolean,
   precomputedChanges?: readonly string[],
 ) {
-  const whole = formatSnapshot(snapshot, snapshot.snapshotId);
-  if (full || !before) return whole;
+  if (full || !before) return formatSnapshot(snapshot, snapshot.snapshotId);
   const changes = formatChanges(before, snapshot, snapshot.snapshotId, precomputedChanges);
+  // Header is identical in both outputs; compare only the body after the first newline.
+  const firstNewline = changes.indexOf("\n");
+  const changesExtra = firstNewline >= 0 ? changes.length - firstNewline : 0;
+  let minWholeExtra = snapshot.menus?.length ? 8 + snapshot.menus.join(" | ").length : 0;
+  const elements = snapshot.elements;
+  for (let i = 0; i < elements.length; i++) {
+    const el = elements[i]!;
+    // Minimum formatted line length: "\n" + "[ref] " + role + optional ' "name"'
+    minWholeExtra += 1 + 4 + el.role.length + (el.name ? Math.min(el.name.length, 160) + 3 : 0);
+    if (minWholeExtra > changesExtra) return changes;
+  }
+  const whole = formatSnapshot(snapshot, snapshot.snapshotId);
   return changes.length < whole.length ? changes : whole;
 }
 
@@ -67,15 +84,19 @@ function actionContent(result: ComputerUse.ActResult, full: boolean): Content[] 
       ? changeLines(result.before, result.snapshot)
       : undefined;
   if (result.postedHover && changes?.length === 0) lines.push(UNSEEN_HOVER);
-  return result.snapshot
-    ? [
-        {
-          type: "text",
-          text: `${lines.join("\n")}\n\n${afterBatch(result.snapshot, result.before, full, changes)}`,
-        },
-        ...imageContent(result.snapshot),
-      ]
-    : [{ type: "text", text: lines.join("\n") }];
+  if (result.snapshot) {
+    return [
+      {
+        type: "text",
+        text: `${lines.join("\n")}\n\n${afterBatch(result.snapshot, result.before, full, changes)}`,
+      },
+      ...imageContent(result.snapshot),
+    ];
+  }
+  if (result.snapshotId) {
+    lines.push(`snapshotId=${result.snapshotId} (snapshot skipped)`);
+  }
+  return [{ type: "text", text: lines.join("\n") }, ...imagePart(result.image)];
 }
 
 /**
@@ -86,7 +107,12 @@ function actionContent(result: ComputerUse.ActResult, full: boolean): Content[] 
 export const renderComputerToolResult = (
   name: "computer_snapshot" | "computer_action" | "computer_open",
   input:
-    | { readonly app?: string; readonly activate?: boolean; readonly fullSnapshot?: boolean }
+    | {
+        readonly app?: string;
+        readonly activate?: boolean;
+        readonly fullSnapshot?: boolean;
+        readonly snapshot?: "diff" | "full" | "none";
+      }
     | undefined,
   result: unknown,
 ): ComputerToolContent => {
@@ -95,8 +121,11 @@ export const renderComputerToolResult = (
       return { content: observationContent(result as ComputerUse.Observation), isError: false };
     case "computer_action": {
       const acted = result as ComputerUse.ActResult;
+      const full =
+        input?.snapshot === "full" ||
+        (input?.snapshot === undefined && input?.fullSnapshot === true);
       return {
-        content: actionContent(acted, input?.fullSnapshot === true),
+        content: actionContent(acted, full),
         isError: acted.error !== undefined && acted.completed.length === 0,
       };
     }

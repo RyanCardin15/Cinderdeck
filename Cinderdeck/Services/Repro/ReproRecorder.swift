@@ -71,6 +71,7 @@ final class ReproRecorder: ObservableObject {
   static let preRoll: TimeInterval = 3
   static let postRoll: TimeInterval = 1.5
   static let lateWindow: TimeInterval = 120
+  static let defaultLivePublishInterval: TimeInterval = 0.1  // ~10 Hz UI coalescing
   private static let titleFormatter: DateFormatter = {
     let formatter = DateFormatter()
     formatter.dateFormat = "MMM d, HH:mm"
@@ -87,6 +88,7 @@ final class ReproRecorder: ObservableObject {
   let store: ReproStore
   private let defaults: UserDefaults
   private let isTemporary: (URL) -> Bool
+  private let livePublishInterval: TimeInterval
   private var subscriptions = Set<AnyCancellable>()
   private var started = false
   private var browserCapture = false
@@ -101,12 +103,17 @@ final class ReproRecorder: ObservableObject {
   private var failureReason: String?
   private var finishing = Set<UUID>()
   private var saveWaiters: [UUID: [CheckedContinuation<ReproSession?, Never>]] = [:]
+  private var pendingLive: Live?
+  private var liveFlushTask: Task<Void, Never>?
+  private var lastLivePublishUptime: TimeInterval = 0
+  private(set) var livePublishCount = 0
 
   init(
     store: ReproStore,
     events: AnyPublisher<RecordingLifecycleEvent, Never>,
     defaults: UserDefaults = .standard,
-    isTemporary: ((URL) -> Bool)? = nil
+    isTemporary: ((URL) -> Bool)? = nil,
+    livePublishInterval: TimeInterval = ReproRecorder.defaultLivePublishInterval
   ) {
     self.store = store
     self.defaults = defaults
@@ -114,6 +121,7 @@ final class ReproRecorder: ObservableObject {
     self.isTemporary = isTemporary ?? { url in
       TempCaptureManager.shared.isTempFile(url)
     }
+    self.livePublishInterval = max(0, livePublishInterval)
 
     events
       .receive(on: DispatchQueue.main)
@@ -122,6 +130,9 @@ final class ReproRecorder: ObservableObject {
       }
       .store(in: &subscriptions)
   }
+
+  // No actor-bound cleanup: avoid the Swift 6.2 main-actor deinit back-deployment shim.
+  nonisolated deinit {}
 
   func start() {
     guard !started else { return }
@@ -206,11 +217,87 @@ final class ReproRecorder: ObservableObject {
   }
 
   func append(_ entries: [ExternalLine], source name: String, to query: String? = nil) async throws -> Added {
-    guard let id = session?.id else {
-      throw CinderdeckRuntimeError.notFound("No active recording to append logs to")
+    if let active = session, query == nil || matchesSession(active, query: query!) {
+      let count = try appendExternal(entries, source: name)
+      return Added(sessionID: active.id, linesAdded: count)
     }
-    let count = try appendExternal(entries, source: name)
-    return Added(sessionID: id, linesAdded: count)
+
+    await waitForFinishingSessionIfMatching(query)
+
+    let target = try resolve(query)
+    try ensureWithinLateWindow(target)
+
+    let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    let sourceName = cleanName.isEmpty ? "external" : cleanName
+    let sourceID = "external:\(sourceName)"
+    let batch = Array(entries.prefix(Self.externalBatchLimit))
+    let store = self.store
+
+    let (updatedSession, addedCount) = try await Task.detached(priority: .utility) { () -> (ReproSession, Int) in
+      var existingLines = store.loadLines(target.id)
+      var nextID = (existingLines.map(\.id).max() ?? 0) + 1
+      var updated = target
+      let clock = updated.clock ?? ReproClock(start: updated.createdAt)
+      let duration = updated.duration
+
+      if !updated.sources.contains(where: { $0.id == sourceID }) {
+        updated.sources.append(
+          ReproSource(
+            id: sourceID,
+            kind: .external,
+            workspace: "browser",
+            workspaceName: "Browser",
+            name: sourceName
+          )
+        )
+      }
+
+      var added = 0
+      for entry in batch {
+        let text = entry.text.trimmingCharacters(in: .newlines)
+        guard !text.isEmpty else { continue }
+        guard existingLines.count < Self.lineLimit else {
+          updated.truncated = true
+          break
+        }
+        let at = entry.at ?? Date()
+        let level = entry.level ?? ReproLogLevel.classify(text)
+        let pos = clock.position(at: at, duration: duration)
+        existingLines.append(
+          ReproLogLine(
+            id: nextID,
+            t: pos.t,
+            at: at,
+            source: sourceID,
+            text: text,
+            level: level,
+            offscreen: !pos.visible
+          )
+        )
+        nextID += 1
+        added += 1
+      }
+
+      guard added > 0 else {
+        return (updated, 0)
+      }
+
+      existingLines.sort { $0.t == $1.t ? $0.id < $1.id : $0.t < $1.t }
+      Self.recomputeStats(&updated, from: existingLines)
+      try store.prepare(updated.id)
+      try store.rewriteLines(existingLines, id: updated.id)
+      Self.writeLogFiles(for: &updated, lines: existingLines, store: store)
+      try store.save(updated)
+      return (updated, added)
+    }.value
+
+    if let idx = sessions.firstIndex(where: { $0.id == updatedSession.id }) {
+      sessions[idx] = updatedSession
+    } else {
+      sessions.insert(updatedSession, at: 0)
+    }
+
+    return Added(sessionID: updatedSession.id, linesAdded: addedCount)
   }
 
   @discardableResult
@@ -219,26 +306,206 @@ final class ReproRecorder: ObservableObject {
     detail: String? = nil,
     outcome: ReproMarker.Outcome? = nil,
     kind: ReproMarker.Kind = .note,
-    by actor: String? = nil
+    by actor: String? = nil,
+    to query: String? = nil,
+    at date: Date = Date()
   ) throws -> ReproMarker {
-    guard var current = session, let clock else {
-      throw CinderdeckRuntimeError.notFound("No recording is active")
+    if var current = session, let clock, query == nil || matchesSession(current, query: query!) {
+      let pos = clock.position(at: date)
+      let marker = ReproMarker(
+        t: pos.t,
+        at: date,
+        kind: kind,
+        label: label,
+        detail: detail,
+        outcome: outcome,
+        by: actor
+      )
+      current.markers.append(marker)
+      session = current
+      mutatePendingLive { $0.markers = current.markers.count }
+      return marker
     }
-    let at = Date()
-    let pos = clock.position(at: at)
+
+    var target = try resolve(query)
+    try ensureWithinLateWindow(target)
+
+    let targetClock = target.clock ?? ReproClock(start: target.createdAt)
+    let pos = targetClock.position(at: date, duration: target.duration)
     let marker = ReproMarker(
       t: pos.t,
-      at: at,
+      at: date,
       kind: kind,
       label: label,
       detail: detail,
       outcome: outcome,
       by: actor
     )
-    current.markers.append(marker)
-    session = current
-    live?.markers = current.markers.count
+    target.markers.append(marker)
+    if let idx = sessions.firstIndex(where: { $0.id == target.id }) {
+      sessions[idx] = target
+    } else {
+      sessions.insert(target, at: 0)
+    }
+    try store.save(target)
+
+    let savedTarget = target
+    let store = self.store
+    Task.detached(priority: .utility) {
+      let existingLines = store.loadLines(savedTarget.id)
+      var mutable = savedTarget
+      Self.writeLogFiles(for: &mutable, lines: existingLines, store: store)
+    }
     return marker
+  }
+
+  /// Async variant of `addMarker` that awaits any in-flight save before applying a late mark.
+  func mark(
+    label: String,
+    detail: String? = nil,
+    outcome: ReproMarker.Outcome? = nil,
+    kind: ReproMarker.Kind = .note,
+    by actor: String? = nil,
+    to query: String? = nil,
+    at date: Date = Date()
+  ) async throws -> (sessionID: UUID, marker: ReproMarker) {
+    if let active = session, query == nil || matchesSession(active, query: query!) {
+      let marker = try addMarker(label: label, detail: detail, outcome: outcome, kind: kind, by: actor, to: query, at: date)
+      return (active.id, marker)
+    }
+
+    await waitForFinishingSessionIfMatching(query)
+    let target = try resolve(query)
+    let marker = try addMarker(label: label, detail: detail, outcome: outcome, kind: kind, by: actor, to: target.id.uuidString, at: date)
+    return (target.id, marker)
+  }
+
+  /// Forces any coalesced `live` updates to publish immediately.
+  func flushLiveUpdates() {
+    flushPendingLive()
+  }
+
+  private func ensureWithinLateWindow(_ target: ReproSession) throws {
+    let referenceEnd = target.endedAt ?? target.createdAt
+    guard Date().timeIntervalSince(referenceEnd) <= Self.lateWindow else {
+      throw CinderdeckRuntimeError.invalid(
+        "Recording ended more than \(Int(Self.lateWindow))s ago; late updates are closed"
+      )
+    }
+  }
+
+  private func matchesSession(_ session: ReproSession, query: String) -> Bool {
+    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return true }
+    if let uuid = UUID(uuidString: trimmed) {
+      return session.id == uuid
+    }
+    return session.id.uuidString.lowercased().hasPrefix(trimmed.lowercased())
+  }
+
+  private func waitForFinishingSessionIfMatching(_ query: String?) async {
+    guard !finishing.isEmpty else { return }
+    if let query, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      let lower = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      if let matchingID = finishing.first(where: { $0.uuidString.lowercased().hasPrefix(lower) }) {
+        _ = await waitUntilSaved(matchingID)
+      }
+      return
+    }
+    if let id = finishing.first {
+      _ = await waitUntilSaved(id)
+    }
+  }
+
+  private func publishLiveImmediately(_ value: Live?) {
+    liveFlushTask?.cancel()
+    liveFlushTask = nil
+    pendingLive = value
+    lastLivePublishUptime = ProcessInfo.processInfo.systemUptime
+    if live != value {
+      live = value
+      livePublishCount += 1
+    }
+  }
+
+  private func mutatePendingLive(_ mutate: (inout Live) -> Void) {
+    guard var current = pendingLive else { return }
+    mutate(&current)
+    pendingLive = current
+
+    let now = ProcessInfo.processInfo.systemUptime
+    if livePublishInterval <= 0 || now - lastLivePublishUptime >= livePublishInterval {
+      flushPendingLive()
+    } else if liveFlushTask == nil {
+      let delayNs = UInt64(max(livePublishInterval - (now - lastLivePublishUptime), 0.001) * 1_000_000_000)
+      liveFlushTask = Task { @MainActor [weak self] in
+        try? await Task.sleep(nanoseconds: delayNs)
+        guard !Task.isCancelled else { return }
+        self?.flushPendingLive()
+      }
+    }
+  }
+
+  private func flushPendingLive() {
+    liveFlushTask?.cancel()
+    liveFlushTask = nil
+    lastLivePublishUptime = ProcessInfo.processInfo.systemUptime
+    if live != pendingLive {
+      live = pendingLive
+      livePublishCount += 1
+    }
+  }
+
+  private nonisolated static func recomputeStats(_ session: inout ReproSession, from lines: [ReproLogLine]) {
+    var countsBySource: [String: (lines: Int, errors: Int, warnings: Int)] = [:]
+    var totalErrors = 0
+    var totalWarnings = 0
+    var firstErrorLine: Int?
+
+    for line in lines {
+      var entry = countsBySource[line.source] ?? (0, 0, 0)
+      entry.lines += 1
+      if line.level == .error {
+        entry.errors += 1
+        if !line.isPreRoll {
+          totalErrors += 1
+          if firstErrorLine == nil { firstErrorLine = line.id }
+        }
+      } else if line.level == .warning {
+        entry.warnings += 1
+        if !line.isPreRoll {
+          totalWarnings += 1
+        }
+      }
+      countsBySource[line.source] = entry
+    }
+
+    for idx in session.sources.indices {
+      let counts = countsBySource[session.sources[idx].id] ?? (0, 0, 0)
+      session.sources[idx].lineCount = counts.lines
+      session.sources[idx].errorCount = counts.errors
+      session.sources[idx].warningCount = counts.warnings
+    }
+
+    session.lineCount = lines.count
+    session.errorCount = totalErrors
+    session.warningCount = totalWarnings
+    session.firstErrorLine = firstErrorLine
+  }
+
+  private nonisolated static func writeLogFiles(
+    for session: inout ReproSession,
+    lines: [ReproLogLine],
+    store: ReproStore
+  ) {
+    let logText = ReproReport.logFile(session, lines: lines, videoName: session.videoURL?.lastPathComponent)
+    let internalLog = store.logURL(session.id)
+    try? logText.write(to: internalLog, atomically: true, encoding: .utf8)
+    if let existingPath = session.logFile, existingPath != internalLog.path {
+      try? logText.write(to: URL(fileURLWithPath: existingPath), atomically: true, encoding: .utf8)
+    } else {
+      session.logFile = internalLog.path
+    }
   }
 
   // MARK: - Recording Lifecycle
@@ -268,11 +535,17 @@ final class ReproRecorder: ObservableObject {
 
     case .paused(let date):
       clock?.pause(at: date)
-      live?.isPaused = true
+      if var current = pendingLive {
+        current.isPaused = true
+        publishLiveImmediately(current)
+      }
 
     case .resumed(let date):
       clock?.resume(at: date)
-      live?.isPaused = false
+      if var current = pendingLive {
+        current.isPaused = false
+        publishLiveImmediately(current)
+      }
 
     case .interrupted(_, let reason):
       captureFailed(reason)
@@ -281,7 +554,10 @@ final class ReproRecorder: ObservableObject {
       guard session != nil else { return }
       stopRequested = true
       clock?.stop(at: date)
-      live?.isFinalizing = true
+      if var current = pendingLive {
+        current.isFinalizing = true
+        publishLiveImmediately(current)
+      }
       CinderdeckRuntimeController.shared.setReproLogStreaming(active: false)
 
     case .finished(let videoURL):
@@ -316,15 +592,18 @@ final class ReproRecorder: ObservableObject {
     stopRequested = false
     failureReason = nil
     lastError = nil
-    live = Live(
-      id: newSession.id,
-      title: newSession.title,
-      origin: newSession.origin,
-      actor: newSession.actor.label,
-      startedAt: date
+    publishLiveImmediately(
+      Live(
+        id: newSession.id,
+        title: newSession.title,
+        origin: newSession.origin,
+        actor: newSession.actor.label,
+        startedAt: date
+      )
     )
     if let note = request.note, !note.isEmpty {
       _ = try? addMarker(label: note, kind: .note, by: request.actor.label)
+      flushPendingLive()
     }
     CinderdeckRuntimeController.shared.setReproLogStreaming(active: true)
   }
@@ -348,7 +627,7 @@ final class ReproRecorder: ObservableObject {
     stopRequested = false
     failureReason = nil
     browserCapture = false
-    live = nil
+    publishLiveImmediately(nil)
 
     if cancelled {
       try? store.delete(sessionID)
@@ -368,10 +647,7 @@ final class ReproRecorder: ObservableObject {
     finishedSession.videoPath = videoURL?.standardizedFileURL.path
     finishedSession.videoBookmark = videoURL.flatMap { try? $0.bookmarkData(options: .minimalBookmark) }
     finishedSession.status = reason == nil ? .ready : .failed
-    finishedSession.lineCount = finishedLines.count
-    finishedSession.errorCount = finishedLines.filter { $0.level == .error }.count
-    finishedSession.warningCount = finishedLines.filter { $0.level == .warning }.count
-    finishedSession.firstErrorLine = finishedLines.first(where: { $0.level == .error })?.id
+    Self.recomputeStats(&finishedSession, from: finishedLines)
 
     finishing.insert(sessionID)
     let store = self.store
@@ -425,9 +701,12 @@ final class ReproRecorder: ObservableObject {
     )
     sourceIndex[id] = created
     session?.sources.append(created)
-    live?.sources = sourceIndex.count
-    if let live, !live.workspaces.contains(workspaceName) {
-      self.live?.workspaces.append(workspaceName)
+    let sourceCount = sourceIndex.count
+    mutatePendingLive { live in
+      live.sources = sourceCount
+      if !live.workspaces.contains(workspaceName) {
+        live.workspaces.append(workspaceName)
+      }
     }
     return created
   }
@@ -455,12 +734,15 @@ final class ReproRecorder: ObservableObject {
     )
     nextLineID += 1
     lines.append(line)
-    live?.lines = lines.count
-    if level == .error {
-      live?.errors += 1
-      live?.lastError = text
-    } else if level == .warning {
-      live?.warnings += 1
+    let count = lines.count
+    mutatePendingLive { live in
+      live.lines = count
+      if level == .error {
+        live.errors += 1
+        live.lastError = text
+      } else if level == .warning {
+        live.warnings += 1
+      }
     }
   }
 

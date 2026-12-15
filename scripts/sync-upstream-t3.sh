@@ -166,6 +166,8 @@ if [[ "$RUN_TESTS" == "1" ]]; then
       apps/server/src/excel/ExternalDebugCDP.test.ts \
       apps/server/src/excel/ExternalDebugMac.test.ts \
       apps/server/src/mcp/toolkits/excel/excel.test.ts \
+      apps/server/src/cinderdeck/NativeBridge.test.ts \
+      apps/server/src/mcp/toolkits/cinderdeck/cinderdeck.test.ts \
       apps/web/src/components/excel/ExcelPanel.test.tsx \
       apps/web/src/components/excel/ExcelStudio.test.tsx \
       apps/web/src/components/excel/analyzeOfficeBatching.test.ts

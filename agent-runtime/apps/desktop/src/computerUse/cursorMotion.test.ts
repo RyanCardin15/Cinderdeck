@@ -3,8 +3,10 @@ import { assert, describe, it } from "vite-plus/test";
 
 import {
   glideBounds,
+  glideDurationForMode,
   glideKeyframes,
   glideStepsForHz,
+  nearestDisplay,
   planGlide,
   sampleGlide,
 } from "./cursorMotion.ts";
@@ -102,6 +104,7 @@ function mountOverlayScript() {
       bounds: readonly [number, number, number, number] | null,
       name: string,
       tone: number,
+      promo?: number,
     ) => void,
     fadeOut: fakeWindow.fadeOut as (id: string) => void,
     el: getEl,
@@ -346,5 +349,110 @@ describe("agent cursor motion", () => {
       0,
     );
     assert.isTrue(overlay.el(".scroll").animations[0]?.canceled);
+  });
+
+  it("computes glide durations for all 5 cursor modes and selects nearest cached display", () => {
+    assert.strictEqual(glideDurationForMode(400, "instant"), 0);
+    assert.strictEqual(glideDurationForMode(400, "hidden"), 0);
+    assert.isAtLeast(glideDurationForMode(0, "fast"), 35);
+    assert.strictEqual(glideDurationForMode(5000, "fast"), 110);
+    assert.strictEqual(glideDurationForMode(0, "natural"), 70);
+    assert.strictEqual(glideDurationForMode(5000, "natural"), 240);
+    assert.strictEqual(glideDurationForMode(0, "cinematic"), 180);
+    assert.strictEqual(glideDurationForMode(5000, "cinematic"), 420);
+
+    // Promo glide uses a slightly wider cinematic wrist arc.
+    const defaultArc = Math.abs(planGlide({ x: 0, y: 0 }, { x: 1000, y: 0 }, 300).bow);
+    const promoArc = Math.abs(
+      planGlide({ x: 0, y: 0 }, { x: 1000, y: 0 }, 300, undefined, { style: "promo" }).bow,
+    );
+    assert.isAbove(promoArc, defaultArc);
+
+    const displays = [
+      { id: 1, bounds: { x: 0, y: 0, width: 1440, height: 900 } },
+      { id: 2, bounds: { x: 1440, y: 0, width: 1920, height: 1080 } },
+    ];
+    assert.strictEqual(nearestDisplay(displays, { x: 500, y: 300 })?.id, 1);
+    assert.strictEqual(nearestDisplay(displays, { x: 2000, y: 500 })?.id, 2);
+    assert.strictEqual(nearestDisplay(displays, { x: -200, y: 400 })?.id, 1);
+    assert.strictEqual(nearestDisplay(displays, { x: 4000, y: 400 })?.id, 2);
+    assert.isUndefined(nearestDisplay([], { x: 0, y: 0 }));
+  });
+
+  it("renders promo style cleanly without pills, chips, or bounding box highlights", () => {
+    const overlay = mountOverlayScript();
+    // Promo click hides .tags and default arrow, shows promo arrow, plays clean ripple without .pill/.hl.
+    overlay.glide(
+      "agent-promo",
+      100,
+      100,
+      100,
+      100,
+      0,
+      0,
+      0,
+      0,
+      0,
+      "click",
+      "Click",
+      [80, 80, 40, 40],
+      "Claude",
+      0,
+      1,
+    );
+    assert.strictEqual(overlay.el(".tags").style.display, "none");
+    assert.strictEqual(overlay.el("[data-agent-cursor-arrow]").style.display, "none");
+    assert.strictEqual(overlay.el("[data-promo-cursor-arrow]").style.display, "");
+    assert.lengthOf(overlay.el(".pill").animations, 0);
+    assert.lengthOf(overlay.el(".hl").animations, 0);
+    assert.lengthOf(overlay.el("[data-promo-cursor-arrow]").animations, 1);
+    assert.lengthOf(overlay.ring1.animations, 1);
+
+    // Promo "type" and "look" also omit pills and purple bounding box highlights.
+    overlay.glide(
+      "agent-promo",
+      100,
+      100,
+      100,
+      100,
+      0,
+      0,
+      0,
+      0,
+      0,
+      "type",
+      "Typing",
+      [80, 80, 120, 28],
+      "Claude",
+      0,
+      1,
+    );
+    assert.lengthOf(overlay.el(".pill").animations, 0);
+    assert.lengthOf(overlay.el(".hl").animations, 0);
+
+    // Switching back to default style restores .tags, default arrow, and highlights.
+    overlay.glide(
+      "agent-promo",
+      100,
+      100,
+      100,
+      100,
+      0,
+      0,
+      0,
+      0,
+      0,
+      "type",
+      "Typing",
+      [80, 80, 120, 28],
+      "Claude",
+      0,
+      0,
+    );
+    assert.strictEqual(overlay.el(".tags").style.display, "");
+    assert.strictEqual(overlay.el("[data-agent-cursor-arrow]").style.display, "");
+    assert.strictEqual(overlay.el("[data-promo-cursor-arrow]").style.display, "none");
+    assert.lengthOf(overlay.el(".pill").animations, 1);
+    assert.lengthOf(overlay.el(".hl").animations, 1);
   });
 });

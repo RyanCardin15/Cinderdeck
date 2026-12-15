@@ -9,9 +9,22 @@ nonisolated struct BrowserReproOptions: Sendable, Equatable {
   var executable: String?
   var width = 1280
   var height = 720
+  /// Device pixel ratio (1 or 2). Use 2 for Retina / crisp promo captures.
+  var deviceScaleFactor: Double = 1.0
+  /// JPEG quality (30...95) for CDP screencast and frame captures.
+  var jpegQuality: Int = 80
+  /// Optional codec preference for browser video writer.
+  var codec: RecordingVideoCodec = .auto
+  /// Whether to rewrite MP4 moov atom for network fast-start on finalize.
+  var fastStart: Bool = true
 
   static func parse(_ params: JSONValue) throws -> Self? {
-    let keys = ["headless", "cdp", "page_id", "browser_executable", "browser_width", "browser_height"]
+    let keys = [
+      "headless", "cdp", "page_id", "browser_executable",
+      "browser_width", "browser_height",
+      "device_scale_factor", "deviceScaleFactor", "browser_scale",
+      "jpeg_quality", "jpegQuality",
+    ]
     guard keys.contains(where: { params[$0] != nil }) else { return nil }
     var options = Self()
     if let value = params["headless"] {
@@ -51,6 +64,18 @@ nonisolated struct BrowserReproOptions: Sendable, Equatable {
         throw StackControlError.invalid("\(key) must be an integer from 240 to 3840")
       }
       if isWidth { options.width = Int(number) } else { options.height = Int(number) }
+    }
+    if let value = params["device_scale_factor"] ?? params["deviceScaleFactor"] ?? params["browser_scale"] {
+      guard let number = value.doubleValue, number.isFinite, (1.0...2.0).contains(number) else {
+        throw StackControlError.invalid("device_scale_factor must be 1 or 2")
+      }
+      options.deviceScaleFactor = number >= 1.5 ? 2.0 : 1.0
+    }
+    if let value = params["jpeg_quality"] ?? params["jpegQuality"] {
+      guard let number = value.doubleValue, number.isFinite, number.rounded() == number, (30...95).contains(number) else {
+        throw StackControlError.invalid("jpeg_quality must be an integer from 30 to 95")
+      }
+      options.jpegQuality = Int(number)
     }
     return options
   }

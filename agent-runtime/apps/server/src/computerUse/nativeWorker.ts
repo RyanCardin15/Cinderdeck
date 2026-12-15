@@ -1,6 +1,5 @@
-// @effect-diagnostics nodeBuiltinImport:off -- This isolated CLI worker runs before an Effect runtime exists.
+// oxlint-disable effecttsgo/node-builtin-import -- This isolated CLI worker runs before an Effect runtime exists.
 import type { Element } from "@crowecawcaw/xa11y";
-import * as Schema from "effect/Schema";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeModule from "node:module";
@@ -16,6 +15,8 @@ import {
   type MacNative,
   type MenuItem,
   type PointerWindow,
+  type WindowImageFormat,
+  type WindowImageResult,
 } from "./macNative.ts";
 import {
   clickTransitions,
@@ -25,27 +26,31 @@ import {
   windowFor,
 } from "./pointerEvents.ts";
 import { pointerTarget, sameWindowBounds } from "./pointerTarget.ts";
-import {
-  captureFileName,
-  MAX_REQUEST_BYTES,
-  type ComputerAction,
-  type NativeSnapshot,
+import type {
+  ComputerAction,
+  DynamicTargetQuery,
+  ElementTarget,
+  FailureStage,
+  NativeSnapshot,
+  SnapshotOptions,
   WorkerRequest,
-  type ElementTarget,
-  type WorkerResponse,
-  type FailureStage,
+  WorkerResponse,
 } from "./protocol.ts";
 import {
   childClip,
   isAnonymousContainer,
   isOffscreen,
+  listedAction,
   matchesQuery,
   queryTerms,
 } from "./snapshotTree.ts";
 
 // Loaded only in a short-lived child. Native accessibility can block or crash;
 // it must never load inside the server or Electron's main process.
-const decodeRequest = Schema.decodeUnknownSync(Schema.fromJsonString(WorkerRequest));
+// Zero Effect/Schema runtime imports keep worker cold-start fast.
+const MAX_REQUEST_BYTES = 262_144;
+const captureFileName = (workerPid: number, windowId: number, ext: "png" | "jpg" = "png") =>
+  `t3-computer-${workerPid}-${windowId}.${ext}`;
 const execFile = NodeUtil.promisify(NodeChildProcess.execFile);
 type Xa11y = typeof import("@crowecawcaw/xa11y");
 // A single-executable server resolves packages on disk only through `require`.
@@ -54,11 +59,268 @@ type App = import("@crowecawcaw/xa11y").App;
 type Rect = { x: number; y: number; width: number; height: number };
 type Point = { x: number; y: number };
 
-type WindowPngBufferResult = {
-  readonly data: Buffer;
-  readonly width: number;
-  readonly height: number;
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+const isInt = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v);
+const isFiniteNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+const isIntBetween = (v: unknown, min: number, max: number): v is number =>
+  isInt(v) && v >= min && v <= max;
+const isNumBetween = (v: unknown, min: number, max: number): v is number =>
+  isFiniteNum(v) && v >= min && v <= max;
+const isStrLen = (v: unknown, min: number, max: number): v is string =>
+  typeof v === "string" && v.length >= min && v.length <= max;
+const isStrArray = (v: unknown, maxLen?: number): v is string[] => {
+  if (!Array.isArray(v)) return false;
+  for (let i = 0; i < v.length; i++) {
+    const item = v[i];
+    if (typeof item !== "string" || (maxLen !== undefined && item.length > maxLen)) return false;
+  }
+  return true;
 };
+const isIntArray = (v: unknown): v is number[] => {
+  if (!Array.isArray(v)) return false;
+  for (let i = 0; i < v.length; i++) if (!isInt(v[i])) return false;
+  return true;
+};
+const isBoundsObj = (v: unknown): v is Rect =>
+  isRecord(v) &&
+  isFiniteNum(v.x) &&
+  isFiniteNum(v.y) &&
+  isFiniteNum(v.width) &&
+  isFiniteNum(v.height);
+const isImagePoint = (v: unknown): boolean =>
+  isRecord(v) && isNumBetween(v.x, 0, 100_000) && isNumBetween(v.y, 0, 100_000);
+const isScreenPoint = (v: unknown): boolean => isRecord(v) && isFiniteNum(v.x) && isFiniteNum(v.y);
+const isDynamicQuery = (v: unknown): v is DynamicTargetQuery =>
+  isRecord(v) &&
+  isStrLen(v.name, 0, 500) &&
+  (!("role" in v) || v.role === undefined || isStrLen(v.role, 0, 64));
+const isElementRef = (v: unknown): boolean => isRecord(v) && (isInt(v.ref) || isDynamicQuery(v));
+const isElementTargetObj = (v: unknown): v is ElementTarget => {
+  if (!isRecord(v)) return false;
+  if (
+    !isInt(v.ref) ||
+    typeof v.role !== "string" ||
+    (v.name !== null && typeof v.name !== "string") ||
+    (v.value !== null && typeof v.value !== "string") ||
+    typeof v.enabled !== "boolean" ||
+    typeof v.editable !== "boolean" ||
+    !isStrArray(v.actions) ||
+    (v.bounds !== null && !isBoundsObj(v.bounds)) ||
+    (v.description !== null && typeof v.description !== "string") ||
+    !isStrArray(v.states) ||
+    !isInt(v.depth) ||
+    !isIntArray(v.path) ||
+    (v.stableId !== null && typeof v.stableId !== "string")
+  ) {
+    return false;
+  }
+  if ("context" in v && v.context !== undefined && !isStrArray(v.context)) return false;
+  return true;
+};
+const isOptionalBool = (obj: Record<string, unknown>, key: string): boolean =>
+  !(key in obj) || obj[key] === undefined || typeof obj[key] === "boolean";
+
+function isComputerActionObj(v: unknown): v is ComputerAction {
+  if (!isRecord(v) || typeof v.kind !== "string") return false;
+  switch (v.kind) {
+    case "press":
+      return true;
+    case "move":
+      return isOptionalBool(v, "foreground");
+    case "click":
+      return (
+        (v.button === "left" || v.button === "right") &&
+        (v.count === 1 || v.count === 2) &&
+        isOptionalBool(v, "foreground")
+      );
+    case "scroll":
+      return (
+        isNumBetween(v.dx, -2000, 2000) &&
+        isNumBetween(v.dy, -2000, 2000) &&
+        isOptionalBool(v, "smooth") &&
+        isOptionalBool(v, "foreground")
+      );
+    case "type":
+      return (
+        isStrLen(v.text, 0, 16_384) &&
+        typeof v.replace === "boolean" &&
+        (!("typingDelayMs" in v) ||
+          v.typingDelayMs === undefined ||
+          isIntBetween(v.typingDelayMs, 0, 120))
+      );
+    case "perform":
+      return isStrLen(v.action, 0, 1000);
+    case "key":
+      return (
+        isStrLen(v.key, 1, 64) &&
+        (!("repeat" in v) || v.repeat === undefined || isIntBetween(v.repeat, 1, 50))
+      );
+    case "menu":
+      return (
+        Array.isArray(v.path) &&
+        v.path.length >= 1 &&
+        v.path.length <= 6 &&
+        v.path.every((p) => isStrLen(p, 1, 200))
+      );
+    case "wait":
+      return isIntBetween(v.ms, 0, 5000);
+    case "click_at":
+      return (
+        isImagePoint(v) &&
+        (v.button === "left" || v.button === "right") &&
+        (v.count === 1 || v.count === 2) &&
+        isOptionalBool(v, "foreground")
+      );
+    case "move_at":
+      return isImagePoint(v) && isOptionalBool(v, "foreground");
+    case "drag":
+      return (
+        (!("from" in v) || v.from === undefined || isImagePoint(v.from)) &&
+        (isImagePoint(v.to) || isElementRef(v.to)) &&
+        isOptionalBool(v, "foreground")
+      );
+    case "wait_for":
+      return (
+        (!("name" in v) || v.name === undefined || isStrLen(v.name, 0, 500)) &&
+        (!("role" in v) || v.role === undefined || isStrLen(v.role, 0, 64)) &&
+        (!("text" in v) || v.text === undefined || isStrLen(v.text, 0, 16_384)) &&
+        isOptionalBool(v, "disappear") &&
+        isIntBetween(v.timeoutMs, 100, 10_000)
+      );
+    case "stage":
+      return (
+        (!("width" in v) || v.width === undefined || isIntBetween(v.width, 100, 10_000)) &&
+        (!("height" in v) || v.height === undefined || isIntBetween(v.height, 100, 10_000)) &&
+        (!("x" in v) || v.x === undefined || isNumBetween(v.x, -20_000, 100_000)) &&
+        (!("y" in v) || v.y === undefined || isNumBetween(v.y, -20_000, 100_000)) &&
+        isOptionalBool(v, "center")
+      );
+    default:
+      return false;
+  }
+}
+
+function isSnapshotOptionsObj(v: unknown): v is SnapshotOptions {
+  if (!isRecord(v)) return false;
+  if (
+    !isIntBetween(v.offset, 0, 100_000) ||
+    !isIntBetween(v.limit, 1, 1000) ||
+    typeof v.includeOffscreen !== "boolean"
+  ) {
+    return false;
+  }
+  if ("query" in v && v.query !== undefined && !isStrLen(v.query, 0, 200)) return false;
+  if ("roles" in v && v.roles !== undefined && !isStrArray(v.roles, 64)) return false;
+  if ("root" in v && v.root !== undefined && !isElementTargetObj(v.root)) return false;
+  return true;
+}
+
+/**
+ * Strictly validates one JSON worker request line without importing `effect/Schema`,
+ * keeping worker cold-start lean while never echoing malformed input.
+ */
+export function parseWorkerRequest(line: string): WorkerRequest {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    throw new Error("Invalid worker request");
+  }
+  if (!isRecord(parsed) || typeof parsed.kind !== "string") {
+    throw new Error("Invalid worker request");
+  }
+  switch (parsed.kind) {
+    case "permissions": {
+      if (!isOptionalBool(parsed, "includeWindows")) throw new Error("Invalid worker request");
+      return parsed.includeWindows !== undefined
+        ? { kind: "permissions", includeWindows: parsed.includeWindows as boolean }
+        : { kind: "permissions" };
+    }
+    case "open": {
+      if (typeof parsed.app !== "string" || typeof parsed.activate !== "boolean") {
+        throw new Error("Invalid worker request");
+      }
+      return { kind: "open", app: parsed.app, activate: parsed.activate };
+    }
+    case "snapshot": {
+      if (
+        typeof parsed.app !== "string" ||
+        typeof parsed.includeImage !== "boolean" ||
+        !isSnapshotOptionsObj(parsed.options)
+      ) {
+        throw new Error("Invalid worker request");
+      }
+      if (
+        "imageFormat" in parsed &&
+        parsed.imageFormat !== undefined &&
+        parsed.imageFormat !== "png" &&
+        parsed.imageFormat !== "jpeg"
+      ) {
+        throw new Error("Invalid worker request");
+      }
+      if (
+        "imageQuality" in parsed &&
+        parsed.imageQuality !== undefined &&
+        !isNumBetween(parsed.imageQuality, 0.1, 1)
+      ) {
+        throw new Error("Invalid worker request");
+      }
+      if (
+        "maxImageSide" in parsed &&
+        parsed.maxImageSide !== undefined &&
+        !isIntBetween(parsed.maxImageSide, 320, 2400)
+      ) {
+        throw new Error("Invalid worker request");
+      }
+      if (!isOptionalBool(parsed, "imageOnly")) throw new Error("Invalid worker request");
+      return parsed as unknown as Extract<WorkerRequest, { kind: "snapshot" }>;
+    }
+    case "action": {
+      if (
+        typeof parsed.app !== "string" ||
+        !isInt(parsed.pid) ||
+        (parsed.target !== null && !isElementTargetObj(parsed.target)) ||
+        !isComputerActionObj(parsed.action)
+      ) {
+        throw new Error("Invalid worker request");
+      }
+      if (
+        "targetQuery" in parsed &&
+        parsed.targetQuery !== undefined &&
+        !isDynamicQuery(parsed.targetQuery)
+      ) {
+        throw new Error("Invalid worker request");
+      }
+      if ("drop" in parsed && parsed.drop !== undefined && !isElementTargetObj(parsed.drop)) {
+        throw new Error("Invalid worker request");
+      }
+      if (
+        "dropQuery" in parsed &&
+        parsed.dropQuery !== undefined &&
+        !isDynamicQuery(parsed.dropQuery)
+      ) {
+        throw new Error("Invalid worker request");
+      }
+      if ("screen" in parsed && parsed.screen !== undefined) {
+        const s = parsed.screen;
+        if (
+          !isRecord(s) ||
+          !isRecord(s.window) ||
+          !isInt(s.window.id) ||
+          !isBoundsObj(s.window.bounds) ||
+          ("from" in s && s.from !== undefined && !isScreenPoint(s.from)) ||
+          ("to" in s && s.to !== undefined && !isScreenPoint(s.to))
+        ) {
+          throw new Error("Invalid worker request");
+        }
+      }
+      return parsed as unknown as Extract<WorkerRequest, { kind: "action" }>;
+    }
+    default:
+      throw new Error("Invalid worker request");
+  }
+}
 
 const MAX_TEXT = 24_000;
 const MAX_VISITED = 6_000;
@@ -80,6 +342,9 @@ const MAX_IMAGE_SIDE = 1600;
  * answers in about 300 ms.
  */
 const NATIVE_CAPTURE_TIMEOUT_MS = 500;
+/** Generous prefetch reuse window for read-only snapshots so long AX walks don't re-capture. */
+const PREFETCHED_CAPTURE_MAX_AGE_MS = 2_500;
+const WAIT_FOR_POLL_MS = 100;
 // How long a type step waits for typed text to show in the field, and at most
 // for it to stop changing; both well inside the driver's 12 s deadline.
 const TYPE_SETTLE_MS = 500;
@@ -493,6 +758,7 @@ export async function resolveAppByName<A extends CachedAppHandle>(params: {
   readonly pidsByWindowName: (name: string) => readonly number[];
   readonly pidsNamed: (name: string) => Promise<readonly number[]>;
   readonly isAlive?: (pid: number) => boolean;
+  readonly hasNativeWindow?: (pid: number, name: string) => boolean;
 }): Promise<(A & { pid: number }) | undefined> {
   const {
     name,
@@ -502,6 +768,7 @@ export async function resolveAppByName<A extends CachedAppHandle>(params: {
     pidsByWindowName,
     pidsNamed: lookupPidsNamed,
     isAlive,
+    hasNativeWindow,
   } = params;
   const tried = new Set<number>();
   let first: (A & { pid: number }) | undefined;
@@ -521,6 +788,9 @@ export async function resolveAppByName<A extends CachedAppHandle>(params: {
     const cached = appCache.get(pid);
     if (cached) {
       if (cached.name === name && (!isAlive || isAlive(pid))) {
+        if (hasNativeWindow && hasNativeWindow(pid, name)) {
+          return { app: cached, hasWindow: true };
+        }
         try {
           const hasWindow = (await cached.children()).some(isWindow);
           return { app: cached, hasWindow };
@@ -602,6 +872,7 @@ async function appByName(
     pidsByWindowName: (appName) => native.pidsByWindowName(appName),
     pidsNamed,
     isAlive: isPidAlive,
+    hasNativeWindow: (pid, appName) => native.hasOnScreenWindow(pid, appName),
   });
 }
 
@@ -699,6 +970,179 @@ async function resolve(app: App, target: ElementTarget): Promise<Resolved | unde
     }
   }
   return matches.length === 1 ? matches[0] : undefined;
+}
+
+type DynamicLookupNode<Self extends DynamicLookupNode<Self> = DynamicLookupNode<any>> = Pick<
+  Element,
+  | "pid"
+  | "role"
+  | "raw"
+  | "bounds"
+  | "name"
+  | "value"
+  | "description"
+  | "enabled"
+  | "editable"
+  | "actions"
+  | "focused"
+  | "selected"
+  | "checked"
+  | "expanded"
+  | "stableId"
+> & {
+  children: () => Promise<readonly Self[]>;
+};
+
+/**
+ * Dynamically resolves a `{ name, role? }` target against the live AX tree when
+ * a batch step targets an element that appeared mid-batch (e.g. a sheet or popover).
+ * Requires a unique enabled, non-secure match inside the app's own windows.
+ */
+export async function resolveByQuery<N extends DynamicLookupNode<N>>(
+  app: { readonly pid: number; readonly children: () => Promise<readonly N[]> },
+  query: DynamicTargetQuery,
+): Promise<
+  | {
+      readonly resolved: {
+        readonly element: N;
+        readonly window: N | undefined;
+        readonly path: readonly number[];
+      };
+      readonly target: ElementTarget;
+    }
+  | undefined
+> {
+  const children = await app.children();
+  const scopes = children.flatMap((child, index) =>
+    isWindow(child) ? [{ element: child, path: [index] }] : [],
+  );
+  const matches: Array<{
+    readonly element: N;
+    readonly window: N;
+    readonly path: readonly number[];
+  }> = [];
+  let visited = 0;
+  for (const scope of scopes) {
+    const queue = [scope];
+    while (queue.length && matches.length < 2) {
+      if (visited >= RELOCATION_VISIT_LIMIT) return undefined;
+      const next = queue.shift()!;
+      visited++;
+      if (secure(next.element) || (next.element.pid !== null && next.element.pid !== app.pid))
+        continue;
+      if (
+        next.element.enabled &&
+        next.element.name === query.name &&
+        (query.role === undefined || next.element.role === query.role)
+      ) {
+        matches.push({ element: next.element, window: scope.element, path: next.path });
+      }
+      if (matches.length >= 2) break;
+      const kids = await next.element.children().catch(() => [] as readonly N[]);
+      for (let index = 0; index < kids.length; index++) {
+        queue.push({ element: kids[index]!, path: [...next.path, index] });
+      }
+    }
+  }
+  if (matches.length !== 1) return undefined;
+  const hit = matches[0]!;
+  const el = hit.element;
+  const target: ElementTarget = {
+    ref: 0,
+    role: el.role,
+    name: el.name,
+    value: clippedValue(el),
+    enabled: el.enabled,
+    editable: el.editable,
+    actions: [...el.actions],
+    bounds: el.bounds,
+    description: el.description?.slice(0, 500) ?? null,
+    states: elementStates(el),
+    depth: hit.path.length,
+    path: [...hit.path],
+    stableId: el.stableId,
+  };
+  return { resolved: { element: el, window: hit.window, path: hit.path }, target };
+}
+
+/**
+ * Early-exit bounded poll over the live AX tree until an element matching `criteria`
+ * appears (or disappears when `criteria.disappear` is true).
+ */
+export async function waitForElement<N extends DynamicLookupNode<N>>(params: {
+  readonly root: () => N;
+  readonly appPid: number;
+  readonly criteria: Extract<ComputerAction, { kind: "wait_for" }>;
+  readonly now?: () => number;
+  readonly sleep?: (ms: number) => Promise<void>;
+  readonly pollMs?: number;
+}): Promise<WorkerResponse> {
+  const {
+    root,
+    appPid,
+    criteria,
+    now = () => performance.now(),
+    sleep = (ms) => NodeTimersPromises.setTimeout(ms),
+    pollMs = WAIT_FOR_POLL_MS,
+  } = params;
+  const terms = queryTerms(criteria.text);
+  const deadline = now() + criteria.timeoutMs;
+  const wantDisappear = criteria.disappear === true;
+
+  const findFirst = async (): Promise<N | undefined> => {
+    const start = root();
+    const stack: Array<{ readonly node: N; readonly depth: number }> = [{ node: start, depth: 0 }];
+    let visited = 0;
+    while (stack.length > 0 && visited < RELOCATION_VISIT_LIMIT) {
+      if (now() >= deadline) break;
+      const { node, depth } = stack.pop()!;
+      visited++;
+      if (node.pid !== null && node.pid !== appPid) continue;
+      if (depth > 0 && node.role === "application") continue;
+      if (secure(node)) continue;
+      if (depth > 0) {
+        const roleOk = criteria.role === undefined || node.role === criteria.role;
+        const nameOk = criteria.name === undefined || node.name === criteria.name;
+        const textOk =
+          terms.length === 0 ||
+          matchesQuery(terms, {
+            name: node.name,
+            value: clippedValue(node),
+            description: node.description?.slice(0, 500) ?? null,
+          });
+        if (roleOk && nameOk && textOk) return node;
+      }
+      if (depth >= MAX_DEPTH) continue;
+      const kids = await node.children().catch(() => [] as readonly N[]);
+      for (let i = kids.length - 1; i >= 0; i--) {
+        stack.push({ node: kids[i]!, depth: depth + 1 });
+      }
+    }
+    return undefined;
+  };
+
+  while (true) {
+    const match = await findFirst();
+    if (!wantDisappear && match) {
+      return {
+        ok: true,
+        via: "wait_for",
+        ...(match.bounds ? { targetBounds: match.bounds } : {}),
+      };
+    }
+    if (wantDisappear && !match) {
+      return { ok: true, via: "wait_for" };
+    }
+    const remaining = deadline - now();
+    if (remaining <= 0) {
+      return {
+        ok: false,
+        code: "target_changed",
+        detail: { stage: "action", reason: "timeout" },
+      };
+    }
+    await sleep(Math.min(pollMs, Math.max(10, Math.round(remaining))));
+  }
 }
 
 /** Roles that open and close. */
@@ -1017,6 +1461,12 @@ export function agentMenuBarTitles(titles: readonly (string | null)[]): string[]
   return [application, ...rest].filter((title): title is string => Boolean(title));
 }
 
+type CaptureOptions = {
+  readonly format: WindowImageFormat;
+  readonly quality: number;
+  readonly maxSide: number;
+};
+
 async function takeSnapshot(
   native: MacNative,
   app: App & { pid: number },
@@ -1024,6 +1474,39 @@ async function takeSnapshot(
   stage: (value: FailureStage) => void,
 ): Promise<WorkerResponse> {
   const { options } = request;
+  const captureOpts: CaptureOptions = {
+    format: request.imageFormat ?? "png",
+    quality: request.imageQuality ?? 0.82,
+    maxSide: request.maxImageSide ?? MAX_IMAGE_SIDE,
+  };
+  // Image-only fast path (e.g. computer_action with snapshot: "none" and includeImage: true):
+  // skips the entire AX tree walk and menu enumeration.
+  if (request.imageOnly && request.includeImage) {
+    stage("capture");
+    const frontmost = native.frontmostPid() === app.pid;
+    const captured = await captureWindow(
+      native,
+      app,
+      undefined,
+      false,
+      undefined,
+      undefined,
+      captureOpts,
+    );
+    if ("ok" in captured) return captured;
+    return {
+      ok: true,
+      snapshot: {
+        app: app.name,
+        pid: app.pid,
+        elements: [],
+        truncated: false,
+        offscreen: 0,
+        frontmost,
+        image: captured,
+      },
+    };
+  }
   // The wait below counts against the walk budget, so the reply stays in time.
   const started = performance.now();
   // Electron web elements list press before this, so the check after the walk
@@ -1054,7 +1537,7 @@ async function takeSnapshot(
         readonly windowId: number;
         readonly bounds: Rect;
         readonly startedAt: number;
-        readonly promise: Promise<WindowPngBufferResult | undefined>;
+        readonly promise: Promise<WindowImageResult | undefined>;
       }
     | undefined;
   if (request.includeImage && !options.root && native.canCaptureScreen()) {
@@ -1068,7 +1551,10 @@ async function takeSnapshot(
         bounds: candidate.bounds,
         startedAt: performance.now(),
         promise: native
-          .windowPngBuffer(candidate.id, MAX_IMAGE_SIDE, NATIVE_CAPTURE_TIMEOUT_MS)
+          .windowImageBuffer(candidate.id, captureOpts.maxSide, NATIVE_CAPTURE_TIMEOUT_MS, {
+            format: captureOpts.format,
+            quality: captureOpts.quality,
+          })
           .catch(() => undefined),
       };
     }
@@ -1145,6 +1631,7 @@ async function takeSnapshot(
       options.root !== undefined,
       options.root ? undefined : walk.firstWindowBounds,
       prefetchedCapture,
+      captureOpts,
     );
     if ("ok" in captured) return captured;
     image = captured;
@@ -1168,6 +1655,39 @@ async function takeSnapshot(
 /** PNG dimensions from its IHDR chunk. */
 const pngSize = (png: Buffer) => ({ width: png.readUInt32BE(16), height: png.readUInt32BE(20) });
 
+/** JPEG dimensions from its SOF0/SOF1/SOF2/SOF3 marker segment. */
+export function jpegSize(
+  jpg: Buffer,
+): { readonly width: number; readonly height: number } | undefined {
+  if (jpg.length < 4 || jpg[0] !== 0xff || jpg[1] !== 0xd8) return undefined;
+  let offset = 2;
+  while (offset + 4 <= jpg.length) {
+    if (jpg[offset] !== 0xff) {
+      offset++;
+      continue;
+    }
+    while (offset < jpg.length && jpg[offset] === 0xff) offset++;
+    if (offset >= jpg.length) break;
+    const marker = jpg[offset++]!;
+    if (marker === 0xd9 || marker === 0xda) break; // EOI or SOS
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
+    if (offset + 2 > jpg.length) break;
+    const length = jpg.readUInt16BE(offset);
+    if (length < 2 || offset + length > jpg.length) break;
+    if (
+      (marker >= 0xc0 && marker <= 0xc3) ||
+      (marker >= 0xc5 && marker <= 0xc7) ||
+      (marker >= 0xc9 && marker <= 0xcb) ||
+      (marker >= 0xcd && marker <= 0xcf)
+    ) {
+      if (offset + 7 > jpg.length) break;
+      return { height: jpg.readUInt16BE(offset + 3), width: jpg.readUInt16BE(offset + 5) };
+    }
+    offset += length;
+  }
+  return undefined;
+}
+
 /**
  * Captures one window by its window-server id. This works while the window is
  * behind other apps' windows and never includes them.
@@ -1182,8 +1702,9 @@ async function captureWindow(
     readonly windowId: number;
     readonly bounds: Rect;
     readonly startedAt: number;
-    readonly promise: Promise<WindowPngBufferResult | undefined>;
+    readonly promise: Promise<WindowImageResult | undefined>;
   },
+  captureOpts: CaptureOptions = { format: "png", quality: 0.82, maxSide: MAX_IMAGE_SIDE },
 ): Promise<NonNullable<NativeSnapshot["image"]> | WorkerResponse> {
   if (!native.canCaptureScreen())
     return {
@@ -1216,38 +1737,59 @@ async function captureWindow(
     prefetched &&
     prefetched.windowId === match.id &&
     sameWindowBounds(prefetched.bounds, match.bounds) &&
-    performance.now() - prefetched.startedAt <= 500
+    performance.now() - prefetched.startedAt <= PREFETCHED_CAPTURE_MAX_AGE_MS
       ? await prefetched.promise.catch(() => undefined)
       : await native
-          .windowPngBuffer(match.id, MAX_IMAGE_SIDE, NATIVE_CAPTURE_TIMEOUT_MS)
+          .windowImageBuffer(match.id, captureOpts.maxSide, NATIVE_CAPTURE_TIMEOUT_MS, {
+            format: captureOpts.format,
+            quality: captureOpts.quality,
+          })
           .catch(() => undefined);
   if (inMemory) {
     if (inMemory.data.length > 8 * 1024 * 1024) return { ok: false, code: "failed" };
     return {
       data: inMemory.data.toString("base64"),
-      mimeType: "image/png",
+      mimeType: inMemory.mimeType,
       width: inMemory.width,
       height: inMemory.height,
       window: { id: match.id, bounds: match.bounds },
     };
   }
-  const file = NodePath.join(NodeOS.tmpdir(), captureFileName(process.pid, match.id));
+  const isJpeg = captureOpts.format === "jpeg";
+  const file = NodePath.join(
+    NodeOS.tmpdir(),
+    captureFileName(process.pid, match.id, isJpeg ? "jpg" : "png"),
+  );
   try {
     // Fallback to screencapture + sips only when in-memory window capture returned undefined.
-    await execFile("/usr/sbin/screencapture", ["-x", "-o", "-t", "png", `-l${match.id}`, file], {
-      timeout: 5_000,
-    });
-    let png = await NodeFSP.readFile(file);
-    let size = pngSize(png);
-    if (Math.max(size.width, size.height) > MAX_IMAGE_SIDE) {
-      await execFile("/usr/bin/sips", ["-Z", String(MAX_IMAGE_SIDE), file], { timeout: 5_000 });
-      png = await NodeFSP.readFile(file);
-      size = pngSize(png);
+    await execFile(
+      "/usr/sbin/screencapture",
+      ["-x", "-o", "-t", isJpeg ? "jpg" : "png", `-l${match.id}`, file],
+      { timeout: 5_000 },
+    );
+    let bytes = await NodeFSP.readFile(file);
+    let size = isJpeg ? jpegSize(bytes) : pngSize(bytes);
+    if (!size) return { ok: false, code: "failed" };
+    if (Math.max(size.width, size.height) > captureOpts.maxSide) {
+      const sipsArgs = isJpeg
+        ? [
+            "-Z",
+            String(captureOpts.maxSide),
+            "--setProperty",
+            "formatOptions",
+            String(Math.round(captureOpts.quality * 100)),
+            file,
+          ]
+        : ["-Z", String(captureOpts.maxSide), file];
+      await execFile("/usr/bin/sips", sipsArgs, { timeout: 5_000 });
+      bytes = await NodeFSP.readFile(file);
+      size = isJpeg ? jpegSize(bytes) : pngSize(bytes);
+      if (!size) return { ok: false, code: "failed" };
     }
-    if (png.length > 8 * 1024 * 1024) return { ok: false, code: "failed" };
+    if (bytes.length > 8 * 1024 * 1024) return { ok: false, code: "failed" };
     return {
-      data: png.toString("base64"),
-      mimeType: "image/png",
+      data: bytes.toString("base64"),
+      mimeType: isJpeg ? "image/jpeg" : "image/png",
       ...size,
       window: { id: match.id, bounds: match.bounds },
     };
@@ -1487,12 +2029,8 @@ type WorkerSession = {
 };
 
 /**
- * Runs `post` while a background app believes it is active with `window` as key:
- * a press to a believed-inactive app raises its window, Chromium drops mouse
- * moves unless its window is key, and keys go to the key window even when
- * accessibility focused an element in another. In session mode the virtual
- * activation lease stays held across steps and is released before snapshots,
- * failures, non-action requests, or session end. The front app is never told anything.
+ * Runs `post` under a virtual background activation lease so target windows accept
+ * posted mouse/key input without raising. The front app is never notified.
  */
 async function whileActive<A>(
   session: WorkerSession,
@@ -1613,6 +2151,64 @@ function keyWindowForDirect(
 }
 
 /**
+ * Breaks a scroll delta into 12–16 ease-out cubic 60Hz micro-wheel frames (~190–256 ms)
+ * whose integer deltas sum exactly to `(Math.round(dx), Math.round(dy))`.
+ */
+export function smoothScrollFrames(
+  dx: number,
+  dy: number,
+): ReadonlyArray<{ readonly dx: number; readonly dy: number; readonly delayMs: number }> {
+  const totalX = Math.round(dx);
+  const totalY = Math.round(dy);
+  if (totalX === 0 && totalY === 0) return [];
+  const mag = Math.hypot(totalX, totalY);
+  const steps = Math.max(12, Math.min(16, Math.round(11 + mag / 180)));
+  const frameDelayMs = 16;
+  const frames: Array<{ readonly dx: number; readonly dy: number; readonly delayMs: number }> = [];
+  let prevX = 0;
+  let prevY = 0;
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps;
+    const eased = 1 - (1 - t) * (1 - t) * (1 - t);
+    const nextX = i === steps ? totalX : Math.round(totalX * eased);
+    const nextY = i === steps ? totalY : Math.round(totalY * eased);
+    const stepX = nextX - prevX;
+    const stepY = nextY - prevY;
+    prevX = nextX;
+    prevY = nextY;
+    if (stepX !== 0 || stepY !== 0) {
+      frames.push({ dx: stepX, dy: stepY, delayMs: frameDelayMs });
+    }
+  }
+  return frames;
+}
+
+/**
+ * Picks the app's key window for untargeted keyboard input (such as untargeted `type`),
+ * reusing any active lease first so background apps never drop keystrokes.
+ */
+function keyWindowForApp(
+  native: Pick<MacNative, "frontmostPid" | "windows"> & {
+    readonly focusedWindowBounds?: (pid: number) => Rect | null;
+  },
+  pid: number,
+  lease: ActivationLease,
+): PointerWindow | undefined {
+  if (native.frontmostPid() === pid) return undefined;
+  const current = lease.current();
+  if (current && current.pid === pid) return current.window;
+  const windows = native.windows(pid).filter((item) => item.layer === 0);
+  if (windows.length === 0) return undefined;
+  const focusedBounds = native.focusedWindowBounds?.(pid);
+  if (focusedBounds) {
+    const matched = windows.find((item) => sameWindowBounds(item.bounds, focusedBounds));
+    if (matched) return { id: matched.id, bounds: matched.bounds };
+  }
+  const top = windows[0]!;
+  return { id: top.id, bounds: top.bounds };
+}
+
+/**
  * Delivers a pointer-only step on an element to the app in the background:
  * through the pressable element at the point for a single left click, else as
  * pointer events posted to the app and addressed to `window`. The app stays
@@ -1627,7 +2223,12 @@ async function postPointer(
   action:
     | { readonly kind: "move" }
     | { readonly kind: "click"; readonly button: "left" | "right"; readonly count: 1 | 2 }
-    | { readonly kind: "scroll"; readonly dx: number; readonly dy: number },
+    | {
+        readonly kind: "scroll";
+        readonly dx: number;
+        readonly dy: number;
+        readonly smooth?: boolean;
+      },
   pressFirst = true,
 ): Promise<WorkerResponse> {
   if (
@@ -1639,6 +2240,18 @@ async function postPointer(
   )
     return { ok: true, via: "accessibility" };
   if (action.kind === "scroll") {
+    if (action.smooth) {
+      const frames = smoothScrollFrames(action.dx, action.dy);
+      await whileActive(session, native, pid, window, async () => {
+        native.postMouse(pid, window, point, { kind: "move", button: "left", clickState: 0 });
+        for (let i = 0; i < frames.length; i++) {
+          if (i > 0) await NodeTimersPromises.setTimeout(frames[i]!.delayMs);
+          native.postScroll(pid, window, point, wheelDeltas(frames[i]!.dx, frames[i]!.dy));
+        }
+      });
+      session.markSettled();
+      return { ok: true, via: "pointer_event" };
+    }
     native.postMouse(pid, window, point, { kind: "move", button: "left", clickState: 0 });
     native.postScroll(pid, window, point, wheelDeltas(action.dx, action.dy));
     return { ok: true, via: "pointer_event" };
@@ -1752,7 +2365,9 @@ async function pointerGesture(
     : screen?.from;
   let to = screen?.to;
   let dropWindow: Element | undefined;
+  let hasDropElement = false;
   if (request.drop) {
+    hasDropElement = true;
     const drop = await resolve(app, request.drop);
     if (
       !drop ||
@@ -1762,6 +2377,17 @@ async function pointerGesture(
       return { ok: false, code: "target_changed" };
     to = asPoint(pointerTarget(drop.element.bounds, drop.window?.bounds ?? null));
     dropWindow = drop.window;
+  } else if (request.dropQuery) {
+    hasDropElement = true;
+    const dynamicDrop = await resolveByQuery(app, request.dropQuery);
+    if (!dynamicDrop) return { ok: false, code: "target_changed" };
+    to = asPoint(
+      pointerTarget(
+        dynamicDrop.resolved.element.bounds,
+        dynamicDrop.resolved.window?.bounds ?? null,
+      ),
+    );
+    dropWindow = dynamicDrop.resolved.window;
   }
   if (!from || !to) return { ok: false, code: "input_requires_foreground" };
   if (!action.foreground) {
@@ -1773,7 +2399,7 @@ async function pointerGesture(
       !target ||
       !within(from, target.bounds) ||
       (source && windowFor(windows, source.window?.bounds ?? null, from)?.id !== target.id) ||
-      (request.drop && windowFor(windows, dropWindow?.bounds ?? null, to)?.id !== target.id)
+      (hasDropElement && windowFor(windows, dropWindow?.bounds ?? null, to)?.id !== target.id)
     )
       return { ok: false, code: "input_requires_foreground" };
     await postTransitions(session, native, app.pid, target, dragTransitions(from, to));
@@ -1914,12 +2540,37 @@ async function valueAfterTyping(
   return { value, waited: waited > 0 };
 }
 
-/** Posts `text` to the app's focused element as one key press per character. */
-function postText(native: Pick<MacNative, "postKey">, pid: number, text: string) {
+/**
+ * Posts `text` to the app's focused element as one key press per character.
+ * When `typingDelayMs > 0`, paces characters naturally with slight organic cadence;
+ * when `0` (default), posts in an instant burst with zero awaits.
+ */
+export async function postText(
+  native: Pick<MacNative, "postKey">,
+  pid: number,
+  text: string,
+  typingDelayMs = 0,
+  sleep: (ms: number) => Promise<void> = (ms) => NodeTimersPromises.setTimeout(ms),
+): Promise<void> {
+  if (typingDelayMs <= 0) {
+    for (const character of text) {
+      const key = textKey(character);
+      native.postKey(pid, key.keyCode, true, 0, key.text);
+      native.postKey(pid, key.keyCode, false, 0, key.text);
+    }
+    return;
+  }
+  let index = 0;
   for (const character of text) {
+    if (index > 0) {
+      const jitter = (((index * 17) % 7) - 3) * 0.05;
+      const delay = Math.max(1, Math.round(typingDelayMs * (1 + jitter)));
+      await sleep(delay);
+    }
     const key = textKey(character);
     native.postKey(pid, key.keyCode, true, 0, key.text);
     native.postKey(pid, key.keyCode, false, 0, key.text);
+    index++;
   }
 }
 
@@ -1956,7 +2607,9 @@ async function typeText(
       // Focus can stay on another field, so trust a selection only where the target's value is.
       const focus = native.focusedText(pid);
       const selected = focus?.value === before ? focus.selected : null;
-      postText(native, pid, action.text);
+      await postText(native, pid, action.text, action.typingDelayMs ?? 0);
+      if (action.typingDelayMs && action.typingDelayMs > 0 && action.text.length > 0)
+        session.markSettled();
       return took(selected);
     },
   );
@@ -2101,7 +2754,9 @@ export async function tryDirectAction(
     if (!target.editable) {
       return await whileActive(session, native, pid, keyWin, async () => {
         if (!(await focusDirectElement(direct))) return { kind: "fallback" } as const;
-        postText(native, pid, action.text);
+        await postText(native, pid, action.text, action.typingDelayMs ?? 0);
+        if (action.typingDelayMs && action.typingDelayMs > 0 && action.text.length > 0)
+          session.markSettled();
         return { kind: "done", response: { ok: true, via: "keyboard_event" } } as const;
       });
     }
@@ -2111,7 +2766,9 @@ export async function tryDirectAction(
       if (!(await focusDirectElement(direct))) return { kind: "fallback" } as const;
       const focus = native.focusedText(pid);
       const selected = focus?.value === before ? focus.selected : null;
-      postText(native, pid, action.text);
+      await postText(native, pid, action.text, action.typingDelayMs ?? 0);
+      if (action.typingDelayMs && action.typingDelayMs > 0 && action.text.length > 0)
+        session.markSettled();
       const { value, waited } = await directValueAfterTyping(
         direct,
         before,
@@ -2142,12 +2799,29 @@ async function act(
     session.markSettled();
     return { ok: true };
   }
+  if (action.kind === "wait_for") {
+    const result = await waitForElement({
+      root: () => app.asElement(),
+      appPid: app.pid,
+      criteria: action,
+    });
+    if (result.ok) session.markSettled();
+    return result;
+  }
+  if (action.kind === "stage") {
+    const staged = native.stageWindow(app.pid, action);
+    if (!staged) return { ok: false, code: "target_changed" };
+    session.markSettled();
+    return { ok: true, via: "accessibility", targetBounds: staged.bounds };
+  }
   if (action.kind === "menu") return pressMenuPath(native, app.pid, action.path);
 
   const directOutcome = await tryDirectAction(native, session, app.pid, request);
   if (directOutcome.kind === "done") return directOutcome.response;
 
   let resolved: Resolved | undefined;
+  let effectiveTarget: ElementTarget | null = request.target;
+  let dynamicBounds: Rect | undefined;
   if (request.target) {
     resolved = await resolve(app, request.target);
     if (
@@ -2157,49 +2831,71 @@ async function act(
       (resolved.element.pid !== null && resolved.element.pid !== app.pid)
     )
       return { ok: false, code: "target_changed" };
+  } else if (request.targetQuery) {
+    const dynamic = await resolveByQuery(app, request.targetQuery);
+    if (!dynamic) return { ok: false, code: "target_changed" };
+    resolved = dynamic.resolved;
+    effectiveTarget = dynamic.target;
+    dynamicBounds = dynamic.resolved.element.bounds ?? undefined;
   }
-  if (directOutcome.kind === "accessibility_insert" && action.kind === "type" && request.target) {
+  const withDynamicBounds = (response: WorkerResponse): WorkerResponse =>
+    response.ok && dynamicBounds && !response.targetBounds
+      ? { ...response, targetBounds: dynamicBounds }
+      : response;
+  if (directOutcome.kind === "accessibility_insert" && action.kind === "type" && effectiveTarget) {
     if (!resolved) return { ok: false, code: "target_changed" };
     if (!resolved.element.editable) return { ok: false, code: "unsupported_action" };
     await resolved.element.typeText(action.text);
     const { value, waited } = await valueAfterTyping(
       resolved.element,
-      request.target,
+      effectiveTarget,
       directOutcome.before,
       action,
     );
     if (waited) session.markSettled();
     return typeTookEffect(directOutcome.before, value, action.text, false)
-      ? { ok: true, via: "accessibility" }
+      ? withDynamicBounds({ ok: true, via: "accessibility" })
       : { ok: false, code: "failed" };
   }
   if (action.kind === "key") {
     const target = resolved;
     if (!target) return pressKey(native, app.pid, action);
-    return whileActive(
+    return withDynamicBounds(
+      await whileActive(
+        session,
+        native,
+        app.pid,
+        keyWindowFor(native, app.pid, target.window),
+        async () => {
+          await focusElement(target.element);
+          return pressKey(native, app.pid, action);
+        },
+      ),
+    );
+  }
+  if (action.kind === "type" && !effectiveTarget) {
+    // Like press: keys go to whatever has focus, inside whileActive so background apps
+    // never drop keystrokes. A value can only be replaced on a target.
+    if (action.replace) return { ok: false, code: "unsupported_action" };
+    await whileActive(
       session,
       native,
       app.pid,
-      keyWindowFor(native, app.pid, target.window),
+      keyWindowForApp(native, app.pid, session.lease),
       async () => {
-        await focusElement(target.element);
-        return pressKey(native, app.pid, action);
+        await postText(native, app.pid, action.text, action.typingDelayMs ?? 0);
+        if (action.typingDelayMs && action.typingDelayMs > 0 && action.text.length > 0)
+          session.markSettled();
       },
     );
-  }
-  if (action.kind === "type" && !request.target) {
-    // Like press: keys go to whatever has focus. A value can only be replaced on a target.
-    if (action.replace) return { ok: false, code: "unsupported_action" };
-    postText(native, app.pid, action.text);
     return { ok: true, via: "keyboard_event" };
   }
   if (action.kind === "click_at" || action.kind === "move_at" || action.kind === "drag")
-    return pointerGesture(xa11y, native, session, app, request, resolved);
-  if (!resolved) return { ok: false, code: "target_changed" };
+    return withDynamicBounds(await pointerGesture(xa11y, native, session, app, request, resolved));
+  if (!resolved || !effectiveTarget) return { ok: false, code: "target_changed" };
   const { element, window } = resolved;
   if (action.kind === "type") {
-    if (!request.target || (action.replace && !element.editable))
-      return { ok: false, code: "unsupported_action" };
+    if (action.replace && !element.editable) return { ok: false, code: "unsupported_action" };
     if (!element.editable) {
       // Some fields, such as Slack's search box, take keys but not accessibility text.
       await whileActive(
@@ -2209,23 +2905,33 @@ async function act(
         keyWindowFor(native, app.pid, window),
         async () => {
           await focusElement(element);
-          postText(native, app.pid, action.text);
+          await postText(native, app.pid, action.text, action.typingDelayMs ?? 0);
+          if (action.typingDelayMs && action.typingDelayMs > 0 && action.text.length > 0)
+            session.markSettled();
         },
       );
-      return { ok: true, via: "keyboard_event" };
+      return withDynamicBounds({ ok: true, via: "keyboard_event" });
     }
-    return typeText(session, native, app.pid, resolved, request.target, action);
+    return withDynamicBounds(
+      await typeText(session, native, app.pid, resolved, effectiveTarget, action),
+    );
   }
+  // Resolve custom action display titles when the element was looked up dynamically.
+  const effectiveAction =
+    action.kind === "perform" && request.targetQuery
+      ? { ...action, action: listedAction(element.actions, action.action) ?? action.action }
+      : action;
   // foreground: true asks for the real pointer, so it skips accessibility shortcuts.
-  const foreground = "foreground" in action && action.foreground === true;
-  const inWeb = clickNeedsPointer(action, element.role, true)
+  const foreground = "foreground" in effectiveAction && effectiveAction.foreground === true;
+  const smoothScroll = effectiveAction.kind === "scroll" && effectiveAction.smooth === true;
+  const inWeb = clickNeedsPointer(effectiveAction, element.role, true)
     ? await insideWebArea(element)
     : undefined;
-  const pointerOnly = inWeb === true;
+  const pointerOnly = inWeb === true || smoothScroll;
   if (
-    action.kind === "click" &&
-    action.button === "left" &&
-    action.count === 1 &&
+    effectiveAction.kind === "click" &&
+    effectiveAction.button === "left" &&
+    effectiveAction.count === 1 &&
     !foreground &&
     !pointerOnly
   ) {
@@ -2233,42 +2939,41 @@ async function act(
     if (row) {
       try {
         await row.select();
-        return { ok: true, via: "accessibility" };
+        return withDynamicBounds({ ok: true, via: "accessibility" });
       } catch {
         // A row xa11y cannot select still gets the press or posted click below.
       }
     }
   }
-  if (action.kind === "perform" && action.action === "open") {
+  if (effectiveAction.kind === "perform" && effectiveAction.action === "open") {
     const opened = await openFromFileDialog(element);
-    if (opened) return opened;
+    if (opened) return withDynamicBounds(opened);
   }
   const background =
-    foreground || pointerOnly ? undefined : backgroundAction(action, element.actions);
+    foreground || pointerOnly ? undefined : backgroundAction(effectiveAction, element.actions);
   if (background) {
     await element.performAction(background);
-    return { ok: true, via: "accessibility" };
+    return withDynamicBounds({ ok: true, via: "accessibility" });
   }
-  if (action.kind === "scroll" && !foreground) {
+  if (effectiveAction.kind === "scroll" && !foreground && !smoothScroll) {
     // Scroll views usually own the page actions; walk up from the element.
-    const name = scrollPageAction(action.dx, action.dy);
+    const name = scrollPageAction(effectiveAction.dx, effectiveAction.dy);
     let ancestor = await element.parent();
     for (let level = 0; ancestor && level < 8; level++) {
       if (ancestor.actions.includes(name)) {
         await ancestor.performAction(name);
-        return { ok: true, via: "accessibility" };
+        return withDynamicBounds({ ok: true, via: "accessibility" });
       }
       ancestor = await ancestor.parent();
     }
   }
-  if (action.kind === "press" || action.kind === "perform")
+  if (effectiveAction.kind === "press" || effectiveAction.kind === "perform")
     return { ok: false, code: "unsupported_action" };
   // A posted click needs the item on screen; sidebars clip or scroll away most of theirs.
   // Element properties are a snapshot, so poll until the item moves into view.
   let shown = resolved;
   if (
-    request.target &&
-    ((element.bounds?.height ?? 0) < 8 || request.target.states.includes("offscreen")) &&
+    ((element.bounds?.height ?? 0) < 8 || effectiveTarget.states.includes("offscreen")) &&
     element.actions.includes("scroll_to_visible")
   ) {
     await element.performAction("scroll_to_visible");
@@ -2292,7 +2997,7 @@ async function act(
           if (!movedIntoView) continue;
         }
       }
-      live = await reread(app, request.target, resolved.path);
+      live = await reread(app, effectiveTarget, resolved.path);
       if (
         live &&
         !sameBounds(live.element.bounds, initialBounds) &&
@@ -2302,31 +3007,49 @@ async function act(
         break;
     }
     live ??=
-      (await reread(app, request.target, resolved.path)) ?? (await resolve(app, request.target));
+      (await reread(app, effectiveTarget, resolved.path)) ?? (await resolve(app, effectiveTarget));
     if (!live) return { ok: false, code: "target_changed" };
     shown = live;
   }
   const point = pointerTarget(shown.element.bounds, shown.window?.bounds ?? null);
   if (!point) return { ok: false, code: "input_requires_foreground" };
-  if (!action.foreground) {
+  if (!effectiveAction.foreground) {
     const at = { x: point[0], y: point[1] };
     const target = windowFor(native.windows(app.pid), shown.window?.bounds ?? null, at);
     if (!target) return { ok: false, code: "input_requires_foreground" };
-    return postPointer(session, native, app.pid, target, at, action, !pointerOnly);
+    return withDynamicBounds(
+      await postPointer(session, native, app.pid, target, at, effectiveAction, !pointerOnly),
+    );
   }
   // Real pointer input moves the user's cursor and lands on whatever window is
   // on top, so it runs only when the app is frontmost and owns the target point.
-  return runPointer(
-    xa11y,
-    native,
-    session,
-    request,
-    [{ x: point[0], y: point[1] }],
-    async (input) => {
-      if (action.kind === "click")
-        await input.click(point, { button: action.button, count: action.count });
-      else if (action.kind === "scroll") await input.scroll(point, action.dx, action.dy);
-    },
+  return withDynamicBounds(
+    await runPointer(
+      xa11y,
+      native,
+      session,
+      request,
+      [{ x: point[0], y: point[1] }],
+      async (input) => {
+        if (effectiveAction.kind === "click")
+          await input.click(point, {
+            button: effectiveAction.button,
+            count: effectiveAction.count,
+          });
+        else if (effectiveAction.kind === "scroll") {
+          if (effectiveAction.smooth) {
+            const frames = smoothScrollFrames(effectiveAction.dx, effectiveAction.dy);
+            for (let i = 0; i < frames.length; i++) {
+              if (i > 0) await NodeTimersPromises.setTimeout(frames[i]!.delayMs);
+              await input.scroll(point, frames[i]!.dx, frames[i]!.dy);
+            }
+            session.markSettled();
+          } else {
+            await input.scroll(point, effectiveAction.dx, effectiveAction.dy);
+          }
+        }
+      },
+    ),
   );
 }
 
@@ -2405,11 +3128,13 @@ async function execute(
         accessibility: native.isAccessibilityTrusted(),
         screenRecording: native.canCaptureScreen(),
       },
+      ...(request.includeWindows ? { windows: native.listWindows() } : {}),
     };
   const focus = focusGuard(native);
   const guarding = focusGuardFor(request);
   if (guarding === "disarm") focus.disarm();
   if (guarding === "arm") focus.arm();
+  let failedOutcome = false;
   try {
     stage("app_lookup");
     if (request.kind === "open") return await openApp(App, native, request, focus, session.cache);
@@ -2417,8 +3142,12 @@ async function execute(
       request.kind === "snapshot"
         ? await appByName(App, native, request.app, session.cache)
         : await appByPid(App, request.pid, request.app, session.cache);
-    if (!app) return { ok: false, code: "app_not_running" };
+    if (!app) {
+      failedOutcome = true;
+      return { ok: false, code: "app_not_running" };
+    }
     if (app.name !== request.app || app.pid === null) {
+      failedOutcome = true;
       if (request.kind === "action") invalidatePid(session.cache, request.pid, request.app);
       return { ok: false, code: "target_changed" };
     }
@@ -2426,12 +3155,22 @@ async function execute(
     focus.watch(attached.pid);
     if (request.kind === "action") {
       stage("action");
-      return await act(xa11y, native, session, attached, request);
+      const result = await act(xa11y, native, session, attached, request);
+      if (!result.ok) failedOutcome = true;
+      return result;
     }
     stage("element_tree");
     return await takeSnapshot(native, attached, request, stage);
+  } catch (cause) {
+    failedOutcome = true;
+    throw cause;
   } finally {
-    focus.finish();
+    const intermediate =
+      session.keepLease &&
+      request.kind === "action" &&
+      !failedOutcome &&
+      !(request.action.kind === "perform" && request.action.action === "raise");
+    focus.finish({ intermediate });
   }
 }
 
@@ -2562,7 +3301,7 @@ export async function runComputerUseWorker(session = false): Promise<void> {
       },
     };
     try {
-      request = decodeRequest(raw);
+      request = parseWorkerRequest(raw);
       // Release any active virtual activation lease before non-action requests.
       const releasedWithSettle = request.kind !== "action" ? await lease.release() : false;
       // AX writes can return before the app handles its events. Yield briefly before the
@@ -2629,6 +3368,7 @@ export async function runComputerUseWorker(session = false): Promise<void> {
     if (!session) await respond(raw);
   } finally {
     await lease.release();
+    guard?.finish();
     guard?.disarm();
   }
 }
