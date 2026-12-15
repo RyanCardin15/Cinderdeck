@@ -1,4 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
+import { computerCursorGlideMs } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
 import * as TestClock from "effect/testing/TestClock";
@@ -69,8 +70,16 @@ describe("agent cursor signals", () => {
     );
   });
 
+  it("computes snappy Fitts's law glide durations across distances", () => {
+    assert.strictEqual(computerCursorGlideMs(0), 70);
+    assert.strictEqual(computerCursorGlideMs(20), 95);
+    assert.isAtLeast(computerCursorGlideMs(400), 195);
+    assert.isAtMost(computerCursorGlideMs(400), 210);
+    assert.strictEqual(computerCursorGlideMs(5000), 240);
+  });
+
   it.effect(
-    "waits for the cursor to land before the step runs, and not at all without a desktop app",
+    "waits exactly durationMs with no post-arrival dead sleep, and not at all without a desktop app",
     () =>
       Effect.gen(function* () {
         const sent: Array<{ readonly durationMs?: number | undefined }> = [];
@@ -90,18 +99,113 @@ describe("agent cursor signals", () => {
         yield* attached
           .point("env:t:codex:s", click, { x: 2000, y: 0 })
           .pipe(Effect.andThen(Deferred.succeed(landed, undefined)), Effect.forkChild);
-        yield* TestClock.adjust("200 millis");
+        yield* TestClock.adjust("1 millis");
         const glide = sent.at(-1)?.durationMs ?? 0;
-        assert.isAbove(glide, 200);
+        assert.isAtLeast(glide, 70);
+        assert.isAtMost(glide, 240);
         assert.isFalse(yield* Deferred.isDone(landed));
-        yield* TestClock.adjust(`${glide} millis`);
+        yield* TestClock.adjust(`${glide - 2} millis`);
+        assert.isFalse(yield* Deferred.isDone(landed));
+        // Lands on the exact millisecond with zero +60ms dead sleep.
+        yield* TestClock.adjust("1 millis");
         yield* Deferred.await(landed);
+
+        // Cross-monitor jump hits the 240ms cap and lands without extra delay.
+        const crossMonitor = yield* Deferred.make<void>();
+        yield* attached
+          .point("env:t:codex:s", click, { x: 7000, y: 0 })
+          .pipe(Effect.andThen(Deferred.succeed(crossMonitor, undefined)), Effect.forkChild);
+        yield* TestClock.adjust("239 millis");
+        assert.strictEqual(sent.at(-1)?.durationMs, 240);
+        assert.isFalse(yield* Deferred.isDone(crossMonitor));
+        yield* TestClock.adjust("1 millis");
+        yield* Deferred.await(crossMonitor);
 
         // Without the desktop app nothing is shown, so nothing waits.
         const headless = yield* AgentCursor.make.pipe(
           Effect.provide(DesktopTelemetryReceiver.layerTest()),
         );
         yield* headless.point("env:t:codex:s", click, { x: 500, y: 500 });
+      }),
+  );
+
+  it.effect("returns immediately with { wait: false } while still emitting the cursor move", () =>
+    Effect.gen(function* () {
+      const sent: Array<{
+        readonly x: number;
+        readonly y: number;
+        readonly durationMs?: number | undefined;
+      }> = [];
+      const attached = yield* AgentCursor.make.pipe(
+        Effect.provide(
+          DesktopTelemetryReceiver.layerTest({
+            showComputerCursor: (cursor) =>
+              Effect.sync(() => {
+                sent.push(cursor);
+                return true;
+              }),
+          }),
+        ),
+      );
+      const move = { kind: "move" } as const;
+      yield* attached.point("env:t:codex:s", move, { x: 1200, y: 600 }, { wait: false });
+      assert.lengthOf(sent, 1);
+      assert.strictEqual(sent[0]?.x, 1200);
+      assert.strictEqual(sent[0]?.y, 600);
+      assert.isAtLeast(sent[0]?.durationMs ?? 0, 70);
+      assert.isAtMost(sent[0]?.durationMs ?? 0, 240);
+    }),
+  );
+
+  it.effect(
+    "plays zero-delay cues when already at the target within PRESENT_MS, and glides again after idle",
+    () =>
+      Effect.gen(function* () {
+        const sent: Array<{
+          readonly cue?: string | undefined;
+          readonly durationMs?: number | undefined;
+        }> = [];
+        const attached = yield* AgentCursor.make.pipe(
+          Effect.provide(
+            DesktopTelemetryReceiver.layerTest({
+              showComputerCursor: (cursor) =>
+                Effect.sync(() => {
+                  sent.push(cursor);
+                  return true;
+                }),
+            }),
+          ),
+        );
+        const click = { kind: "click", button: "left", count: 1 } as const;
+        const type = { kind: "type", text: "hi", replace: false } as const;
+
+        // First move puts the cursor in flight toward (400, 300) without waiting.
+        yield* attached.point("env:t:codex:s", click, { x: 400, y: 300 }, { wait: false });
+        const firstGlide = sent.at(-1)?.durationMs ?? 0;
+        assert.isAbove(firstGlide, 0);
+
+        // Before the glide lands, targeting the same point does not snap with durationMs = 0.
+        yield* attached.point("env:t:codex:s", type, { x: 401, y: 300.5 }, { wait: false });
+        const midFlightGlide = sent.at(-1)?.durationMs ?? 0;
+        assert.isAbove(midFlightGlide, 0);
+
+        // Once the cursor has arrived, a repeat action within < 2px uses durationMs = 0 and does not sleep.
+        yield* TestClock.adjust(`${midFlightGlide} millis`);
+        yield* attached.point("env:t:codex:s", type, { x: 401, y: 300.5 });
+        assert.strictEqual(sent.at(-1)?.cue, "type");
+        assert.strictEqual(sent.at(-1)?.durationMs, 0);
+
+        // Once PRESENT_MS (8s) elapses, the cursor has faded and glides normally again.
+        yield* TestClock.adjust("8001 millis");
+        const fadedMove = yield* Deferred.make<void>();
+        yield* attached
+          .point("env:t:codex:s", click, { x: 401, y: 300.5 })
+          .pipe(Effect.andThen(Deferred.succeed(fadedMove, undefined)), Effect.forkChild);
+        yield* TestClock.adjust("69 millis");
+        assert.strictEqual(sent.at(-1)?.durationMs, 70);
+        assert.isFalse(yield* Deferred.isDone(fadedMove));
+        yield* TestClock.adjust("1 millis");
+        yield* Deferred.await(fadedMove);
       }),
   );
 });

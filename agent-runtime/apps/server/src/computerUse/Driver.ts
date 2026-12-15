@@ -13,8 +13,9 @@ import {
   captureFilePrefix,
   ComputerUseError,
   MAX_REQUEST_BYTES,
-  WorkerResponse,
+  type NativeSnapshot,
   type WorkerRequest,
+  type WorkerResponse,
 } from "./protocol.ts";
 
 export class Driver extends Context.Service<
@@ -27,11 +28,236 @@ export class Driver extends Context.Service<
   }
 >()("t3/computerUse/Driver") {}
 
-const decodeResponse = Schema.decodeUnknownSync(Schema.fromJsonString(WorkerResponse));
-const encodeRequest = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const isComputerUseError = Schema.is(ComputerUseError);
 const failure = (stage: "worker_start" | "worker_exit" | "worker_response") =>
   new ComputerUseError({ code: "failed", detail: { stage, reason: "unknown" } });
+
+const MAX_RESPONSE_BYTES = 12 * 1024 * 1024;
+const VALID_VIA = new Set([
+  "accessibility",
+  "keyboard_event",
+  "menu",
+  "pointer_event",
+  "pointer",
+  "launch_services",
+]);
+const VALID_ERROR_CODES = new Set([
+  "unavailable",
+  "permissions",
+  "app_not_running",
+  "target_changed",
+  "unsupported_action",
+  "capture_requires_foreground",
+  "input_requires_foreground",
+  "menu_not_found",
+  "menu_item_disabled",
+  "failed",
+]);
+const VALID_FAILURE_STAGES = new Set([
+  "request",
+  "load",
+  "app_lookup",
+  "element_tree",
+  "action",
+  "capture",
+  "worker_start",
+  "worker_exit",
+  "worker_response",
+]);
+const VALID_FAILURE_REASONS = new Set([
+  "type_error",
+  "invalid_argument",
+  "timeout",
+  "native_error",
+  "unknown",
+  "accessibility_permission",
+  "screen_recording_permission",
+  "command_failed",
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value);
+}
+
+function isNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function isStringArray(value: unknown): value is string[] {
+  if (!Array.isArray(value)) return false;
+  for (let i = 0; i < value.length; i++) {
+    if (typeof value[i] !== "string") return false;
+  }
+  return true;
+}
+
+function isIntArray(value: unknown): value is number[] {
+  if (!Array.isArray(value)) return false;
+  for (let i = 0; i < value.length; i++) {
+    if (!isInt(value[i])) return false;
+  }
+  return true;
+}
+
+function isBounds(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    isNumber(value.x) &&
+    isNumber(value.y) &&
+    isNumber(value.width) &&
+    isNumber(value.height)
+  );
+}
+
+function isElementTarget(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  if (
+    !isInt(value.ref) ||
+    typeof value.role !== "string" ||
+    (value.name !== null && typeof value.name !== "string") ||
+    (value.value !== null && typeof value.value !== "string") ||
+    typeof value.enabled !== "boolean" ||
+    typeof value.editable !== "boolean" ||
+    !isStringArray(value.actions) ||
+    (value.bounds !== null && !isBounds(value.bounds)) ||
+    (value.description !== null && typeof value.description !== "string") ||
+    !isStringArray(value.states) ||
+    !isInt(value.depth) ||
+    !isIntArray(value.path) ||
+    (value.stableId !== null && typeof value.stableId !== "string")
+  ) {
+    return false;
+  }
+  if ("context" in value && !isStringArray(value.context)) return false;
+  return true;
+}
+
+function isNativeSnapshot(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  if (
+    typeof value.app !== "string" ||
+    !isInt(value.pid) ||
+    typeof value.truncated !== "boolean" ||
+    !isInt(value.offscreen) ||
+    typeof value.frontmost !== "boolean" ||
+    !Array.isArray(value.elements)
+  ) {
+    return false;
+  }
+  if ("nextOffset" in value && !isInt(value.nextOffset)) return false;
+  if ("menus" in value && !isStringArray(value.menus)) return false;
+  if ("image" in value) {
+    const image = value.image;
+    if (
+      !isRecord(image) ||
+      typeof image.data !== "string" ||
+      image.mimeType !== "image/png" ||
+      !isInt(image.width) ||
+      !isInt(image.height) ||
+      !isRecord(image.window) ||
+      !isInt(image.window.id) ||
+      !isBounds(image.window.bounds)
+    ) {
+      return false;
+    }
+  }
+  const elements = value.elements;
+  for (let i = 0; i < elements.length; i++) {
+    if (!isElementTarget(elements[i])) return false;
+  }
+  return true;
+}
+
+/**
+ * Parses and strictly validates one JSON response frame from the native worker without
+ * running deep Effect Schema decoding over hundreds of elements or megabytes of base64.
+ * Throws a sanitized ComputerUseError and never leaks raw worker output.
+ */
+export function parseWorkerResponse(raw: string): WorkerResponse {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw failure("worker_response");
+  }
+  if (!isRecord(parsed) || typeof parsed.ok !== "boolean") {
+    throw failure("worker_response");
+  }
+  if ("sentBack" in parsed && parsed.sentBack !== true) {
+    throw failure("worker_response");
+  }
+  if (parsed.ok) {
+    if ("snapshot" in parsed && !isNativeSnapshot(parsed.snapshot)) {
+      throw failure("worker_response");
+    }
+    if ("permissions" in parsed) {
+      const permissions = parsed.permissions;
+      if (
+        !isRecord(permissions) ||
+        typeof permissions.accessibility !== "boolean" ||
+        typeof permissions.screenRecording !== "boolean"
+      ) {
+        throw failure("worker_response");
+      }
+    }
+    if ("via" in parsed && (typeof parsed.via !== "string" || !VALID_VIA.has(parsed.via))) {
+      throw failure("worker_response");
+    }
+    type OkResponse = Extract<WorkerResponse, { readonly ok: true }>;
+    return {
+      ok: true,
+      ...(parsed.sentBack === true ? { sentBack: true as const } : {}),
+      ...("snapshot" in parsed ? { snapshot: parsed.snapshot as NativeSnapshot } : {}),
+      ...("permissions" in parsed
+        ? {
+            permissions: {
+              accessibility: (parsed.permissions as { accessibility: boolean }).accessibility,
+              screenRecording: (parsed.permissions as { screenRecording: boolean }).screenRecording,
+            },
+          }
+        : {}),
+      ...("via" in parsed ? { via: parsed.via as NonNullable<OkResponse["via"]> } : {}),
+    };
+  }
+  if (typeof parsed.code !== "string" || !VALID_ERROR_CODES.has(parsed.code)) {
+    throw failure("worker_response");
+  }
+  type ErrorResponse = Extract<WorkerResponse, { readonly ok: false }>;
+  let detail: ErrorResponse["detail"];
+  if ("detail" in parsed) {
+    const rawDetail = parsed.detail;
+    if (
+      !isRecord(rawDetail) ||
+      typeof rawDetail.stage !== "string" ||
+      !VALID_FAILURE_STAGES.has(rawDetail.stage) ||
+      typeof rawDetail.reason !== "string" ||
+      !VALID_FAILURE_REASONS.has(rawDetail.reason) ||
+      ("output" in rawDetail &&
+        (typeof rawDetail.output !== "string" || rawDetail.output.length > 160))
+    ) {
+      throw failure("worker_response");
+    }
+    const typedDetail = rawDetail as NonNullable<ErrorResponse["detail"]>;
+    detail =
+      "output" in rawDetail
+        ? { stage: typedDetail.stage, reason: typedDetail.reason, output: typedDetail.output! }
+        : { stage: typedDetail.stage, reason: typedDetail.reason };
+  }
+  if ("available" in parsed && !isStringArray(parsed.available)) {
+    throw failure("worker_response");
+  }
+  return {
+    ok: false,
+    ...(parsed.sentBack === true ? { sentBack: true as const } : {}),
+    code: parsed.code as ErrorResponse["code"],
+    ...(detail ? { detail } : {}),
+    ...("available" in parsed ? { available: parsed.available as readonly string[] } : {}),
+  };
+}
 
 type Session = {
   execute: Driver["Service"]["execute"];
@@ -47,11 +273,11 @@ const CurrentSession = Context.Reference<Session | undefined>("t3/computerUse/Cu
 /** How long a started worker waits for a call before it exits. */
 const SPARE_IDLE_MS = 120_000;
 /**
- * Reads one worker answers before it is replaced. The worker ends its session after 64
- * requests, and its native calls leave CF objects for the process exit to free.
+ * Reads one worker answers before it is replaced, staying comfortably below the
+ * worker's 512-request session cap while reusing loaded native handles.
  */
-const READER_REQUESTS = 48;
-const READER_AGE_MS = 300_000;
+const READER_REQUESTS = 400;
+const READER_AGE_MS = 600_000;
 
 const removeCaptures = (workerPid: number) => {
   const directory = NodeOS.tmpdir();
@@ -74,12 +300,15 @@ function start(execPath: string, args: string[], env: NodeJS.ProcessEnv): Sessio
     env: { ...env, ELECTRON_RUN_AS_NODE: "1" },
   });
   let stopped: ComputerUseError | undefined;
-  let output = "";
+  let chunks: Buffer[] = [];
+  let totalBytes = 0;
   let pending:
     | { resolve: (response: WorkerResponse) => void; reject: (error: ComputerUseError) => void }
     | undefined;
   const stop = (error: ComputerUseError) => {
     stopped ??= error;
+    chunks = [];
+    totalBytes = 0;
     child.kill("SIGKILL");
     pending?.reject(stopped);
   };
@@ -90,8 +319,10 @@ function start(execPath: string, args: string[], env: NodeJS.ProcessEnv): Sessio
     }),
   );
   let lifetime: ReturnType<typeof setTimeout> | undefined;
+  let gracefulKill: ReturnType<typeof setTimeout> | undefined;
   void closed.then(() => {
     clearTimeout(lifetime);
+    clearTimeout(gracefulKill);
     // A killed worker cannot delete a window capture it was still reading.
     if (child.pid !== undefined) void removeCaptures(child.pid);
   });
@@ -99,16 +330,27 @@ function start(execPath: string, args: string[], env: NodeJS.ProcessEnv): Sessio
   child.stdin.on("error", () => stop(failure("worker_exit")));
   // Native error messages can contain app text; never relay or log stderr.
   child.stderr.resume();
-  child.stdout.setEncoding("utf8");
-  child.stdout.on("data", (chunk: string) => {
-    output += chunk;
-    if (Buffer.byteLength(output) > 12 * 1024 * 1024) return stop(failure("worker_response"));
-    const newline = output.indexOf("\n");
-    if (newline === -1) return;
-    if (!pending || newline !== output.length - 1) return stop(failure("worker_response"));
+  child.stdout.on("data", (chunk: Buffer) => {
+    if (stopped || chunk.byteLength === 0) return;
+    totalBytes += chunk.byteLength;
+    if (totalBytes > MAX_RESPONSE_BYTES) return stop(failure("worker_response"));
+    const newline = chunk.indexOf(0x0a);
+    if (newline === -1) {
+      chunks.push(chunk);
+      return;
+    }
+    if (!pending || newline !== chunk.byteLength - 1) return stop(failure("worker_response"));
+    let raw: string;
+    if (chunks.length === 0) {
+      raw = chunk.toString("utf8", 0, newline);
+    } else {
+      chunks.push(chunk);
+      raw = Buffer.concat(chunks, totalBytes).toString("utf8", 0, totalBytes - 1);
+    }
+    chunks = [];
+    totalBytes = 0;
     try {
-      const response = decodeResponse(output.slice(0, newline));
-      output = "";
+      const response = parseWorkerResponse(raw);
       pending.resolve(response);
     } catch {
       stop(failure("worker_response"));
@@ -122,8 +364,11 @@ function start(execPath: string, args: string[], env: NodeJS.ProcessEnv): Sessio
           try: (signal) =>
             new Promise<WorkerResponse>((resolve, reject) => {
               if (stopped) return reject(stopped);
-              const raw = encodeRequest(request);
-              if (Buffer.byteLength(raw) > MAX_REQUEST_BYTES)
+              const raw = JSON.stringify(request);
+              if (
+                raw.length > MAX_REQUEST_BYTES ||
+                (raw.length * 3 > MAX_REQUEST_BYTES && Buffer.byteLength(raw) > MAX_REQUEST_BYTES)
+              )
                 return reject(new ComputerUseError({ code: "invalid_input" }));
               const abort = () => stop(failure("worker_exit"));
               const timer = setTimeout(abort, request.kind === "open" ? 25_000 : 12_000);
@@ -150,7 +395,25 @@ function start(execPath: string, args: string[], env: NodeJS.ProcessEnv): Sessio
         }),
       ),
     close: () => {
-      stop(failure("worker_exit"));
+      if (!stopped) {
+        // End stdin first so a session worker's finally block can release any active virtual
+        // activation lease before exiting; fall back to SIGKILL if it does not exit promptly.
+        stopped = failure("worker_exit");
+        chunks = [];
+        totalBytes = 0;
+        pending?.reject(stopped);
+        if (child.exitCode === null && child.signalCode === null) {
+          try {
+            child.stdin.end();
+          } catch {
+            child.kill("SIGKILL");
+          }
+          gracefulKill = setTimeout(() => {
+            if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+          }, 200);
+          gracefulKill.unref();
+        }
+      }
       return closed;
     },
     claim: () => {
@@ -172,6 +435,7 @@ const make = Effect.gen(function* () {
     if (!isExecutable && !argv[1]) throw failure("worker_start");
     return start(execPath, isExecutable ? ["__computer-use"] : [argv[1]!, "__computer-use"], env);
   };
+  let disposed = false;
   // Starting a worker and loading its native libraries takes longer than most
   // calls, so each batch still gets a fresh process, started before it asked.
   let spare: { readonly worker: Session; readonly idle: ReturnType<typeof setTimeout> } | undefined;
@@ -185,7 +449,13 @@ const make = Effect.gen(function* () {
     return undefined;
   };
   const refill = () => {
-    if (spare) return;
+    if (disposed) return;
+    if (spare?.worker.alive()) return;
+    if (spare) {
+      clearTimeout(spare.idle);
+      void spare.worker.close();
+      spare = undefined;
+    }
     try {
       const worker = spawn();
       const idle = setTimeout(() => {
@@ -209,12 +479,14 @@ const make = Effect.gen(function* () {
     stale: boolean;
     busy: boolean;
     idle?: Timer;
+    age?: Timer;
   };
   let reader: Reader | undefined;
   const retire = (current: Reader | undefined) => {
     if (!current || reader !== current) return;
     reader = undefined;
     clearTimeout(current.idle);
+    clearTimeout(current.age);
     void current.worker.close();
   };
   const idleUntilRetired = (current: Reader) => {
@@ -227,6 +499,7 @@ const make = Effect.gen(function* () {
     if (reader?.busy) return undefined;
     if (reader && reader.worker.alive() && !reader.stale && reader.served < READER_REQUESTS) {
       clearTimeout(reader.idle);
+      refill();
       return reader;
     }
     retire(reader);
@@ -237,9 +510,10 @@ const make = Effect.gen(function* () {
       busy: false,
     };
     refill();
-    setTimeout(() => {
+    current.age = setTimeout(() => {
       current.stale = true;
-    }, READER_AGE_MS).unref();
+    }, READER_AGE_MS);
+    current.age.unref();
     reader = current;
     return current;
   };
@@ -275,6 +549,7 @@ const make = Effect.gen(function* () {
     });
   yield* Effect.addFinalizer(() =>
     Effect.promise(async () => {
+      disposed = true;
       const current = reader;
       retire(current);
       await Promise.all([takeSpare()?.close(), current?.worker.close()]);

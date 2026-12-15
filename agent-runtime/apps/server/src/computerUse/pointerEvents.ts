@@ -72,7 +72,11 @@ export function clickTransitions(
 }
 
 /** A left drag from `from` to `to` in `steps` moves, ending exactly at `to`. */
-export function dragTransitions(from: Point, to: Point, steps = 25): Transition[] {
+export function dragTransitions(
+  from: Point,
+  to: Point,
+  steps = Math.max(8, Math.min(25, Math.ceil(Math.hypot(to.x - from.x, to.y - from.y) / 24))),
+): Transition[] {
   const button = "left";
   const transitions: Transition[] = [
     { kind: "move", button, clickState: 0, point: from },

@@ -72,9 +72,53 @@ export function sampleGlide(glide: Glide, elapsedMs: number): { position: Point;
   };
 }
 
-/** Evenly timed positions for a linear-interpolated Web Animation (~60 fps). */
-export function glideKeyframes(glide: Glide): Point[] {
-  const steps = Math.min(60, Math.max(8, Math.round(glide.durationMs / 16)));
+const DEFAULT_FRAME_MS = 8;
+const MIN_KEYFRAME_STEPS = 8;
+const MAX_KEYFRAME_STEPS = 90;
+
+/**
+ * Number of interpolation steps for a glide at the display's refresh rate (Hz),
+ * clamped to 60–120Hz and [8, 90] steps so ProMotion 120Hz and 60Hz displays
+ * both get exact per-frame keyframes.
+ */
+export function glideStepsForHz(durationMs: number, hz: number): number {
+  if (durationMs <= 0) return 0;
+  const clampedHz = Number.isFinite(hz) && hz > 0 ? Math.min(120, Math.max(60, hz)) : 60;
+  return Math.min(
+    MAX_KEYFRAME_STEPS,
+    Math.max(MIN_KEYFRAME_STEPS, Math.round((durationMs * clampedHz) / 1000)),
+  );
+}
+
+/** Tight bounding box of a glide curve, sampled without allocating keyframes. */
+export function glideBounds(glide: Glide): {
+  readonly minX: number;
+  readonly minY: number;
+  readonly maxX: number;
+  readonly maxY: number;
+} {
+  const samples = 16;
+  let minX = Math.min(glide.from.x, glide.to.x);
+  let minY = Math.min(glide.from.y, glide.to.y);
+  let maxX = Math.max(glide.from.x, glide.to.x);
+  let maxY = Math.max(glide.from.y, glide.to.y);
+  for (let i = 1; i < samples; i += 1) {
+    const { position } = sampleGlide(glide, (glide.durationMs * i) / samples);
+    if (position.x < minX) minX = position.x;
+    if (position.y < minY) minY = position.y;
+    if (position.x > maxX) maxX = position.x;
+    if (position.y > maxY) maxY = position.y;
+  }
+  return { minX, minY, maxX, maxY };
+}
+
+/** Evenly timed positions for a linear-interpolated Web Animation (~120 fps by default). */
+export function glideKeyframes(glide: Glide, frameMs = DEFAULT_FRAME_MS): Point[] {
+  const intervalMs = Number.isFinite(frameMs) && frameMs > 0 ? frameMs : DEFAULT_FRAME_MS;
+  const steps = Math.min(
+    MAX_KEYFRAME_STEPS,
+    Math.max(MIN_KEYFRAME_STEPS, Math.round(glide.durationMs / intervalMs)),
+  );
   return Array.from(
     { length: steps + 1 },
     (_, index) => sampleGlide(glide, (glide.durationMs * index) / steps).position,

@@ -283,8 +283,21 @@ it.effect(
       ]);
       expect(hovered).toContain("No changes since the snapshot you acted on.");
       expect(hovered).toContain("only under the user's real pointer");
+      // fullSnapshot still warns when a background hover changed nothing.
+      const hoveredFull = yield* server
+        .callTool({
+          name: "computer_action",
+          arguments: {
+            snapshotId: /snapshotId=([\w-]+)/.exec(hovered)![1],
+            steps: [{ ref: 1, action: "hover" }],
+            fullSnapshot: true,
+          },
+        })
+        .pipe(Effect.map((result) => (result.content[0] as { text: string }).text));
+      expect(hoveredFull).toContain("only under the user's real pointer");
+      expect(hoveredFull).toContain('[1] button "7" {press}');
       // A click delivered through accessibility is not a hover, so it gets no note.
-      const clicked = yield* act(hovered, [{ ref: 1, action: "click" }]);
+      const clicked = yield* act(hoveredFull, [{ ref: 1, action: "click" }]);
       expect(clicked).toContain("Completed 1 of 1 steps (accessibility)");
       expect(clicked).not.toContain("real pointer");
     }).pipe(

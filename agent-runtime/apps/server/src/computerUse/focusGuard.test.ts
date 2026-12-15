@@ -4,6 +4,7 @@ import {
   focusGuardFor,
   type FocusObservation,
   focusMove,
+  makeFocusGuard,
   MAX_RESTORES,
   pointerOnApp,
 } from "./focusGuard.ts";
@@ -112,4 +113,117 @@ it.each([
   ["keep", "a snapshot", snapshot],
 ] as const)("%ss the focus guard for %s", (mode, _, request) => {
   expect(focusGuardFor(request)).toBe(mode);
+});
+
+it("avoids querying desktop.stack() during watch/enforce when no recent click or restore occurs", () => {
+  let stackCalls = 0;
+  let frontPid = USER;
+  const restored: Array<{ pid: number; window: number }> = [];
+  const guard = makeFocusGuard({
+    frontProcess: () => ({ pid: frontPid, psn: BigInt(frontPid) }),
+    stack: () => {
+      stackCalls++;
+      return [window(2, USER, 0), window(1, TARGET, 100)];
+    },
+    bringToFront: (app, win) => {
+      restored.push({ pid: app.pid, window: win });
+      frontPid = app.pid;
+      return true;
+    },
+    // User last clicked 30 seconds ago — stale, no stack scan needed.
+    secondsSinceUserClick: () => 30,
+    pointer: () => ({ x: 50, y: 50 }),
+    keyHeld: () => false,
+  });
+  try {
+    guard.arm();
+    guard.watch(TARGET);
+    guard.watch(TARGET);
+    expect(stackCalls).toBe(0);
+
+    // Target steals focus -> triggers a single stack scan to restore the user's app.
+    frontPid = TARGET;
+    guard.watch(TARGET);
+    expect(stackCalls).toBe(1);
+    expect(restored).toEqual([{ pid: USER, window: 2 }]);
+    expect(guard.takeSentBack()).toBe(true);
+  } finally {
+    guard.disarm();
+  }
+});
+
+it("skips uncover stack scan in finish() when target matches user app or front moved away", () => {
+  let stackCalls = 0;
+  let front: { pid: number; psn: bigint } | undefined = { pid: USER, psn: 10n };
+  const guard = makeFocusGuard({
+    frontProcess: () => front,
+    stack: () => {
+      stackCalls++;
+      return [window(1, TARGET, 0), window(2, USER, 0)];
+    },
+    bringToFront: () => true,
+    secondsSinceUserClick: () => 60,
+    pointer: () => ({ x: 10, y: 10 }),
+    keyHeld: () => false,
+  });
+  try {
+    guard.arm();
+    // Target is undefined -> finish skips uncover.
+    guard.finish();
+    expect(stackCalls).toBe(0);
+
+    // Target is the user's own app -> finish skips uncover.
+    guard.watch(USER);
+    guard.finish();
+    expect(stackCalls).toBe(0);
+
+    // Unknown front process -> finish checks frontProcess before calling stack.
+    guard.watch(TARGET);
+    front = undefined;
+    guard.finish();
+    expect(stackCalls).toBe(0);
+
+    // Target covers user's window while user stays front -> finish uncovers it once.
+    front = { pid: USER, psn: 10n };
+    guard.finish();
+    expect(stackCalls).toBe(1);
+    expect(guard.takeSentBack()).toBe(true);
+  } finally {
+    guard.disarm();
+  }
+});
+
+it("reuses the click stack when a recent click inside the user app coincides with a restore", () => {
+  let stackCalls = 0;
+  let frontPid = USER;
+  let sinceClick = 60;
+  const guard = makeFocusGuard({
+    frontProcess: () => ({ pid: frontPid, psn: BigInt(frontPid) }),
+    stack: () => {
+      stackCalls++;
+      return [window(2, USER, 0), window(1, TARGET, 500)];
+    },
+    bringToFront: (app) => {
+      frontPid = app.pid;
+      return true;
+    },
+    secondsSinceUserClick: () => sinceClick,
+    pointer: () => ({ x: 50, y: 50 }),
+    keyHeld: () => false,
+  });
+  try {
+    guard.arm();
+    guard.watch(TARGET);
+    expect(stackCalls).toBe(0);
+
+    // User clicks inside their own window (50, 50) at the same instant target steals focus.
+    sinceClick = 0.01;
+    frontPid = TARGET;
+    guard.watch(TARGET);
+    // One stack() call satisfies both pointerOnApp() and sendBack().
+    expect(stackCalls).toBe(1);
+    expect(guard.takeSentBack()).toBe(true);
+  } finally {
+    guard.disarm();
+  }
 });

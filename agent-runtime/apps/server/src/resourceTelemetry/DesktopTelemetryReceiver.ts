@@ -480,7 +480,10 @@ export const make = Effect.fn("resourceTelemetry.desktopTelemetryReceiver.make")
   const updateSampleHealth = (sampledAt: DateTime.Utc) =>
     recordDesktopTelemetrySampleHealth(health, healthChanges, sampledAt);
 
-  const sendControlMessage = (message: DesktopTelemetryControlMessage) =>
+  const sendControlMessage = (
+    message: DesktopTelemetryControlMessage,
+    options?: { readonly bestEffort?: boolean },
+  ) =>
     controlMutex.withPermits(1)(
       Effect.gen(function* () {
         const fd = config.desktopTelemetryControlFd;
@@ -495,15 +498,18 @@ export const make = Effect.fn("resourceTelemetry.desktopTelemetryReceiver.make")
               }),
           ),
         );
-        yield* writeAllToFileDescriptor(fd, Buffer.from(`${encoded}\n`)).pipe(
-          Effect.tapError((error) =>
-            updateHealth((current) => ({
-              ...current,
-              status: "degraded",
-              lastError: Option.some(error.message),
-            })),
-          ),
-        );
+        const write = writeAllToFileDescriptor(fd, Buffer.from(`${encoded}\n`));
+        yield* options?.bestEffort
+          ? write
+          : write.pipe(
+              Effect.tapError((error) =>
+                updateHealth((current) => ({
+                  ...current,
+                  status: "degraded",
+                  lastError: Option.some(error.message),
+                })),
+              ),
+            );
       }),
     );
   const setDiagnosticsDemand: DesktopTelemetryReceiver["Service"]["setDiagnosticsDemand"] = (
@@ -778,7 +784,10 @@ export const make = Effect.fn("resourceTelemetry.desktopTelemetryReceiver.make")
       return config.mode !== "desktop" || config.desktopTelemetryControlFd === undefined
         ? Effect.succeed(false)
         : Effect.isSuccess(
-            sendControlMessage({ version: 1, type: "showComputerCursor", ...cursor }),
+            sendControlMessage(
+              { version: 1, type: "showComputerCursor", ...cursor },
+              { bestEffort: true },
+            ),
           );
     }),
     revealItemInFolder: Effect.fn("DesktopTelemetryReceiver.revealItemInFolder")(function* (path) {

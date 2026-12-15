@@ -3,6 +3,8 @@ import {
   type ComputerCursorCue,
   type DesktopTelemetryShowComputerCursor,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -14,7 +16,14 @@ import { msg, type Msg } from "gt-i18n";
 import { markOverlayWindow } from "../electron/overlayWindows.ts";
 import { m } from "../i18n/messages.ts";
 import * as DesktopTelemetryPublisher from "../telemetry/DesktopTelemetryPublisher.ts";
-import { glideKeyframes, planGlide, sampleGlide, type Glide, type Point } from "./cursorMotion.ts";
+import {
+  glideBounds,
+  glideStepsForHz,
+  planGlide,
+  sampleGlide,
+  type Glide,
+  type Point,
+} from "./cursorMotion.ts";
 import { OVERLAY_HTML } from "./overlayPage.ts";
 
 /** A cursor stays between the actions of one task and fades after this long idle. */
@@ -40,17 +49,23 @@ const CUE_LABELS: Partial<Record<ComputerCursorCue, string | Msg>> = {
   scrollRight: SCROLLING_LABEL,
 };
 
-type Overlay = { readonly window: Electron.BrowserWindow; readonly loaded: Promise<void> };
+type Overlay = {
+  readonly window: Electron.BrowserWindow;
+  readonly loaded: Promise<void>;
+  readonly isReady: () => boolean;
+};
 type Cursor = {
   glide: { readonly path: Glide; readonly startedAt: number } | undefined;
   visible: boolean;
   home: number | undefined;
   /** Displays the current glide crosses, until it arrives at `home`. */
   gliding: readonly number[];
-  idleFiber: Fiber.Fiber<void> | undefined;
-  readonly name: string;
-  readonly tag: string;
-  readonly tone: number;
+  activeFiber: Fiber.Fiber<void> | undefined;
+  /** Monotonic per-cursor revision so stale async overlay writes are discarded. */
+  generation: number;
+  name: string;
+  tag: string;
+  tone: number;
 };
 
 function createOverlay(bounds: Electron.Rectangle): Overlay {
@@ -85,8 +100,14 @@ function createOverlay(bounds: Electron.Rectangle): Overlay {
   });
   window.setIgnoreMouseEvents(true);
   window.excludedFromShownWindowsMenu = true;
-  const loaded = window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(OVERLAY_HTML)}`);
-  return { window, loaded };
+  let ready = false;
+  const loaded = window
+    .loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(OVERLAY_HTML)}`)
+    .then(() => {
+      ready = true;
+    });
+  void loaded.catch(() => undefined);
+  return { window, loaded, isReady: () => ready };
 }
 
 const intersects = (
@@ -99,6 +120,12 @@ const intersects = (
   box.minY <= rect.y + rect.height;
 
 const round = (value: number) => Math.round(value * 10) / 10;
+const roundVelocity = (value: number) => Math.round(value * 1000) / 1000;
+const displayHz = (display: Electron.Display) => {
+  const raw = display.displayFrequency;
+  if (!Number.isFinite(raw) || raw <= 0) return 60;
+  return Math.min(120, Math.max(60, raw));
+};
 /** A JavaScript string literal for page calls; anything unusual is \u-escaped. */
 const quote = (value: string) =>
   `"${value.replace(/[^\w .:-]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`)}"`;
@@ -114,24 +141,50 @@ export const listen: Effect.Effect<
   DesktopTelemetryPublisher.DesktopTelemetryPublisher | Scope.Scope
 > = Effect.gen(function* () {
   const publisher = yield* DesktopTelemetryPublisher.DesktopTelemetryPublisher;
+  const platform = yield* HostProcess.Platform;
   const overlays = new Map<number, Overlay>();
   const cursors = new Map<string, Cursor>();
+  let disposed = false;
 
-  // Follow display geometry and scale changes; windows re-render at the new
-  // scale on their own. Overlays for new displays are created on first use.
+  // Follow display geometry, additions, removals, and scale changes; cache the display list
+  // so cursor moves never issue synchronous CoreGraphics display queries.
+  let cachedDisplays: Electron.Display[] = Electron.screen.getAllDisplays();
+  const refreshDisplays = () => {
+    cachedDisplays = Electron.screen.getAllDisplays();
+  };
+  const onDisplayAdded = () => {
+    refreshDisplays();
+  };
   const onDisplayRemoved = (_event: unknown, display: Electron.Display) => {
     const overlay = overlays.get(display.id);
     if (overlay && !overlay.window.isDestroyed()) overlay.window.destroy();
     overlays.delete(display.id);
+    refreshDisplays();
   };
   const onDisplayChanged = (_event: unknown, display: Electron.Display) => {
     const overlay = overlays.get(display.id);
     if (overlay && !overlay.window.isDestroyed()) overlay.window.setBounds(display.bounds);
+    refreshDisplays();
   };
+  Electron.screen.on("display-added", onDisplayAdded);
   Electron.screen.on("display-removed", onDisplayRemoved);
   Electron.screen.on("display-metrics-changed", onDisplayChanged);
 
+  // Register teardown before forking fibers: Scope runs finalizers in LIFO order,
+  // so fibers are interrupted first and all overlay windows are destroyed last.
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => {
+      disposed = true;
+      Electron.screen.off("display-added", onDisplayAdded);
+      Electron.screen.off("display-removed", onDisplayRemoved);
+      Electron.screen.off("display-metrics-changed", onDisplayChanged);
+      for (const { window } of overlays.values()) if (!window.isDestroyed()) window.destroy();
+      overlays.clear();
+    }),
+  );
+
   const overlayFor = (display: Electron.Display) => {
+    if (disposed) return undefined;
     const existing = overlays.get(display.id);
     if (existing && !existing.window.isDestroyed()) return existing;
     const created = createOverlay(display.bounds);
@@ -153,24 +206,33 @@ export const listen: Effect.Effect<
   /** Visible agents with the same name get numbered tags; visible cursors get distinct tag colors. */
   const cursorFor = (id: string, name: string): Cursor => {
     const existing = cursors.get(id);
-    const others = [...cursors.entries()].filter(([other]) => other !== id).map(([, c]) => c);
     // Cursors of finished threads stay in the map, so only on-screen ones claim a number,
     // and one coming back on screen picks a free number and colour again.
     if (existing && existing.name === name && existing.visible) return existing;
+    const others = [...cursors.entries()].filter(([other]) => other !== id).map(([, c]) => c);
     const taken = new Set(others.filter((other) => other.visible).map((other) => other.tag));
     let number = 1;
     while (taken.has(number === 1 ? name : `${name} ${number}`)) number += 1;
     let tone = 0;
     while (tone < TONES && others.some((other) => other.visible && other.tone === tone)) tone += 1;
+    const tag = number === 1 ? name : `${name} ${number}`;
+    const resolvedTone = tone % TONES;
+    if (existing) {
+      existing.name = name;
+      existing.tag = tag;
+      existing.tone = resolvedTone;
+      return existing;
+    }
     const cursor: Cursor = {
-      glide: existing?.glide,
-      visible: existing?.visible ?? false,
-      home: existing?.home,
-      gliding: existing?.gliding ?? [],
-      idleFiber: existing?.idleFiber,
+      glide: undefined,
+      visible: false,
+      home: undefined,
+      gliding: [],
+      activeFiber: undefined,
+      generation: 0,
       name,
-      tag: number === 1 ? name : `${name} ${number}`,
-      tone: tone % TONES,
+      tag,
+      tone: resolvedTone,
     };
     cursors.set(id, cursor);
     return cursor;
@@ -179,14 +241,19 @@ export const listen: Effect.Effect<
   const show = Effect.fn("ComputerCursorOverlay.show")(function* (
     request: DesktopTelemetryShowComputerCursor,
   ) {
+    if (disposed) return;
     const id = request.cursorId ?? "agent";
     const agentLabel =
       request.label === undefined || request.label === "Agent"
         ? m(DEFAULT_AGENT_LABEL)
         : request.label;
     const cursor = cursorFor(id, agentLabel);
-    // The previous glide's idle timer must not fire while this glide is being set up.
-    if (cursor.idleFiber) yield* Fiber.interrupt(cursor.idleFiber);
+    const generation = ++cursor.generation;
+    const previousFiber = cursor.activeFiber;
+    cursor.activeFiber = undefined;
+    // Interrupt the prior glide/idle fiber without blocking the stream on IPC promises.
+    if (previousFiber) yield* Effect.forkDetach(Fiber.interrupt(previousFiber));
+
     const now = yield* Clock.currentTimeMillis;
     const target = { x: request.x, y: request.y };
     let from: Point;
@@ -201,57 +268,80 @@ export const listen: Effect.Effect<
     } else {
       from = { x: target.x + ENTRY_OFFSET.x, y: target.y + ENTRY_OFFSET.y };
     }
-    const durationMs =
+    const rawDurationMs =
       request.durationMs ?? computerCursorGlideMs(Math.hypot(target.x - from.x, target.y - from.y));
-    const path = planGlide(from, target, durationMs, velocity);
+    const durationMs = Math.max(0, Math.round(rawDurationMs));
+    const path =
+      durationMs === 0
+        ? planGlide(target, target, 1)
+        : planGlide(from, target, durationMs, velocity);
     cursor.glide = { path, startedAt: now };
     cursor.visible = true;
-    const frames = glideKeyframes(path);
+
+    const pathBounds = glideBounds(path);
     const box = {
-      minX: Math.min(...frames.map((p) => p.x)) - MARGIN,
-      minY: Math.min(...frames.map((p) => p.y)) - MARGIN,
-      maxX: Math.max(...frames.map((p) => p.x)) + MARGIN,
-      maxY: Math.max(...frames.map((p) => p.y)) + MARGIN,
+      minX: pathBounds.minX - MARGIN,
+      minY: pathBounds.minY - MARGIN,
+      maxX: pathBounds.maxX + MARGIN,
+      maxY: pathBounds.maxY + MARGIN,
     };
     const cueMessage = request.cue ? CUE_LABELS[request.cue] : undefined;
     const cueLabel = cueMessage ? quote(m(cueMessage)) : "null";
-    const displays = Electron.screen
-      .getAllDisplays()
-      .filter((display) => intersects(box, display.bounds));
+    const cue = request.cue ? quote(request.cue) : "null";
+    const quotedId = quote(id);
+    const quotedTag = quote(cursor.tag);
+    const tone = cursor.tone;
+    const displays = cachedDisplays.filter((display) => intersects(box, display.bounds));
     cursor.gliding = displays.map((display) => display.id);
-    yield* Effect.forEach(
-      displays,
-      (display) =>
-        Effect.gen(function* () {
-          const overlay = overlayFor(display);
-          const origin = display.bounds;
-          // Numbers, a schema literal, and quoted strings only.
-          const local = frames
-            .map((p) => `[${round(p.x - origin.x)},${round(p.y - origin.y)}]`)
-            .join(",");
-          const bounds = request.bounds
-            ? `[${round(request.bounds.x - origin.x)},${round(request.bounds.y - origin.y)},${round(request.bounds.width)},${round(request.bounds.height)}]`
-            : "null";
-          const cue = request.cue ? `"${request.cue}"` : "null";
-          yield* Effect.promise(() => overlay.loaded);
-          if (overlay.window.isDestroyed()) return;
-          yield* Effect.promise(() =>
-            overlay.window.webContents.executeJavaScript(
-              `glide(${quote(id)},[${local}],${Math.round(durationMs)},${cue},${cueLabel},${bounds},${quote(cursor.tag)},${cursor.tone})`,
-            ),
-          );
-          if (!overlay.window.isVisible()) overlay.window.showInactive();
-        }).pipe(
-          Effect.catchCause((cause) =>
-            Effect.logWarning("computer cursor overlay failed", { cause: String(cause) }),
-          ),
-        ),
-      { concurrency: "unbounded", discard: true },
-    );
 
-    cursor.idleFiber = yield* Effect.gen(function* () {
+    // Fork display IPC + idle lifecycle so Stream.runForEach never stalls behind
+    // executeJavaScript when newer cursor moves arrive.
+    cursor.activeFiber = yield* Effect.gen(function* () {
+      if (cursor.generation !== generation) return;
+      yield* Effect.forEach(
+        displays,
+        (display) =>
+          Effect.gen(function* () {
+            if (disposed || cursor.generation !== generation) return;
+            const overlay = overlayFor(display);
+            if (!overlay) return;
+            if (!overlay.isReady()) {
+              yield* Effect.promise(() => overlay.loaded);
+            }
+            if (disposed || cursor.generation !== generation || overlay.window.isDestroyed())
+              return;
+            const origin = display.bounds;
+            const steps = glideStepsForHz(durationMs, displayHz(display));
+            // Compact scalar call (<140 bytes); cubic Hermite keyframes are computed in-page.
+            const bounds = request.bounds
+              ? `[${round(request.bounds.x - origin.x)},${round(request.bounds.y - origin.y)},${round(request.bounds.width)},${round(request.bounds.height)}]`
+              : "null";
+            const script = `glide(${quotedId},${round(path.from.x - origin.x)},${round(path.from.y - origin.y)},${round(path.to.x - origin.x)},${round(path.to.y - origin.y)},${roundVelocity(path.velocity.x)},${roundVelocity(path.velocity.y)},${round(path.bow)},${durationMs},${steps},${cue},${cueLabel},${bounds},${quotedTag},${tone})`;
+            const exec = overlay.window.webContents.executeJavaScript(script);
+            yield* Effect.promise(() => exec);
+            if (
+              !disposed &&
+              cursor.generation === generation &&
+              cursor.visible &&
+              !overlay.window.isDestroyed() &&
+              !overlay.window.isVisible()
+            ) {
+              overlay.window.showInactive();
+            }
+          }).pipe(
+            Effect.catchCauseIf(
+              (cause) => !Cause.hasInterrupts(cause),
+              (cause) =>
+                Effect.logWarning("computer cursor overlay failed", { cause: String(cause) }),
+            ),
+          ),
+        { concurrency: "unbounded", discard: true },
+      );
+
+      if (cursor.generation !== generation) return;
       // Once arrived, drop overlays on displays cursors only passed through.
       yield* Effect.sleep(durationMs + 50);
+      if (cursor.generation !== generation) return;
       cursor.gliding = [];
       cursor.home = Electron.screen.getDisplayNearestPoint({
         x: Math.round(target.x),
@@ -259,27 +349,44 @@ export const listen: Effect.Effect<
       }).id;
       hideIdleWindows();
       yield* Effect.sleep(IDLE_MS);
+      if (cursor.generation !== generation) return;
       cursor.visible = false;
-      for (const overlay of overlays.values())
-        if (!overlay.window.isDestroyed())
+      for (const overlay of overlays.values()) {
+        if (cursor.generation !== generation) return;
+        if (!overlay.window.isDestroyed()) {
           yield* Effect.promise(() =>
             overlay.window.webContents
-              .executeJavaScript(`fadeOut(${quote(id)})`)
+              .executeJavaScript(`fadeOut(${quotedId})`)
               .catch(() => undefined),
           );
+        }
+      }
+      if (cursor.generation !== generation) return;
       yield* Effect.sleep(FADE_MS);
+      if (cursor.generation !== generation) return;
       hideIdleWindows();
     }).pipe(Effect.forkScoped);
   });
 
-  yield* Stream.runForEach(publisher.computerCursorRequests, show).pipe(Effect.forkScoped);
+  // Pre-warm the primary display overlay invisibly on macOS only (native computer use is
+  // macOS-only; keeping a hidden BrowserWindow alive on Windows/Linux prevents window-all-closed).
+  if (platform === "darwin") {
+    yield* Effect.gen(function* () {
+      if (disposed) return;
+      const primary = Electron.screen.getPrimaryDisplay();
+      if (!primary) return;
+      const overlay = overlayFor(primary);
+      if (!overlay) return;
+      yield* Effect.promise(() => overlay.loaded);
+    }).pipe(
+      Effect.catchCauseIf(
+        (cause) => !Cause.hasInterrupts(cause),
+        (cause) =>
+          Effect.logDebug("computer cursor overlay pre-warm skipped", { cause: String(cause) }),
+      ),
+      Effect.forkScoped,
+    );
+  }
 
-  yield* Effect.addFinalizer(() =>
-    Effect.sync(() => {
-      Electron.screen.off("display-removed", onDisplayRemoved);
-      Electron.screen.off("display-metrics-changed", onDisplayChanged);
-      for (const { window } of overlays.values()) if (!window.isDestroyed()) window.destroy();
-      overlays.clear();
-    }),
-  );
+  yield* Stream.runForEach(publisher.computerCursorRequests, show).pipe(Effect.forkScoped);
 });

@@ -567,11 +567,11 @@ export type ComputerCursorCue = typeof ComputerCursorCue.Type;
 
 /**
  * How long the agent cursor takes to glide `distance` logical pixels. Grows
- * with the log of distance (Fitts's law) so short hops stay snappy and
- * cross-screen moves stay readable.
+ * with the log of distance (Fitts's law) so short hops stay ultra-snappy and
+ * cross-screen moves stay readable without blocking actions.
  */
 export const computerCursorGlideMs = (distance: number): number =>
-  Math.round(Math.min(650, 160 + 80 * Math.log2(1 + Math.max(0, distance) / 30)));
+  Math.round(Math.min(240, 70 + 34 * Math.log2(1 + Math.max(0, distance) / 30)));
 
 /**
  * Server -> desktop main: glide a click-through cursor overlay (never the user's mouse) to a

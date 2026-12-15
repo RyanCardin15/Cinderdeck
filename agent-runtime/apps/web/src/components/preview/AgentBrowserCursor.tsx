@@ -1,6 +1,6 @@
 import type { DesktopPreviewPointerEvent } from "@t3tools/contracts";
 import { agentCursorMarkup, playAgentCursorClick } from "@t3tools/shared/agentCursor";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 
 import { useBrowserPointerStore } from "~/browser/browserPointerStore";
 import { useBrowserSurfaceStore } from "~/browser/browserSurfaceStore";
@@ -48,8 +48,10 @@ function AgentBrowserCursorEvent(props: {
     <AgentCursorMark
       phase={event.phase}
       sequence={event.sequence}
-      left={event.x * scale + (content?.x ?? 0) - (content?.scrollLeft ?? 0)}
-      top={event.y * scale + (content?.y ?? 0) - (content?.scrollTop ?? 0)}
+      left={event.x * scale}
+      top={event.y * scale}
+      offsetX={(content?.x ?? 0) - (content?.scrollLeft ?? 0)}
+      offsetY={(content?.y ?? 0) - (content?.scrollTop ?? 0)}
       controller={controller}
     />
   );
@@ -60,13 +62,16 @@ export function AgentCursorMark(props: {
   readonly sequence: number;
   readonly left: number;
   readonly top: number;
+  readonly offsetX?: number;
+  readonly offsetY?: number;
   readonly controller: BrowserController;
 }) {
-  const { phase, sequence, left, top, controller } = props;
+  const { phase, sequence, left, top, offsetX = 0, offsetY = 0, controller } = props;
   const [inactiveSequence, setInactiveSequence] = useState<number | null>(null);
   const active = inactiveSequence !== sequence;
   const cursorRef = useRef<HTMLDivElement>(null);
   const gradientId = `agent-cursor-${useId().replaceAll(":", "")}`;
+  const markup = useMemo(() => ({ __html: agentCursorMarkup(gradientId) }), [gradientId]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- timer fades the agent cursor after each move or click
   useEffect(() => {
@@ -80,18 +85,24 @@ export function AgentCursorMark(props: {
     if (clickSequence !== null && cursorRef.current) playAgentCursorClick(cursorRef.current);
   }, [clickSequence]);
 
+  // Separate instant scroll/viewport offset from the smooth pointer glide so scrolling never lags the cursor behind content.
   return (
     <div
-      ref={cursorRef}
-      className="pointer-events-none absolute left-0 top-0 z-40 transition-[opacity,transform] duration-150 ease-out motion-reduce:transition-none"
-      style={{
-        opacity: agentBrowserCursorOpacity(active, controller),
-        transform: `translate3d(${left}px, ${top}px, 0)`,
-      }}
+      className="pointer-events-none absolute left-0 top-0 z-40 will-change-transform"
+      style={{ transform: `translate3d(${offsetX}px, ${offsetY}px, 0)` }}
       aria-hidden="true"
-      data-agent-browser-cursor
-      // Static artwork shared with the native computer-use cursor.
-      dangerouslySetInnerHTML={{ __html: agentCursorMarkup(gradientId) }}
-    />
+    >
+      <div
+        ref={cursorRef}
+        className="pointer-events-none absolute left-0 top-0 will-change-transform transition-[opacity,transform] duration-100 ease-out motion-reduce:transition-none"
+        style={{
+          opacity: agentBrowserCursorOpacity(active, controller),
+          transform: `translate3d(${left}px, ${top}px, 0)`,
+        }}
+        data-agent-browser-cursor
+        // Static artwork shared with the native computer-use cursor.
+        dangerouslySetInnerHTML={markup}
+      />
+    </div>
   );
 }

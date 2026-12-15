@@ -138,12 +138,19 @@ export function makeFocusGuard(desktop: FocusDesktop) {
   // Where the user's latest click landed, judged within one poll of it: the
   // target raises its windows once it takes the front, so the windows under
   // the pointer afterwards no longer show what the user clicked.
-  const trackClick = () => {
-    const at = performance.now() - desktop.secondsSinceUserClick() * 1000;
-    if (at - clickAt < POLL_MS / 2) return;
+  const trackClick = (): readonly StackedWindow[] | undefined => {
+    const sinceMs = desktop.secondsSinceUserClick() * 1000;
+    const at = performance.now() - sinceMs;
+    if (at - clickAt < POLL_MS / 2) return undefined;
     clickAt = at;
-    clickInUserApp =
-      previous !== undefined && pointerOnApp(desktop.stack(), desktop.pointer(), previous.pid);
+    // Ignore stale clicks older than USER_SWITCH_MS so idle ticks never query the window stack.
+    if (!(sinceMs < USER_SWITCH_MS) || previous === undefined) {
+      clickInUserApp = false;
+      return undefined;
+    }
+    const stack = desktop.stack();
+    clickInUserApp = pointerOnApp(stack, desktop.pointer(), previous.pid);
+    return stack;
   };
   const userSwitched = () => {
     const now = performance.now();
@@ -155,12 +162,13 @@ export function makeFocusGuard(desktop: FocusDesktop) {
     timer = undefined;
     previous = undefined;
   };
-  const guarded = (work: () => void) => {
-    if (!timer) return;
+  const guarded = <A>(work: () => A): A | undefined => {
+    if (!timer) return undefined;
     try {
-      work();
+      return work();
     } catch {
       disarm();
+      return undefined;
     }
   };
   const sendBack = (app: FrontProcess, stack: readonly StackedWindow[]) => {
@@ -170,7 +178,7 @@ export function makeFocusGuard(desktop: FocusDesktop) {
   };
   const enforce = () => {
     trackSwitcher();
-    trackClick();
+    const clickStack = trackClick();
     const front = desktop.frontProcess();
     const move = focusMove({
       target,
@@ -185,14 +193,28 @@ export function makeFocusGuard(desktop: FocusDesktop) {
       clickInUserApp = true;
       switcherAt = Number.NEGATIVE_INFINITY;
     }
-    if (move === "restore" && previous) sendBack(previous, desktop.stack());
+    if (move === "restore" && previous) {
+      sendBack(previous, clickStack ?? desktop.stack());
+      return {
+        front: undefined as FrontProcess | undefined,
+        stack: undefined as readonly StackedWindow[] | undefined,
+        restored: true,
+      };
+    }
+    return { front, stack: clickStack, restored: false };
   };
   // A target window can stay over the user's window without taking the front,
   // for example after a raise.
-  const uncover = () => {
-    if (!previous || target === undefined || previous.pid === target) return;
-    if (restores >= MAX_RESTORES || desktop.frontProcess()?.pid !== previous.pid) return;
-    const stack = desktop.stack();
+  const uncover = (
+    observedFront?: FrontProcess,
+    observedStack?: readonly StackedWindow[],
+    recheckFront = true,
+  ) => {
+    if (!previous || target === undefined || previous.pid === target || restores >= MAX_RESTORES)
+      return;
+    const front = recheckFront ? desktop.frontProcess() : observedFront;
+    if (front?.pid !== previous.pid) return;
+    const stack = observedStack ?? desktop.stack();
     if (coveredBy(stack, previous.pid, target)) sendBack(previous, stack);
   };
   const check = () => guarded(enforce);
@@ -216,8 +238,16 @@ export function makeFocusGuard(desktop: FocusDesktop) {
     },
     /** Called when a request ends. */
     finish() {
-      check();
-      guarded(uncover);
+      const checked = check();
+      if (
+        !checked ||
+        !previous ||
+        target === undefined ||
+        previous.pid === target ||
+        restores >= MAX_RESTORES
+      )
+        return;
+      guarded(() => uncover(checked.front, checked.stack, checked.restored));
     },
     /** Keeps watching for `ms` before the request ends, for apps that come forward late. */
     async settle(ms: number) {

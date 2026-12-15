@@ -10,16 +10,17 @@ interface ComputerToolContent {
   readonly isError: boolean;
 }
 
-const imageContent = (observation: ComputerUse.Observation): Content[] =>
-  observation.image
-    ? [
-        {
-          type: "image",
-          data: new Uint8Array(Buffer.from(observation.image.data, "base64")),
-          mimeType: observation.image.mimeType,
-        },
-      ]
-    : [];
+const imageContent = (observation: ComputerUse.Observation): Content[] => {
+  if (!observation.image) return [];
+  const bytes = Buffer.from(observation.image.data, "base64");
+  return [
+    {
+      type: "image",
+      data: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+      mimeType: observation.image.mimeType,
+    },
+  ];
+};
 const SENT_BACK = "The app came forward on its own and was sent back; the user's app is in front.";
 // macOS fires hover tracking (NSTrackingArea) only for the window under the real pointer, so
 // posted moves never reach it; Chromium and most controls depend on it.
@@ -42,10 +43,11 @@ function afterBatch(
   snapshot: ComputerUse.Observation,
   before: NativeSnapshot | undefined,
   full: boolean,
+  precomputedChanges?: readonly string[],
 ) {
   const whole = formatSnapshot(snapshot, snapshot.snapshotId);
   if (full || !before) return whole;
-  const changes = formatChanges(before, snapshot, snapshot.snapshotId);
+  const changes = formatChanges(before, snapshot, snapshot.snapshotId, precomputedChanges);
   return changes.length < whole.length ? changes : whole;
 }
 
@@ -60,18 +62,16 @@ function actionContent(result: ComputerUse.ActResult, full: boolean): Content[] 
   if (result.error)
     lines.push(`Step ${result.completed.length + 1} stopped the batch: ${result.error.message}`);
   if (result.snapshotError) lines.push(`No fresh snapshot: ${result.snapshotError.message}`);
-  if (
-    result.postedHover &&
-    result.before &&
-    result.snapshot &&
-    changeLines(result.before, result.snapshot).length === 0
-  )
-    lines.push(UNSEEN_HOVER);
+  const changes =
+    result.before && result.snapshot && (!full || result.postedHover)
+      ? changeLines(result.before, result.snapshot)
+      : undefined;
+  if (result.postedHover && changes?.length === 0) lines.push(UNSEEN_HOVER);
   return result.snapshot
     ? [
         {
           type: "text",
-          text: `${lines.join("\n")}\n\n${afterBatch(result.snapshot, result.before, full)}`,
+          text: `${lines.join("\n")}\n\n${afterBatch(result.snapshot, result.before, full, changes)}`,
         },
         ...imageContent(result.snapshot),
       ]

@@ -2,6 +2,7 @@ import { expect, it } from "@effect/vitest";
 import type { ElementTarget, NativeSnapshot } from "./protocol.ts";
 import {
   carryRefs,
+  changeLines,
   childClip,
   formatChanges,
   formatElement,
@@ -434,4 +435,332 @@ it("names custom actions by title and writes a repeated action list once", () =>
   ]);
   // Without that response's context, a line stays complete.
   expect(formatElement(messages[2]!)).toContain('"Mark as Unread"');
+});
+
+it("carries refs consistently with out-of-order elements and delimiter/null identities", () => {
+  const before = numbered([
+    element({ role: "group", name: null, stableId: "", path: [0], depth: 1 }),
+    element({ role: "group", name: "", stableId: null, path: [1], depth: 1 }),
+    element({ role: "group", name: "\x01", stableId: null, path: [2], depth: 1 }),
+    element({ role: "button", name: "Keep", stableId: "a\0b", path: [0, 0], depth: 2 }),
+  ]);
+  // Reverse order for parent/child and keep distinct null vs empty vs control-char identities.
+  const after = carryRefs(
+    before,
+    [
+      element({ role: "group", name: "", stableId: null, path: [0], depth: 1 }),
+      element({ role: "group", name: null, stableId: "", path: [1], depth: 1 }),
+      element({ role: "group", name: "\x01", stableId: null, path: [3], depth: 1 }),
+      element({ role: "button", name: "Keep", stableId: "a\0b", path: [1, 0], depth: 2 }),
+    ],
+    10,
+  );
+  // None of null / "" / "\x01" collide; the uniquely named "\x01" and "Keep" carry their refs.
+  expect(after.elements.map((item) => item.ref)).toEqual([10, 11, 3, 4]);
+  // Empty previous takes the direct renumbering path.
+  const fresh = carryRefs([], before, 5);
+  expect(fresh.elements.map((item) => item.ref)).toEqual([5, 6, 7, 8]);
+  expect(fresh.nextRef).toBe(9);
+});
+
+it("matches reference carryRefs on both DFS-ordered and out-of-order trees", () => {
+  const referenceCarryRefs = (
+    previous: readonly ElementTarget[],
+    next: readonly ElementTarget[],
+    nextRef: number,
+  ) => {
+    const pk = (path: readonly number[]) => path.join(".");
+    const idOf = (el: ElementTarget) => JSON.stringify([el.role, el.stableId, el.name]);
+    const parentsOf = (els: readonly ElementTarget[]) => {
+      const byPath = new Map(els.map((el) => [pk(el.path), el]));
+      const parents = new Map<ElementTarget, ElementTarget>();
+      for (const el of els)
+        for (let len = el.path.length - 1; len > 0; len--) {
+          const p = byPath.get(pk(el.path.slice(0, len)));
+          if (p) {
+            parents.set(el, p);
+            break;
+          }
+        }
+      return { byPath, parents };
+    };
+    const countsOf = (els: readonly ElementTarget[]) => {
+      const counts = new Map<string, number>();
+      for (const el of els) {
+        const id = idOf(el);
+        counts.set(id, (counts.get(id) ?? 0) + 1);
+      }
+      return counts;
+    };
+    const before = parentsOf(previous);
+    const after = parentsOf(next);
+    const beforeCounts = countsOf(previous);
+    const afterCounts = countsOf(next);
+    const beforeById = new Map(previous.map((el) => [idOf(el), el]));
+    const kept = new Map<ElementTarget, ElementTarget>();
+    const taken = new Set<ElementTarget>();
+    let fresh = nextRef;
+    const elements = next.map((el) => {
+      const id = idOf(el);
+      const parent = after.parents.get(el);
+      const prevParent = parent && kept.get(parent);
+      let match: ElementTarget | undefined;
+      if (!parent || prevParent) {
+        const path =
+          parent && prevParent
+            ? [...prevParent.path, ...el.path.slice(parent.path.length)]
+            : el.path;
+        const cand = before.byPath.get(pk(path));
+        if (cand && idOf(cand) === id && before.parents.get(cand) === prevParent) match = cand;
+      }
+      if (
+        !match &&
+        (el.name || el.stableId) &&
+        beforeCounts.get(id) === 1 &&
+        afterCounts.get(id) === 1
+      )
+        match = beforeById.get(id);
+      if (match && taken.has(match)) match = undefined;
+      if (!match) return { ...el, ref: fresh++ };
+      kept.set(el, match);
+      taken.add(match);
+      return { ...el, ref: match.ref };
+    });
+    return { elements, nextRef: fresh };
+  };
+
+  let seed = 0xc0ffee11;
+  const rand = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 0x100000000;
+  };
+  const makeTree = (insertAtTop: boolean, renameRow: number, shuffle: boolean) => {
+    const shift = insertAtTop ? 1 : 0;
+    const els: ElementTarget[] = [
+      element({ role: "window", name: "App", stableId: "win", path: [0], depth: 1 }),
+      element({ role: "list", name: "Items", stableId: "list", path: [0, 0, 1], depth: 2 }),
+    ];
+    if (insertAtTop) {
+      els.push(
+        element({ role: "row", name: "Inserted", stableId: "ins", path: [0, 0, 1, 0], depth: 3 }),
+        element({
+          role: "button",
+          name: "Delete",
+          stableId: null,
+          path: [0, 0, 1, 0, 0],
+          depth: 4,
+        }),
+      );
+    }
+    for (let r = 0; r < 8; r++) {
+      const name = r === renameRow ? `Renamed ${r}` : r % 3 === 0 ? "Duplicate" : `Row ${r}`;
+      const stableId = r === renameRow ? `ren-${r}` : r % 4 === 0 ? null : `id-${r}`;
+      els.push(
+        element({ role: "row", name, stableId, path: [0, 0, 1, r + shift], depth: 3 }),
+        element({
+          role: "button",
+          name: "Delete",
+          stableId: null,
+          path: [0, 0, 1, r + shift, 0],
+          depth: 4,
+        }),
+        element({
+          role: "static_text",
+          name: null,
+          stableId: null,
+          path: [0, 0, 1, r + shift, 1, 0],
+          depth: 4,
+        }),
+      );
+    }
+    if (shuffle) {
+      for (let i = els.length - 1; i > 0; i--) {
+        const j = Math.floor(rand() * (i + 1));
+        [els[i], els[j]] = [els[j]!, els[i]!];
+      }
+    }
+    return els;
+  };
+
+  for (const shufflePrev of [false, true]) {
+    for (const shuffleNext of [false, true]) {
+      for (const insertAtTop of [false, true]) {
+        for (const renameRow of [-1, 2]) {
+          const prev = numbered(makeTree(false, -1, shufflePrev));
+          const next = makeTree(insertAtTop, renameRow, shuffleNext);
+          expect(carryRefs(prev, next, 100)).toEqual(referenceCarryRefs(prev, next, 100));
+        }
+      }
+    }
+  }
+});
+
+it("matches reference formatElement diffing across diverse element mutations", () => {
+  // Reference implementation directly comparing formatElement outputs.
+  const referenceChangeLines = (previous: NativeSnapshot, snapshot: NativeSnapshot): string[] => {
+    const parentRefs = (elements: readonly ElementTarget[]) => {
+      const parents = new Map<number, number | undefined>();
+      const ancestors: ElementTarget[] = [];
+      for (const el of elements) {
+        while ((ancestors.at(-1)?.depth ?? -1) >= el.depth) ancestors.pop();
+        parents.set(el.ref, ancestors.at(-1)?.ref);
+        ancestors.push(el);
+      }
+      return parents;
+    };
+    const ranges = (refs: readonly number[]) => {
+      const runs: [number, number][] = [];
+      for (const ref of refs.toSorted((a, b) => a - b)) {
+        const last = runs.at(-1);
+        if (last && ref === last[1] + 1) last[1] = ref;
+        else runs.push([ref, ref]);
+      }
+      return runs.map(([s, e]) => (s === e ? `${s}` : `${s}-${e}`)).join(", ");
+    };
+    const before = new Map(previous.elements.map((el) => [el.ref, el]));
+    const parentsBefore = parentRefs(previous.elements);
+    const parentsAfter = parentRefs(snapshot.elements);
+    const lines: string[] = [];
+    const moved: number[] = [];
+    const shared = new Map<string, number>();
+    for (const el of snapshot.elements) {
+      const old = before.get(el.ref);
+      before.delete(el.ref);
+      const line = formatElement(el);
+      const parent = parentsAfter.get(el.ref);
+      const reparented = old !== undefined && parentsBefore.get(el.ref) !== parent;
+      const sameText =
+        old !== undefined &&
+        old.name === el.name &&
+        old.value === el.value &&
+        old.description === el.description;
+      if (old === undefined) lines.push(`+ ${formatElement(el, shared)}`);
+      else if (sameText && formatElement(old) === line && !reparented) continue;
+      else if (sameText && formatElement({ ...old, bounds: el.bounds }) === line && !reparented)
+        moved.push(el.ref);
+      else
+        lines.push(
+          `~ ${formatElement(el, shared)}${reparented ? (parent === undefined ? " (now top level)" : ` (now under [${parent}])`) : ""}`,
+        );
+    }
+    if (before.size) lines.push(`removed: ${ranges([...before.keys()])}`);
+    if (moved.length) lines.push(`moved: ${ranges(moved)}`);
+    const menus = snapshot.menus?.join(" | ") ?? "";
+    if (menus !== (previous.menus?.join(" | ") ?? "")) lines.unshift(`menus: ${menus || "none"}`);
+    return lines;
+  };
+
+  // Deterministic PRNG for reproducible fuzz equivalence testing.
+  let seed = 0x5eed1234;
+  const rand = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 0x100000000;
+  };
+  const pick = <T>(items: readonly T[]): T => items[Math.floor(rand() * items.length)]!;
+
+  const roles = ["button", "row", "text_field", "static_text", "group"];
+  const names = [null, "", "Save", "Cancel", "x".repeat(170)];
+  const values = [null, "", "Save", "hello", "v".repeat(310)];
+  const descs = [null, "", "Save", "hint", "d".repeat(130)];
+  const statePool = [
+    [],
+    ["focused"],
+    ["offscreen"],
+    ["selected", "offscreen"],
+    ["disabled"],
+    ["focused", "editable"],
+  ];
+  const actionPool = [
+    [],
+    ["press"],
+    ["press", "focus", "show_menu"],
+    ["scroll_to_visible"],
+    ["press", "scroll_to_visible"],
+    MESSAGE_ACTIONS,
+    ['"Heart"', "press"],
+    [custom("_heart"), "press"],
+  ];
+  const boundsPool = [
+    null,
+    { x: 0, y: 0, width: 0, height: 0 },
+    { x: 10.1, y: 20.4, width: 100.2, height: 30.3 },
+    { x: 10.2, y: 20.1, width: 100.4, height: 29.8 },
+    { x: 14, y: 25, width: 100, height: 30 },
+    { x: Number.NaN, y: 0, width: 10, height: 10 },
+  ];
+  const contextPool = [
+    undefined,
+    [],
+    ["Toolbar"],
+    ["c".repeat(60)],
+    ["c".repeat(65)],
+    ["c".repeat(70)],
+    ["Main", "Sidebar"],
+  ];
+
+  const randomElement = (ref: number): ElementTarget => {
+    const context = pick(contextPool);
+    return {
+      ref,
+      role: pick(roles),
+      name: pick(names),
+      value: pick(values),
+      description: pick(descs),
+      enabled: rand() > 0.3,
+      editable: rand() > 0.7,
+      actions: pick(actionPool),
+      states: pick(statePool),
+      depth: Math.floor(rand() * 16),
+      path: [0, ref],
+      stableId: null,
+      bounds: pick(boundsPool),
+      ...(context !== undefined ? { context } : {}),
+    };
+  };
+
+  for (let trial = 0; trial < 40; trial++) {
+    const prevEls = Array.from({ length: 25 }, (_, i) => randomElement(i + 1));
+    const nextEls: ElementTarget[] = [];
+    for (const el of prevEls) {
+      const r = rand();
+      if (r < 0.15) continue; // removed
+      if (r < 0.45) {
+        nextEls.push({ ...el }); // unchanged
+      } else if (r < 0.7) {
+        nextEls.push({ ...el, bounds: pick(boundsPool) }); // bounds-only change
+      } else {
+        // Random subset of fields mutated
+        const mutated = randomElement(el.ref);
+        nextEls.push({
+          ...el,
+          ...(rand() < 0.3 ? { role: mutated.role } : {}),
+          ...(rand() < 0.3 ? { name: mutated.name } : {}),
+          ...(rand() < 0.3 ? { value: mutated.value } : {}),
+          ...(rand() < 0.3 ? { description: mutated.description } : {}),
+          ...(rand() < 0.3 ? { enabled: mutated.enabled } : {}),
+          ...(rand() < 0.3 ? { editable: mutated.editable } : {}),
+          ...(rand() < 0.3 ? { states: mutated.states } : {}),
+          ...(rand() < 0.4 ? { actions: mutated.actions } : {}),
+          ...(rand() < 0.3 ? { depth: mutated.depth } : {}),
+          ...(rand() < 0.4 ? { bounds: mutated.bounds } : {}),
+          ...(rand() < 0.3
+            ? mutated.context !== undefined
+              ? { context: mutated.context }
+              : {}
+            : {}),
+        });
+      }
+    }
+    // Add a couple of new elements
+    nextEls.push(randomElement(26), randomElement(27));
+    const prevSnap: NativeSnapshot = {
+      ...view("App", prevEls),
+      ...(trial % 2 === 0 ? { menus: ["File", "Edit"] } : {}),
+    };
+    const nextSnap: NativeSnapshot = {
+      ...view("App", nextEls),
+      ...(trial % 3 === 0 ? { menus: ["File", "View"] } : {}),
+    };
+    expect(changeLines(prevSnap, nextSnap)).toEqual(referenceChangeLines(prevSnap, nextSnap));
+  }
 });

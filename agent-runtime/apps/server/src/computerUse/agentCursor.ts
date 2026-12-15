@@ -13,6 +13,8 @@ type Point = { readonly x: number; readonly y: number };
 /** Matches the desktop overlay's idle fade, after which a cursor re-enters. */
 const PRESENT_MS = 8_000;
 const MAX_TRACKED = 32;
+/** Distances below this while already visible skip gliding and play the cue immediately. */
+const SAME_POINT_PX = 2;
 
 // xa11y's snake_case roles, as snapshots report them.
 const MENU_ROLES = new Set(["menu_button", "pop_up_button", "menu_bar_item", "combo_box"]);
@@ -99,7 +101,10 @@ export const fallbackAgentName = (id: string) =>
 export const make = Effect.gen(function* () {
   const desktop = yield* DesktopTelemetryReceiver.DesktopTelemetryReceiver;
   const registry = yield* Effect.serviceOption(ProviderInstanceRegistry.ProviderInstanceRegistry);
-  const last = new Map<string, { readonly point: Point; readonly at: number }>();
+  const last = new Map<
+    string,
+    { readonly point: Point; readonly at: number; readonly arrivesAt: number }
+  >();
   const names = new Map<string, string>();
 
   const agentName = Effect.fn("AgentCursor.agentName")(
@@ -133,8 +138,12 @@ export const make = Effect.gen(function* () {
   ) {
     const now = yield* Clock.currentTimeMillis;
     const previous = last.get(caller);
+    const present = previous !== undefined && now - previous.at < PRESENT_MS;
+    const arrived = previous !== undefined && now >= previous.arrivesAt;
     const from = previous?.point ?? { x: point.x + 140, y: point.y + 110 };
-    const durationMs = computerCursorGlideMs(Math.hypot(point.x - from.x, point.y - from.y));
+    const distance = Math.hypot(point.x - from.x, point.y - from.y);
+    const durationMs =
+      present && arrived && distance < SAME_POINT_PX ? 0 : computerCursorGlideMs(distance);
     const shown = yield* desktop.showComputerCursor({
       ...point,
       ...cursor,
@@ -143,7 +152,7 @@ export const make = Effect.gen(function* () {
       label: yield* agentName(caller),
     });
     last.delete(caller);
-    last.set(caller, { point, at: now });
+    last.set(caller, { point, at: now, arrivesAt: now + (shown ? durationMs : 0) });
     for (const key of last.keys()) {
       if (last.size <= MAX_TRACKED) break;
       last.delete(key);
@@ -154,12 +163,14 @@ export const make = Effect.gen(function* () {
   return {
     /**
      * Glides to an action's target element or screen point and waits for it
-     * to land, so the user sees where the agent acts first.
+     * to land, so the user sees where the agent acts first. Pass `{ wait: false }`
+     * to emit the move without sleeping (for example, post-drag drop sync).
      */
     point: Effect.fn("AgentCursor.point")(function* (
       caller: string,
       action: ComputerAction,
       target: ElementTarget | Point,
+      options?: { readonly wait?: boolean | undefined },
     ) {
       const bounds =
         "ref" in target
@@ -176,7 +187,9 @@ export const make = Effect.gen(function* () {
         cue: cursorCue(action, "ref" in target ? target.role : null),
         bounds,
       });
-      if (durationMs !== undefined) yield* Effect.sleep(durationMs + 60);
+      if (options?.wait !== false && durationMs !== undefined && durationMs > 0) {
+        yield* Effect.sleep(durationMs);
+      }
     }),
     /**
      * Moves to the app window when the agent observes it, without waiting.

@@ -1447,6 +1447,12 @@ const withToolAnalytics =
     return yield* registration.pipe(Effect.provideService(McpServer.McpServer, recordingServer));
   });
 
+const PLAIN_TEXT_COMPUTER_TOOLS: ReadonlySet<string> = new Set([
+  ComputerSnapshotTool.name,
+  ComputerActionTool.name,
+  ComputerOpenTool.name,
+]);
+
 const SCREENSHOT_TOOLS: ReadonlySet<string> = new Set([
   "preview_snapshot",
   "device_screenshot",
@@ -1519,15 +1525,20 @@ const withToolResultCapture = Effect.fn("McpHttpServer.withToolResultCapture")(f
                 if (exit._tag === "Failure" && Cause.hasInterruptsOnly(exit.cause)) {
                   return;
                 }
+                const resolvedToolId = resolveT3McpToolId(toolName) ?? toolName;
                 const screenshot =
                   exit._tag === "Success" &&
-                  SCREENSHOT_TOOLS.has(resolveT3McpToolId(toolName) ?? toolName) &&
+                  SCREENSHOT_TOOLS.has(resolvedToolId) &&
                   (yield* mcpSessions.value.areToolResultImagesRecovered(thread.providerInstanceId))
                     ? screenshotToolOutput(exit.value)
                     : undefined;
                 const output =
                   exit._tag === "Success"
-                    ? (screenshot ?? compactT3McpToolOutput(toolName, exit.value))
+                    ? PLAIN_TEXT_COMPUTER_TOOLS.has(resolvedToolId) &&
+                      isCallToolResult(exit.value) &&
+                      exit.value.isError !== true
+                      ? undefined
+                      : (screenshot ?? compactT3McpToolOutput(toolName, exit.value))
                     : { isError: true };
                 if (output === undefined) return;
                 yield* mcpSessions.value.recordToolResult(

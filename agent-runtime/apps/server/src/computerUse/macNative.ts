@@ -1,19 +1,24 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Loaded only by the isolated native worker.
 /**
- * Direct macOS calls xa11y lacks: per-process events, window list, menu bar, hit test.
+ * Direct macOS calls xa11y lacks: per-process events, window list, menu bar, hit test,
+ * batched accessibility reads, and zero-disk in-memory window capture.
  * Posted pointer events reach a background window only with its number (fields 51, 91, 92), the
  * poster (41, checked by Chromium) and SkyLight's window-relative location; the pointer stays put.
- * CF refs cross ffi-rs as BigInt (tagged pointers overflow JS numbers); one request per worker, no release.
+ * All native symbols are pre-bound once via koffi with deterministic CoreFoundation ownership.
  */
+import type * as Koffi from "koffi";
+import * as NodeFSP from "node:fs/promises";
 import * as NodeModule from "node:module";
 import * as NodeProcess from "node:process";
 import * as NodeTimersPromises from "node:timers/promises";
 
-type Ffi = typeof import("ffi-rs");
 // A single-executable server resolves packages on disk only through `require`.
 const requireNative = NodeModule.createRequire(import.meta.url);
-type FfiParams = Parameters<Ffi["load"]>[0];
+
 type Rect = { x: number; y: number; width: number; height: number };
+type Point = { readonly x: number; readonly y: number };
+/** Opaque native pointer (CoreFoundation, CoreGraphics, Accessibility, or ImageIO handle). */
+type CfRef = object;
 
 type NativeWindow = {
   readonly id: number;
@@ -32,6 +37,29 @@ export type MenuItem = {
   /** Whether the item opens a submenu, even one AppKit fills only when it opens. */
   readonly hasSubmenu: () => boolean;
 };
+export type PointerWindow = { readonly id: number; readonly bounds: Rect };
+export type DirectAxElement = {
+  readonly axRole: string | null;
+  readonly axSubrole: string | null;
+  readonly title: string | null;
+  readonly description: string | null;
+  readonly value: string | null;
+  readonly placeholder?: string | null;
+  readonly identifier: string | null;
+  readonly enabled: boolean | null;
+  readonly focused: boolean | null;
+  readonly selected: boolean | null;
+  readonly bounds: Rect | null;
+  readonly actions: () => string[];
+  readonly readValue: () => string | null;
+  readonly setValue: (value: string) => boolean;
+  readonly focus: () => boolean;
+  readonly select: () => boolean;
+  readonly press: () => boolean;
+  readonly performAction: (axAction: string) => boolean;
+  readonly performActionCode?: (axAction: string) => number;
+  readonly release: () => void;
+};
 
 const LIBRARIES = {
   cf: "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
@@ -41,8 +69,7 @@ const LIBRARIES = {
   sl: "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight",
   io: "/System/Library/Frameworks/ImageIO.framework/ImageIO",
 } as const;
-type Point = { readonly x: number; readonly y: number };
-export type PointerWindow = { readonly id: number; readonly bounds: Rect };
+
 /** CGEventField values AppKit reads when it cannot ask the window server about an event. */
 const FIELD = {
   clickState: 1,
@@ -64,165 +91,647 @@ const HID_SYSTEM_STATE = 1;
 const CLOCK_UPTIME_RAW = 8;
 /** Left, right and other mouse-down event types. */
 const MOUSE_DOWN_TYPES = [1, 3, 25] as const;
+/** kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements */
+const ON_SCREEN_NO_DESKTOP = 1 | 16;
+/** kCGWindowListOptionAll */
+const ALL_WINDOWS = 0;
 /** kCGWindowListOptionIncludingWindow, and kCGWindowImageBoundsIgnoreFraming: no shadow. */
 const ONE_WINDOW = 8;
 const WITHOUT_SHADOW = 1;
 /** kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little, the window server's layout. */
 const BGRA = 2 | (2 << 12);
-const HIGH_INTERPOLATION = 3;
+/** kCGInterpolationMedium: crisp UI downscaling with fast encode and compact PNG output. */
+const MEDIUM_INTERPOLATION = 2;
 /** _SLPSSetFrontProcessWithOptions modes: as if the user chose the app, and leave hidden apps hidden. */
 const CPS_CAUSED_BY_USER = 0x200;
 const CPS_DONT_UNHIDE = 0x800;
+const CF_NUMBER_FLOAT64 = 13;
+const AX_VALUE_CGPOINT = 1;
+const AX_VALUE_CGSIZE = 2;
+// Keep process-wide default high enough that concurrent xa11y tree walks on busy apps don't
+// spuriously fail; macNative's own cached app handles use a tighter per-handle timeout.
+const AX_SYSTEM_MESSAGING_TIMEOUT_SECONDS = 2.0;
+const AX_APP_MESSAGING_TIMEOUT_SECONDS = 1.0;
+const AX_ERROR_CANNOT_COMPLETE = -25204;
+const MAX_APP_CACHE_ENTRIES = 32;
+const STRING_SCRATCH_BYTES = 4096;
+const CG_RECT_NULL: Rect = { x: Infinity, y: Infinity, width: 0, height: 0 };
 
-export async function loadMacNative() {
-  const ffi = requireNative("ffi-rs") as Ffi;
-  const { DataType: T } = ffi;
-  for (const [library, path] of Object.entries(LIBRARIES)) ffi.open({ library, path });
-  const call = <R>(
-    library: keyof typeof LIBRARIES,
-    funcName: string,
-    retType: FfiParams["retType"],
-    paramsType: FfiParams["paramsType"],
-    paramsValue: unknown[],
-  ) => ffi.load({ library, funcName, retType, paramsType, paramsValue }) as unknown as R;
-  const Ref = T.BigInt;
-  const strings = new Map<string, bigint>();
-  const cfString = (value: string) => {
-    let ref = strings.get(value);
+const INTERNED_ACTIONS = [
+  "AXPress",
+  "AXShowMenu",
+  "AXConfirm",
+  "AXCancel",
+  "AXRaise",
+  "AXIncrement",
+  "AXDecrement",
+  "AXPick",
+  "AXOpen",
+  "AXScrollUpByPage",
+  "AXScrollDownByPage",
+  "AXScrollLeftByPage",
+  "AXScrollRightByPage",
+] as const;
+
+let cachedInstance: ReturnType<typeof createMacNative> | undefined;
+
+function createMacNative() {
+  const koffi = requireNative("koffi") as typeof Koffi;
+
+  const cf = koffi.load(LIBRARIES.cf);
+  const cg = koffi.load(LIBRARIES.cg);
+  const ax = koffi.load(LIBRARIES.ax);
+  const c = koffi.load(LIBRARIES.c);
+  const sl = koffi.load(LIBRARIES.sl);
+  const io = koffi.load(LIBRARIES.io);
+
+  // Anonymous structs avoid duplicate type-name errors across reloads.
+  const CGPointType = koffi.struct({ x: "double", y: "double" });
+  const CGRectType = koffi.struct({
+    x: "double",
+    y: "double",
+    width: "double",
+    height: "double",
+  });
+  const VoidPtrInArray = koffi.pointer("void *");
+  const OutVoidPtr = koffi.out(koffi.pointer("void *"));
+
+  // CoreFoundation bindings
+  const CFStringCreateWithCString = cf.func("CFStringCreateWithCString", "void *", [
+    "void *",
+    "str",
+    "uint32_t",
+  ]) as (alloc: null, value: string, encoding: number) => CfRef | null;
+  const CFStringGetCStringPtr = cf.func("CFStringGetCStringPtr", "str", ["void *", "uint32_t"]) as (
+    ref: CfRef,
+    encoding: number,
+  ) => string | null;
+  const CFStringGetCString = cf.func("CFStringGetCString", "bool", [
+    "void *",
+    "uint8_t *",
+    "int64_t",
+    "uint32_t",
+  ]) as (ref: CfRef, buffer: Uint8Array, bufferSize: number, encoding: number) => boolean;
+  const CFStringGetLength = cf.func("CFStringGetLength", "int64_t", ["void *"]) as (
+    ref: CfRef,
+  ) => number | bigint;
+  const CFStringGetMaximumSizeForEncoding = cf.func(
+    "CFStringGetMaximumSizeForEncoding",
+    "int64_t",
+    ["int64_t", "uint32_t"],
+  ) as (length: number, encoding: number) => number | bigint;
+  const CFGetTypeID = cf.func("CFGetTypeID", "uint64_t", ["void *"]) as (
+    ref: CfRef,
+  ) => number | bigint;
+  const CFStringGetTypeID = cf.func("CFStringGetTypeID", "uint64_t", []) as () => number | bigint;
+  const CFNumberGetTypeID = cf.func("CFNumberGetTypeID", "uint64_t", []) as () => number | bigint;
+  const CFArrayGetTypeID = cf.func("CFArrayGetTypeID", "uint64_t", []) as () => number | bigint;
+  const CFBooleanGetTypeID = cf.func("CFBooleanGetTypeID", "uint64_t", []) as () => number | bigint;
+  const CFDictionaryGetTypeID = cf.func("CFDictionaryGetTypeID", "uint64_t", []) as () =>
+    | number
+    | bigint;
+  const CFNumberGetValue = cf.func("CFNumberGetValue", "bool", [
+    "void *",
+    "int64_t",
+    "double *",
+  ]) as (ref: CfRef, numberType: number, out: Float64Array) => boolean;
+  const CFBooleanGetValue = cf.func("CFBooleanGetValue", "bool", ["void *"]) as (
+    ref: CfRef,
+  ) => boolean;
+  const CFArrayGetCount = cf.func("CFArrayGetCount", "int64_t", ["void *"]) as (
+    ref: CfRef,
+  ) => number | bigint;
+  const CFArrayGetValueAtIndex = cf.func("CFArrayGetValueAtIndex", "void *", [
+    "void *",
+    "int64_t",
+  ]) as (ref: CfRef, index: number) => CfRef | null;
+  const CFArrayCreate = cf.func("CFArrayCreate", "void *", [
+    "void *",
+    VoidPtrInArray,
+    "int64_t",
+    "void *",
+  ]) as (
+    alloc: null,
+    values: readonly CfRef[],
+    numValues: number,
+    callBacks: CfRef,
+  ) => CfRef | null;
+  const CFDictionaryGetValue = cf.func("CFDictionaryGetValue", "void *", ["void *", "void *"]) as (
+    dict: CfRef,
+    key: CfRef,
+  ) => CfRef | null;
+  const CFEqual = cf.func("CFEqual", "bool", ["void *", "void *"]) as (
+    a: CfRef,
+    b: CfRef,
+  ) => boolean;
+  const CFRetain = cf.func("CFRetain", "void *", ["void *"]) as (ref: CfRef) => CfRef;
+  const CFRelease = cf.func("CFRelease", "void", ["void *"]) as (ref: CfRef) => void;
+  const CFDataCreateMutable = cf.func("CFDataCreateMutable", "void *", ["void *", "int64_t"]) as (
+    alloc: null,
+    capacity: number,
+  ) => CfRef | null;
+  const CFDataGetLength = cf.func("CFDataGetLength", "int64_t", ["void *"]) as (
+    data: CfRef,
+  ) => number | bigint;
+  const CFDataGetBytePtr = cf.func("CFDataGetBytePtr", "void *", ["void *"]) as (
+    data: CfRef,
+  ) => CfRef | null;
+
+  const kCFBooleanTrue = koffi.decode(cf.symbol("kCFBooleanTrue"), "void *") as CfRef;
+  const kCFTypeArrayCallBacks = cf.symbol("kCFTypeArrayCallBacks") as CfRef;
+
+  // CoreGraphics bindings
+  const CGWindowListCopyWindowInfo = cg.func("CGWindowListCopyWindowInfo", "void *", [
+    "uint32_t",
+    "uint32_t",
+  ]) as (option: number, relativeToWindow: number) => CfRef | null;
+  const CGRectMakeWithDictionaryRepresentation = cg.func(
+    "CGRectMakeWithDictionaryRepresentation",
+    "bool",
+    ["void *", "double *"],
+  ) as (dict: CfRef, outRect: Float64Array) => boolean;
+  const CGWindowListCreateImage = cg.func("CGWindowListCreateImage", "void *", [
+    CGRectType,
+    "uint32_t",
+    "uint32_t",
+    "uint32_t",
+  ]) as Koffi.KoffiFunc<
+    (screenBounds: Rect, listOption: number, windowId: number, imageOption: number) => CfRef | null
+  >;
+  const CGImageGetWidth = cg.func("CGImageGetWidth", "size_t", ["void *"]) as (
+    image: CfRef,
+  ) => number | bigint;
+  const CGImageGetHeight = cg.func("CGImageGetHeight", "size_t", ["void *"]) as (
+    image: CfRef,
+  ) => number | bigint;
+  const CGImageGetColorSpace = cg.func("CGImageGetColorSpace", "void *", ["void *"]) as (
+    image: CfRef,
+  ) => CfRef | null;
+  const CGBitmapContextCreate = cg.func("CGBitmapContextCreate", "void *", [
+    "void *",
+    "size_t",
+    "size_t",
+    "size_t",
+    "size_t",
+    "void *",
+    "uint32_t",
+  ]) as (
+    data: null,
+    width: number,
+    height: number,
+    bitsPerComponent: number,
+    bytesPerRow: number,
+    colorSpace: CfRef,
+    bitmapInfo: number,
+  ) => CfRef | null;
+  const CGContextSetInterpolationQuality = cg.func("CGContextSetInterpolationQuality", "void", [
+    "void *",
+    "int32_t",
+  ]) as (context: CfRef, quality: number) => void;
+  const CGContextDrawImage = cg.func("CGContextDrawImage", "void", [
+    "void *",
+    CGRectType,
+    "void *",
+  ]) as Koffi.KoffiFunc<(context: CfRef, rect: Rect, image: CfRef) => void>;
+  const CGBitmapContextCreateImage = cg.func("CGBitmapContextCreateImage", "void *", [
+    "void *",
+  ]) as (context: CfRef) => CfRef | null;
+  const CGPreflightScreenCaptureAccess = cg.func(
+    "CGPreflightScreenCaptureAccess",
+    "bool",
+    [],
+  ) as () => boolean;
+  const CGEventCreate = cg.func("CGEventCreate", "void *", ["void *"]) as (
+    source: null,
+  ) => CfRef | null;
+  const CGEventSetType = cg.func("CGEventSetType", "void", ["void *", "uint32_t"]) as (
+    event: CfRef,
+    type: number,
+  ) => void;
+  const CGEventSetFlags = cg.func("CGEventSetFlags", "void", ["void *", "uint64_t"]) as (
+    event: CfRef,
+    flags: number,
+  ) => void;
+  const CGEventSetTimestamp = cg.func("CGEventSetTimestamp", "void", ["void *", "uint64_t"]) as (
+    event: CfRef,
+    timestamp: number | bigint,
+  ) => void;
+  const CGEventSetIntegerValueField = cg.func("CGEventSetIntegerValueField", "void", [
+    "void *",
+    "uint32_t",
+    "int64_t",
+  ]) as (event: CfRef, field: number, value: number) => void;
+  const CGEventSetLocation = cg.func("CGEventSetLocation", "void", ["void *", CGPointType]) as (
+    event: CfRef,
+    location: Point,
+  ) => void;
+  const CGEventGetLocation = cg.func("CGEventGetLocation", CGPointType, ["void *"]) as (
+    event: CfRef,
+  ) => { x: number; y: number };
+  const CGEventCreateMouseEvent = cg.func("CGEventCreateMouseEvent", "void *", [
+    "void *",
+    "uint32_t",
+    CGPointType,
+    "uint32_t",
+  ]) as (
+    source: null,
+    mouseType: number,
+    mouseCursorPosition: Point,
+    mouseButton: number,
+  ) => CfRef | null;
+  const CGEventCreateScrollWheelEvent2 = cg.func("CGEventCreateScrollWheelEvent2", "void *", [
+    "void *",
+    "uint32_t",
+    "uint32_t",
+    "int32_t",
+    "int32_t",
+    "int32_t",
+  ]) as (
+    source: null,
+    units: number,
+    wheelCount: number,
+    wheel1: number,
+    wheel2: number,
+    wheel3: number,
+  ) => CfRef | null;
+  const CGEventCreateKeyboardEvent = cg.func("CGEventCreateKeyboardEvent", "void *", [
+    "void *",
+    "uint16_t",
+    "bool",
+  ]) as (source: null, virtualKey: number, keyDown: boolean) => CfRef | null;
+  const CGEventKeyboardSetUnicodeString = cg.func("CGEventKeyboardSetUnicodeString", "void", [
+    "void *",
+    "size_t",
+    "const uint8_t *",
+  ]) as (event: CfRef, stringLength: number, unicodeString: Uint8Array) => void;
+  const CGEventPostToPid = cg.func("CGEventPostToPid", "void", ["int32_t", "void *"]) as (
+    pid: number,
+    event: CfRef,
+  ) => void;
+  const CGEventPost = cg.func("CGEventPost", "void", ["uint32_t", "void *"]) as (
+    tap: number,
+    event: CfRef,
+  ) => void;
+  const CGEventSourceSecondsSinceLastEventType = cg.func(
+    "CGEventSourceSecondsSinceLastEventType",
+    "double",
+    ["int32_t", "uint32_t"],
+  ) as (stateId: number, eventType: number) => number;
+  const CGEventSourceCounterForEventType = cg.func("CGEventSourceCounterForEventType", "uint32_t", [
+    "int32_t",
+    "uint32_t",
+  ]) as (stateId: number, eventType: number) => number;
+  const CGEventSourceKeyState = cg.func("CGEventSourceKeyState", "bool", [
+    "int32_t",
+    "uint16_t",
+  ]) as (stateId: number, keyCode: number) => boolean;
+
+  // ApplicationServices (AXUIElement) bindings
+  const AXIsProcessTrusted = ax.func("AXIsProcessTrusted", "bool", []) as () => boolean;
+  const AXUIElementCreateSystemWide = ax.func(
+    "AXUIElementCreateSystemWide",
+    "void *",
+    [],
+  ) as () => CfRef;
+  const AXUIElementCreateApplication = ax.func("AXUIElementCreateApplication", "void *", [
+    "int32_t",
+  ]) as (pid: number) => CfRef | null;
+  const AXUIElementSetMessagingTimeout = ax.func("AXUIElementSetMessagingTimeout", "int32_t", [
+    "void *",
+    "float",
+  ]) as (element: CfRef, timeoutInSeconds: number) => number;
+  const AXUIElementCopyAttributeValue = ax.func("AXUIElementCopyAttributeValue", "int32_t", [
+    "void *",
+    "void *",
+    OutVoidPtr,
+  ]) as (element: CfRef, attribute: CfRef, out: [CfRef | null]) => number;
+  const AXUIElementCopyMultipleAttributeValues = ax.func(
+    "AXUIElementCopyMultipleAttributeValues",
+    "int32_t",
+    ["void *", "void *", "uint32_t", OutVoidPtr],
+  ) as (element: CfRef, attributes: CfRef, options: number, out: [CfRef | null]) => number;
+  const AXUIElementSetAttributeValue = ax.func("AXUIElementSetAttributeValue", "int32_t", [
+    "void *",
+    "void *",
+    "void *",
+  ]) as (element: CfRef, attribute: CfRef, value: CfRef) => number;
+  const AXUIElementCopyActionNames = ax.func("AXUIElementCopyActionNames", "int32_t", [
+    "void *",
+    OutVoidPtr,
+  ]) as (element: CfRef, out: [CfRef | null]) => number;
+  const AXUIElementPerformAction = ax.func("AXUIElementPerformAction", "int32_t", [
+    "void *",
+    "void *",
+  ]) as (element: CfRef, action: CfRef) => number;
+  const AXUIElementCopyElementAtPosition = ax.func("AXUIElementCopyElementAtPosition", "int32_t", [
+    "void *",
+    "float",
+    "float",
+    OutVoidPtr,
+  ]) as (application: CfRef, x: number, y: number, out: [CfRef | null]) => number;
+  const AXUIElementGetPid = ax.func("AXUIElementGetPid", "int32_t", ["void *", "int32_t *"]) as (
+    element: CfRef,
+    pidOut: Int32Array,
+  ) => number;
+  const AXValueGetTypeID = ax.func("AXValueGetTypeID", "uint64_t", []) as () => number | bigint;
+  const AXValueGetValue = ax.func("AXValueGetValue", "bool", [
+    "void *",
+    "uint32_t",
+    "double *",
+  ]) as (value: CfRef, valueType: number, out: Float64Array) => boolean;
+
+  // SkyLight bindings
+  const SLSMainConnectionID = sl.func("SLSMainConnectionID", "int32_t", []) as () => number;
+  const _SLPSGetFrontProcess = sl.func("_SLPSGetFrontProcess", "int32_t", ["uint64_t *"]) as (
+    psnOut: BigUint64Array,
+  ) => number;
+  const SLSGetConnectionIDForPSN = sl.func("SLSGetConnectionIDForPSN", "int32_t", [
+    "int32_t",
+    "const uint64_t *",
+    "int32_t *",
+  ]) as (cid: number, psn: BigUint64Array, outCid: Int32Array) => number;
+  const SLSConnectionGetPID = sl.func("SLSConnectionGetPID", "int32_t", [
+    "int32_t",
+    "int32_t *",
+  ]) as (cid: number, outPid: Int32Array) => number;
+  const _SLPSSetFrontProcessWithOptions = sl.func("_SLPSSetFrontProcessWithOptions", "int32_t", [
+    "const uint64_t *",
+    "uint32_t",
+    "uint32_t",
+  ]) as (psn: BigUint64Array, windowId: number, mode: number) => number;
+  const SLEventSetWindowLocation = sl.func("SLEventSetWindowLocation", "void", [
+    "void *",
+    CGPointType,
+  ]) as (event: CfRef, location: Point) => void;
+
+  // ImageIO bindings
+  const CGImageDestinationCreateWithData = io.func("CGImageDestinationCreateWithData", "void *", [
+    "void *",
+    "void *",
+    "size_t",
+    "void *",
+  ]) as (data: CfRef, type: CfRef, count: number, options: null) => CfRef | null;
+  const CGImageDestinationAddImage = io.func("CGImageDestinationAddImage", "void", [
+    "void *",
+    "void *",
+    "void *",
+  ]) as (destination: CfRef, image: CfRef, properties: null) => void;
+  const CGImageDestinationFinalize = io.func("CGImageDestinationFinalize", "bool", [
+    "void *",
+  ]) as Koffi.KoffiFunc<(destination: CfRef) => boolean>;
+
+  // libSystem bindings
+  const clock_gettime_nsec_np = c.func("clock_gettime_nsec_np", "uint64_t", ["uint32_t"]) as (
+    clockId: number,
+  ) => number | bigint;
+
+  const release = (ref: CfRef | null | undefined) => {
+    if (ref) CFRelease(ref);
+  };
+
+  // Safety-net finalizer for MenuItem closures and any un-released DirectAxElement.
+  const cfFinalizer = new FinalizationRegistry<CfRef>((held) => {
+    release(held);
+  });
+
+  // Process-wide AX system-wide element with a bounded timeout (tighter than Apple's 6s default
+  // while leaving headroom for concurrent xa11y walks on busy Electron/Chromium apps).
+  const systemWide = AXUIElementCreateSystemWide();
+  AXUIElementSetMessagingTimeout(systemWide, AX_SYSTEM_MESSAGING_TIMEOUT_SECONDS);
+
+  // Cached CoreFoundation TypeIDs
+  const TYPE = {
+    string: CFStringGetTypeID(),
+    number: CFNumberGetTypeID(),
+    array: CFArrayGetTypeID(),
+    boolean: CFBooleanGetTypeID(),
+    dictionary: CFDictionaryGetTypeID(),
+    axValue: AXValueGetTypeID(),
+  } as const;
+
+  // Interned constant CFStrings (bounded strictly to known static keys/names).
+  const internedStrings = new Map<string, CfRef>();
+  const cfString = (value: string): CfRef => {
+    let ref = internedStrings.get(value);
     if (ref === undefined) {
-      ref = call<bigint>(
-        "cf",
-        "CFStringCreateWithCString",
-        Ref,
-        [Ref, T.String, T.U32],
-        [0n, value, UTF8],
-      );
-      strings.set(value, ref);
+      const created = CFStringCreateWithCString(null, value, UTF8);
+      if (!created) throw new Error(`Failed to create CFString for ${value}`);
+      internedStrings.set(value, created);
+      ref = created;
     }
     return ref;
   };
-  const typeId = (ref: bigint) =>
-    ref ? call<number>("cf", "CFGetTypeID", T.I64, [Ref], [ref]) : -1;
-  const TYPE = {
-    string: call<number>("cf", "CFStringGetTypeID", T.I64, [], []),
-    number: call<number>("cf", "CFNumberGetTypeID", T.I64, [], []),
-    array: call<number>("cf", "CFArrayGetTypeID", T.I64, [], []),
-    boolean: call<number>("cf", "CFBooleanGetTypeID", T.I64, [], []),
+  for (const action of INTERNED_ACTIONS) cfString(action);
+
+  const kCGWindowOwnerPID = cfString("kCGWindowOwnerPID");
+  const kCGWindowOwnerName = cfString("kCGWindowOwnerName");
+  const kCGWindowNumber = cfString("kCGWindowNumber");
+  const kCGWindowBounds = cfString("kCGWindowBounds");
+  const kCGWindowLayer = cfString("kCGWindowLayer");
+  const kPublicPng = cfString("public.png");
+  const kAXChildren = cfString("AXChildren");
+  const kAXParent = cfString("AXParent");
+  const kAXRole = cfString("AXRole");
+  const kAXSubrole = cfString("AXSubrole");
+  const kAXTitle = cfString("AXTitle");
+  const kAXDescription = cfString("AXDescription");
+  const kAXValue = cfString("AXValue");
+  const kAXPlaceholderValue = cfString("AXPlaceholderValue");
+  const kAXIdentifier = cfString("AXIdentifier");
+  const kAXEnabled = cfString("AXEnabled");
+  const kAXFocused = cfString("AXFocused");
+  const kAXSelected = cfString("AXSelected");
+  const kAXPosition = cfString("AXPosition");
+  const kAXSize = cfString("AXSize");
+  const kAXSelectedText = cfString("AXSelectedText");
+  const kAXFocusedUIElement = cfString("AXFocusedUIElement");
+  const kAXFocusedWindow = cfString("AXFocusedWindow");
+  const kAXFrontmost = cfString("AXFrontmost");
+  const kAXEnhancedUserInterface = cfString("AXEnhancedUserInterface");
+  const kAXManualAccessibility = cfString("AXManualAccessibility");
+  const kAXMenuBar = cfString("AXMenuBar");
+  const kAXMenuItemCmdChar = cfString("AXMenuItemCmdChar");
+  const kAXMenuItemCmdModifiers = cfString("AXMenuItemCmdModifiers");
+  const kAXPress = cfString("AXPress");
+
+  const createAttrArray = (attrs: readonly CfRef[]): CfRef => {
+    const arr = CFArrayCreate(null, attrs, attrs.length, kCFTypeArrayCallBacks);
+    if (!arr) throw new Error("Failed to create CFArray for AX attributes");
+    return arr;
   };
-  const out = () => ffi.createPointer({ paramsType: [Ref], paramsValue: [0n] });
-  const read = (pointer: ReturnType<typeof out>) =>
-    ffi.restorePointer({ retType: [Ref], paramsValue: pointer })[0] as unknown as bigint;
-  // CGPoint is two doubles, passed and returned by value. ffi-rs's types omit
-  // the struct tag its runtime reads.
-  const CGPoint = {
-    x: T.Double,
-    y: T.Double,
-    ffiTypeTag: ffi.FFITypeTag.StackStruct,
-  } as unknown as FfiParams["retType"];
-  const CGRect = {
-    x: T.Double,
-    y: T.Double,
-    width: T.Double,
-    height: T.Double,
-    ffiTypeTag: ffi.FFITypeTag.StackStruct,
-  } as unknown as FfiParams["retType"];
-  const cfTrue = () => {
-    // RTLD_DEFAULT; kCFBooleanTrue is a data symbol holding the CFBooleanRef.
-    const symbol = call<ReturnType<typeof out>[number]>(
-      "c",
-      "dlsym",
-      T.External,
-      [Ref, T.String],
-      [-2n, "kCFBooleanTrue"],
-    );
-    return ffi.restorePointer({ retType: [Ref], paramsValue: [symbol] })[0] as unknown as bigint;
+
+  const FOCUSED_TEXT_ATTRS = createAttrArray([kAXValue, kAXSelectedText]);
+  const MENU_ITEM_ATTRS = createAttrArray([
+    kAXTitle,
+    kAXEnabled,
+    kAXMenuItemCmdChar,
+    kAXMenuItemCmdModifiers,
+  ]);
+  const INTERMEDIATE_ROLE_ATTRS = createAttrArray([kAXRole, kAXSubrole]);
+  const WINDOW_BOUNDS_ATTRS = createAttrArray([kAXPosition, kAXSize]);
+  const DIRECT_ELEMENT_ATTRS = createAttrArray([
+    kAXRole,
+    kAXSubrole,
+    kAXTitle,
+    kAXDescription,
+    kAXValue,
+    kAXIdentifier,
+    kAXEnabled,
+    kAXFocused,
+    kAXSelected,
+    kAXPosition,
+    kAXSize,
+    kAXPlaceholderValue,
+  ]);
+
+  // Pre-allocated synchronous scratch buffers (never held across `await`).
+  const outPtr: [CfRef | null] = [null];
+  const takeOutPtr = (): CfRef | null => {
+    const ref = outPtr[0];
+    outPtr[0] = null;
+    return ref;
   };
-  const toNumber = (ref: bigint) => {
-    if (typeId(ref) !== TYPE.number) return null;
-    const value = ffi.createPointer({ paramsType: [T.Double], paramsValue: [0] });
-    call("cf", "CFNumberGetValue", T.Boolean, [Ref, T.I64, T.External], [ref, 13, value[0]]);
-    return ffi.restorePointer({ retType: [T.Double], paramsValue: value })[0] as unknown as number;
+  const numScratch = new Float64Array(1);
+  const rectScratch = new Float64Array(4);
+  const pointScratch = new Float64Array(2);
+  const sizeScratch = new Float64Array(2);
+  const stringScratch = Buffer.allocUnsafe(STRING_SCRATCH_BYTES);
+  const psnScratch = new BigUint64Array(1);
+  const connectionScratch = new Int32Array(1);
+  const pidScratch = new Int32Array(1);
+
+  // Bounded LRU cache of AXUIElementRef per PID (evicted entries are CFReleased).
+  const appCache = new Map<number, CfRef>();
+  const application = (pid: number): CfRef | null => {
+    const cached = appCache.get(pid);
+    if (cached !== undefined) {
+      appCache.delete(pid);
+      appCache.set(pid, cached);
+      return cached;
+    }
+    const created = AXUIElementCreateApplication(pid);
+    if (!created) return null;
+    AXUIElementSetMessagingTimeout(created, AX_APP_MESSAGING_TIMEOUT_SECONDS);
+    if (appCache.size >= MAX_APP_CACHE_ENTRIES) {
+      const oldestKey = appCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        const oldestRef = appCache.get(oldestKey);
+        appCache.delete(oldestKey);
+        release(oldestRef);
+      }
+    }
+    appCache.set(pid, created);
+    return created;
   };
-  const toBoolean = (ref: bigint) =>
-    typeId(ref) === TYPE.boolean
-      ? call<boolean>("cf", "CFBooleanGetValue", T.Boolean, [Ref], [ref])
-      : null;
-  const toString = (ref: bigint): string | null => {
-    if (typeId(ref) !== TYPE.string) return null;
-    const length = call<number>("cf", "CFStringGetLength", T.I64, [Ref], [ref]);
-    const size =
-      call<number>(
-        "cf",
-        "CFStringGetMaximumSizeForEncoding",
-        T.I64,
-        [T.I64, T.U32],
-        [length, UTF8],
-      ) + 1;
-    const buffer = call<bigint>("c", "malloc", Ref, [T.I64], [size]);
+
+  const typeId = (ref: CfRef | null): number | bigint => (ref ? CFGetTypeID(ref) : -1);
+  const isArray = (ref: CfRef | null): ref is CfRef => ref !== null && typeId(ref) === TYPE.array;
+
+  const toNumber = (ref: CfRef | null): number | null => {
+    if (!ref || typeId(ref) !== TYPE.number) return null;
+    return CFNumberGetValue(ref, CF_NUMBER_FLOAT64, numScratch) ? numScratch[0]! : null;
+  };
+
+  const toBoolean = (ref: CfRef | null): boolean | null =>
+    ref && typeId(ref) === TYPE.boolean ? CFBooleanGetValue(ref) : null;
+
+  const toString = (ref: CfRef | null): string | null => {
+    if (!ref || typeId(ref) !== TYPE.string) return null;
+    const fast = CFStringGetCStringPtr(ref, UTF8);
+    if (fast !== null) return fast;
+    if (CFStringGetCString(ref, stringScratch, stringScratch.length, UTF8)) {
+      const nul = stringScratch.indexOf(0);
+      return nul >= 0 ? stringScratch.toString("utf8", 0, nul) : null;
+    }
+    const length = Number(CFStringGetLength(ref));
+    const maxSize = Number(CFStringGetMaximumSizeForEncoding(length, UTF8)) + 1;
+    if (maxSize <= 1) return null;
+    const buffer = Buffer.allocUnsafe(maxSize);
+    if (!CFStringGetCString(ref, buffer, maxSize, UTF8)) return null;
+    const nul = buffer.indexOf(0);
+    return nul >= 0 ? buffer.toString("utf8", 0, nul) : null;
+  };
+
+  /** Copies an owned AX attribute ref; caller MUST CFRelease non-null return value. */
+  const copyAttribute = (element: CfRef, attr: CfRef): CfRef | null => {
+    outPtr[0] = null;
+    const error = AXUIElementCopyAttributeValue(element, attr, outPtr);
+    const ref = takeOutPtr();
+    if (error === 0) return ref;
+    release(ref);
+    return null;
+  };
+
+  /** Copies an owned CFArrayRef of AX attribute values; caller MUST CFRelease non-null return value. */
+  const copyMultipleAttributes = (element: CfRef, attrs: CfRef): CfRef | null => {
+    outPtr[0] = null;
+    const error = AXUIElementCopyMultipleAttributeValues(element, attrs, 0, outPtr);
+    const ref = takeOutPtr();
+    if (error === 0 && isArray(ref)) return ref;
+    release(ref);
+    return null;
+  };
+
+  const readBooleanAttribute = (element: CfRef, attr: CfRef): boolean | null => {
+    const ref = copyAttribute(element, attr);
+    if (!ref) return null;
     try {
-      return call<boolean>(
-        "cf",
-        "CFStringGetCString",
-        T.Boolean,
-        [Ref, Ref, T.I64, T.U32],
-        [ref, buffer, size, UTF8],
-      )
-        ? call<string>("c", "strdup", T.String, [Ref], [buffer])
-        : null;
+      return toBoolean(ref);
     } finally {
-      call("c", "free", T.Void, [Ref], [buffer]);
+      release(ref);
     }
   };
-  const toArray = (ref: bigint) => {
-    if (typeId(ref) !== TYPE.array) return [];
-    const count = call<number>("cf", "CFArrayGetCount", T.I64, [Ref], [ref]);
-    return Array.from({ length: count }, (_, index) =>
-      call<bigint>("cf", "CFArrayGetValueAtIndex", Ref, [Ref, T.I64], [ref, index]),
-    );
+
+  const readStringAttribute = (element: CfRef, attr: CfRef): string | null => {
+    const ref = copyAttribute(element, attr);
+    if (!ref) return null;
+    try {
+      return toString(ref);
+    } finally {
+      release(ref);
+    }
   };
-  const field = (dictionary: bigint, key: string) =>
-    call<bigint>("cf", "CFDictionaryGetValue", Ref, [Ref, Ref], [dictionary, cfString(key)]);
-  const attribute = (element: bigint, name: string) => {
-    const value = out();
-    const error = call<number>(
-      "ax",
-      "AXUIElementCopyAttributeValue",
-      T.I32,
-      [Ref, Ref, T.External],
-      [element, cfString(name), value[0]],
-    );
-    return error === 0 ? read(value) : 0n;
+
+  const actionNames = (element: CfRef): string[] => {
+    outPtr[0] = null;
+    const error = AXUIElementCopyActionNames(element, outPtr);
+    const arr = takeOutPtr();
+    if (error !== 0 || !arr) {
+      release(arr);
+      return [];
+    }
+    try {
+      if (!isArray(arr)) return [];
+      const count = Number(CFArrayGetCount(arr));
+      const names: string[] = [];
+      for (let i = 0; i < count; i++) {
+        const name = toString(CFArrayGetValueAtIndex(arr, i));
+        if (name !== null) names.push(name);
+      }
+      return names;
+    } finally {
+      release(arr);
+    }
   };
-  const release = (ref: bigint) => call("cf", "CFRelease", T.Void, [Ref], [ref]);
-  const post = (pid: number, event: bigint) => {
-    call("cg", "CGEventPostToPid", T.Void, [T.I32, Ref], [pid, event]);
-    release(event);
-  };
+
   // Event timestamps are nanoseconds of uptime; mach_absolute_time ticks are 125/3 ns on Apple silicon.
-  const timestamp = (event: bigint) =>
-    call(
-      "cg",
-      "CGEventSetTimestamp",
-      T.Void,
-      [Ref, T.U64],
-      [event, call<bigint>("c", "clock_gettime_nsec_np", T.U64, [T.U32], [CLOCK_UPTIME_RAW])],
-    );
-  const setField = (event: bigint, field: number, value: number) =>
-    call("cg", "CGEventSetIntegerValueField", T.Void, [Ref, T.U32, T.I64], [event, field, value]);
+  const timestamp = (event: CfRef) => {
+    CGEventSetTimestamp(event, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+  };
+
   /** Makes a posted pointer event land in `window` at `point` as if routed there. */
-  const address = (event: bigint, window: PointerWindow, point: Point) => {
-    for (const field of [FIELD.windowNumber, FIELD.windowUnderPointer, FIELD.windowThatCanHandle])
-      setField(event, field, window.id);
-    setField(event, FIELD.sourcePid, NodeProcess.pid);
-    call(
-      "sl",
-      "SLEventSetWindowLocation",
-      T.Void,
-      [Ref, CGPoint],
-      [event, { x: point.x - window.bounds.x, y: point.y - window.bounds.y }],
-    );
+  const address = (event: CfRef, window: PointerWindow, point: Point) => {
+    CGEventSetIntegerValueField(event, FIELD.windowNumber, window.id);
+    CGEventSetIntegerValueField(event, FIELD.windowUnderPointer, window.id);
+    CGEventSetIntegerValueField(event, FIELD.windowThatCanHandle, window.id);
+    CGEventSetIntegerValueField(event, FIELD.sourcePid, NodeProcess.pid);
+    SLEventSetWindowLocation(event, {
+      x: point.x - window.bounds.x,
+      y: point.y - window.bounds.y,
+    });
     timestamp(event);
   };
+
   const postMouse = (
     pid: number,
     window: PointerWindow,
@@ -233,157 +742,334 @@ export async function loadMacNative() {
       clickState: number;
     },
   ) => {
-    const event = call<bigint>(
-      "cg",
-      "CGEventCreateMouseEvent",
-      Ref,
-      [Ref, T.U32, CGPoint, T.U32],
-      [
-        0n,
-        MOUSE_TYPE[transition.button][transition.kind],
-        { x: point.x, y: point.y },
-        transition.button === "left" ? 0 : 1,
-      ],
+    const event = CGEventCreateMouseEvent(
+      null,
+      MOUSE_TYPE[transition.button][transition.kind],
+      { x: point.x, y: point.y },
+      transition.button === "left" ? 0 : 1,
     );
-    if (transition.clickState) setField(event, FIELD.clickState, transition.clickState);
-    address(event, window, point);
-    post(pid, event);
-  };
-  const application = (pid: number) =>
-    call<bigint>("ax", "AXUIElementCreateApplication", Ref, [T.I32], [pid]);
-  const actionNames = (element: bigint) => {
-    const names = out();
-    return call<number>(
-      "ax",
-      "AXUIElementCopyActionNames",
-      T.I32,
-      [Ref, T.External],
-      [element, names[0]],
-    ) === 0
-      ? toArray(read(names)).map(toString)
-      : [];
+    if (!event) return;
+    try {
+      if (transition.clickState) {
+        CGEventSetIntegerValueField(event, FIELD.clickState, transition.clickState);
+      }
+      address(event, window, point);
+      CGEventPostToPid(pid, event);
+    } finally {
+      release(event);
+    }
   };
 
-  const menuItem = (element: bigint): MenuItem => {
-    const character = toString(attribute(element, "AXMenuItemCmdChar"));
-    return {
-      title: toString(attribute(element, "AXTitle")),
-      enabled: toBoolean(attribute(element, "AXEnabled")) === true,
-      shortcut: character
-        ? {
-            character: character.toLowerCase(),
-            mask: toNumber(attribute(element, "AXMenuItemCmdModifiers")) ?? 0,
+  const createMenuItem = (borrowedElement: CfRef): MenuItem => {
+    // Retain independently of the parent AXChildren CFArray so closures stay valid after CFRelease.
+    const retained = CFRetain(borrowedElement);
+    const holder = { ref: retained };
+    cfFinalizer.register(holder, retained);
+
+    let title: string | null = null;
+    let enabled = false;
+    let shortcut: MenuItem["shortcut"] = null;
+    const values = copyMultipleAttributes(retained, MENU_ITEM_ATTRS);
+    if (values) {
+      try {
+        const count = Number(CFArrayGetCount(values));
+        if (count >= 4) {
+          title = toString(CFArrayGetValueAtIndex(values, 0));
+          enabled = toBoolean(CFArrayGetValueAtIndex(values, 1)) === true;
+          const character = toString(CFArrayGetValueAtIndex(values, 2));
+          if (character) {
+            shortcut = {
+              character: character.toLowerCase(),
+              mask: toNumber(CFArrayGetValueAtIndex(values, 3)) ?? 0,
+            };
           }
-        : null,
-      press: () =>
-        call<number>(
-          "ax",
-          "AXUIElementPerformAction",
-          T.I32,
-          [Ref, Ref],
-          [element, cfString("AXPress")],
-        ) === 0,
+        }
+      } finally {
+        release(values);
+      }
+    }
+
+    return {
+      title,
+      enabled,
+      shortcut,
+      press: () => AXUIElementPerformAction(holder.ref, kAXPress) === 0,
       // Menu bar items and menu items hold their items inside one AXMenu child.
-      children: () =>
-        toArray(attribute(element, "AXChildren")).flatMap((child) =>
-          toString(attribute(child, "AXRole")) === "AXMenu"
-            ? toArray(attribute(child, "AXChildren")).map(menuItem)
-            : [menuItem(child)],
-        ),
-      hasSubmenu: () => toArray(attribute(element, "AXChildren")).length > 0,
+      children: () => {
+        const childrenArr = copyAttribute(holder.ref, kAXChildren);
+        if (!childrenArr) return [];
+        try {
+          if (!isArray(childrenArr)) return [];
+          const count = Number(CFArrayGetCount(childrenArr));
+          const items: MenuItem[] = [];
+          for (let i = 0; i < count; i++) {
+            const child = CFArrayGetValueAtIndex(childrenArr, i);
+            if (!child) continue;
+            if (readStringAttribute(child, kAXRole) === "AXMenu") {
+              const subArr = copyAttribute(child, kAXChildren);
+              if (subArr) {
+                try {
+                  if (isArray(subArr)) {
+                    const subCount = Number(CFArrayGetCount(subArr));
+                    for (let j = 0; j < subCount; j++) {
+                      const subChild = CFArrayGetValueAtIndex(subArr, j);
+                      if (subChild) items.push(createMenuItem(subChild));
+                    }
+                  }
+                } finally {
+                  release(subArr);
+                }
+              }
+            } else {
+              items.push(createMenuItem(child));
+            }
+          }
+          return items;
+        } finally {
+          release(childrenArr);
+        }
+      },
+      hasSubmenu: () => {
+        const childrenArr = copyAttribute(holder.ref, kAXChildren);
+        if (!childrenArr) return false;
+        try {
+          return isArray(childrenArr) && Number(CFArrayGetCount(childrenArr)) > 0;
+        } finally {
+          release(childrenArr);
+        }
+      },
     };
   };
 
-  const int = () => ffi.createPointer({ paramsType: [T.I32], paramsValue: [0] });
-  const readInt = (pointer: ReturnType<typeof int>) =>
-    ffi.restorePointer({ retType: [T.I32], paramsValue: pointer })[0] as unknown as number;
-  const psnCell = out();
-  const connectionCell = int();
-  const pidCell = int();
   let connection: number | undefined;
   // Never the Process Manager (GetProcessForPID, GetProcessPID) for this:
   // calling it registers the worker as an app that macOS can bring forward.
   const frontProcess = (): FrontProcess | undefined => {
-    connection ??= call<number>("sl", "SLSMainConnectionID", T.I32, [], []);
+    connection ??= SLSMainConnectionID();
     if (
-      call<number>("sl", "_SLPSGetFrontProcess", T.I32, [T.External], [psnCell[0]]) !== 0 ||
-      call<number>(
-        "sl",
-        "SLSGetConnectionIDForPSN",
-        T.I32,
-        [T.I32, T.External, T.External],
-        [connection, psnCell[0], connectionCell[0]],
-      ) !== 0 ||
-      call<number>(
-        "sl",
-        "SLSConnectionGetPID",
-        T.I32,
-        [T.I32, T.External],
-        [readInt(connectionCell), pidCell[0]],
-      ) !== 0
-    )
+      _SLPSGetFrontProcess(psnScratch) !== 0 ||
+      SLSGetConnectionIDForPSN(connection, psnScratch, connectionScratch) !== 0 ||
+      SLSConnectionGetPID(connectionScratch[0]!, pidScratch) !== 0
+    ) {
       return undefined;
-    return { pid: readInt(pidCell), psn: read(psnCell) };
-  };
-  /** Asks `pid` to become the active app. True when the request was accepted. */
-  const activate = (pid: number) =>
-    call<number>(
-      "ax",
-      "AXUIElementSetAttributeValue",
-      T.I32,
-      [Ref, Ref, Ref],
-      [application(pid), cfString("AXFrontmost"), cfTrue()],
-    ) === 0;
-  const secondsSince = (type: number) =>
-    call<number>(
-      "cg",
-      "CGEventSourceSecondsSinceLastEventType",
-      T.Double,
-      [T.I32, T.U32],
-      [HID_SYSTEM_STATE, type],
-    );
-  /** On-screen windows front to back from the window server, of one app or all of them. */
-  const onScreenWindows = (only?: number): NativeWindow[] => {
-    // kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements
-    const list = call<bigint>("cg", "CGWindowListCopyWindowInfo", Ref, [T.U32, T.U32], [1 | 16, 0]);
-    // Null outside a GUI session; CFRelease(NULL) would crash the worker.
-    if (list === 0n) return [];
-    const windows: NativeWindow[] = [];
-    for (const entry of toArray(list)) {
-      const pid = toNumber(field(entry, "kCGWindowOwnerPID"));
-      if (pid === null || (only !== undefined && pid !== only)) continue;
-      const bounds = field(entry, "kCGWindowBounds");
-      const id = toNumber(field(entry, "kCGWindowNumber"));
-      const rect = {
-        x: toNumber(field(bounds, "X")),
-        y: toNumber(field(bounds, "Y")),
-        width: toNumber(field(bounds, "Width")),
-        height: toNumber(field(bounds, "Height")),
-      };
-      if (
-        id === null ||
-        rect.x === null ||
-        rect.y === null ||
-        rect.width === null ||
-        rect.height === null
-      )
-        continue;
-      windows.push({
-        id,
-        pid,
-        layer: toNumber(field(entry, "kCGWindowLayer")) ?? 0,
-        bounds: rect as Rect,
-      });
     }
-    release(list);
-    return windows;
+    return { pid: pidScratch[0]!, psn: psnScratch[0]! };
+  };
+
+  /** Asks `pid` to become the active app. True when the request was accepted. */
+  const activate = (pid: number) => {
+    const app = application(pid);
+    return app ? AXUIElementSetAttributeValue(app, kAXFrontmost, kCFBooleanTrue) === 0 : false;
+  };
+
+  const secondsSince = (type: number) =>
+    CGEventSourceSecondsSinceLastEventType(HID_SYSTEM_STATE, type);
+
+  /** On-screen windows front to back from the window server, of one app or all of them. */
+  const onScreenWindows = (onlyPid?: number, onlyLayer?: number): NativeWindow[] => {
+    const list = CGWindowListCopyWindowInfo(ON_SCREEN_NO_DESKTOP, 0);
+    // Null outside a GUI session; CFRelease(NULL) would crash the worker.
+    if (!list) return [];
+    try {
+      if (!isArray(list)) return [];
+      const count = Number(CFArrayGetCount(list));
+      const windows: NativeWindow[] = [];
+      for (let i = 0; i < count; i++) {
+        const entry = CFArrayGetValueAtIndex(list, i);
+        if (!entry) continue;
+        // Check PID first to skip non-matching windows with minimal FFI work.
+        const pid = toNumber(CFDictionaryGetValue(entry, kCGWindowOwnerPID));
+        if (pid === null || (onlyPid !== undefined && pid !== onlyPid)) continue;
+        const layer = toNumber(CFDictionaryGetValue(entry, kCGWindowLayer)) ?? 0;
+        if (onlyLayer !== undefined && layer !== onlyLayer) continue;
+        const id = toNumber(CFDictionaryGetValue(entry, kCGWindowNumber));
+        if (id === null) continue;
+        const boundsDict = CFDictionaryGetValue(entry, kCGWindowBounds);
+        if (
+          !boundsDict ||
+          typeId(boundsDict) !== TYPE.dictionary ||
+          !CGRectMakeWithDictionaryRepresentation(boundsDict, rectScratch)
+        ) {
+          continue;
+        }
+        windows.push({
+          id,
+          pid,
+          layer,
+          bounds: {
+            x: rectScratch[0]!,
+            y: rectScratch[1]!,
+            width: rectScratch[2]!,
+            height: rectScratch[3]!,
+          },
+        });
+      }
+      return windows;
+    } finally {
+      release(list);
+    }
+  };
+
+  const scanPidsByWindowName = (listOption: number, targetName: CfRef): number[] => {
+    const list = CGWindowListCopyWindowInfo(listOption, 0);
+    if (!list) return [];
+    try {
+      if (!isArray(list)) return [];
+      const count = Number(CFArrayGetCount(list));
+      const layer0: number[] = [];
+      const other: number[] = [];
+      const seen0 = new Set<number>();
+      const seenOther = new Set<number>();
+      for (let i = 0; i < count; i++) {
+        const entry = CFArrayGetValueAtIndex(list, i);
+        if (!entry) continue;
+        const owner = CFDictionaryGetValue(entry, kCGWindowOwnerName);
+        if (!owner || !CFEqual(owner, targetName)) continue;
+        const pid = toNumber(CFDictionaryGetValue(entry, kCGWindowOwnerPID));
+        if (pid === null) continue;
+        const layer = toNumber(CFDictionaryGetValue(entry, kCGWindowLayer)) ?? 0;
+        if (layer === 0) {
+          if (!seen0.has(pid)) {
+            seen0.add(pid);
+            layer0.push(pid);
+          }
+        } else if (!seenOther.has(pid)) {
+          seenOther.add(pid);
+          other.push(pid);
+        }
+      }
+      for (const pid of other) {
+        if (!seen0.has(pid)) layer0.push(pid);
+      }
+      return layer0;
+    } finally {
+      release(list);
+    }
+  };
+
+  /**
+   * Captures one window, at most `maxSide` pixels on its long edge, directly into an in-memory PNG
+   * Buffer with zero disk I/O. Undefined when the window server gives no image within `timeoutMs`,
+   * or none at all, such as for a window on another Space.
+   */
+  const windowPngBuffer = async (
+    windowId: number,
+    maxSide: number,
+    timeoutMs: number,
+  ): Promise<
+    { readonly data: Buffer; readonly width: number; readonly height: number } | undefined
+  > => {
+    // On macOS 26 the window server can route this through ScreenCaptureKit and wait up to
+    // 30 seconds; run off the JS thread so the caller can give up within `timeoutMs`.
+    const capture = new Promise<CfRef | null>((resolve, reject) => {
+      CGWindowListCreateImage.async(
+        CG_RECT_NULL,
+        ONE_WINDOW,
+        windowId,
+        WITHOUT_SHADOW,
+        (error, result) => {
+          if (error) reject(error);
+          else resolve(result);
+        },
+      );
+    });
+    const timerAbort = new AbortController();
+    const timer = NodeTimersPromises.setTimeout(timeoutMs, undefined, {
+      ref: false,
+      signal: timerAbort.signal,
+    }).catch(() => undefined);
+    let image: CfRef | null | undefined;
+    try {
+      image = await Promise.race([capture, timer]);
+    } finally {
+      timerAbort.abort();
+    }
+    if (image === undefined) {
+      // An image that arrives after the caller gave up is freed, not returned.
+      capture.then((late) => release(late)).catch(() => undefined);
+      return undefined;
+    }
+    if (!image) return undefined;
+
+    let shown: CfRef = image;
+    let context: CfRef | null = null;
+    let cfData: CfRef | null = null;
+    let destination: CfRef | null = null;
+    try {
+      let width = Number(CGImageGetWidth(image));
+      let height = Number(CGImageGetHeight(image));
+      if (width < 1 || height < 1) return undefined;
+      if (maxSide > 0 && Math.max(width, height) > maxSide) {
+        const scale = maxSide / Math.max(width, height);
+        width = Math.max(1, Math.round(width * scale));
+        height = Math.max(1, Math.round(height * scale));
+        const space = CGImageGetColorSpace(image);
+        if (!space) return undefined;
+        context = CGBitmapContextCreate(null, width, height, 8, 0, space, BGRA);
+        if (!context) return undefined;
+        CGContextSetInterpolationQuality(context, MEDIUM_INTERPOLATION);
+        // Run software raster downscale off the JS thread so AX tree walks overlap truly in parallel.
+        await new Promise<void>((resolve, reject) => {
+          CGContextDrawImage.async(context!, { x: 0, y: 0, width, height }, image, (error) => {
+            if (error) reject(error);
+            else resolve();
+          });
+        });
+        const scaled = CGBitmapContextCreateImage(context);
+        if (!scaled) return undefined;
+        shown = scaled;
+      }
+      cfData = CFDataCreateMutable(null, 0);
+      if (!cfData) return undefined;
+      destination = CGImageDestinationCreateWithData(cfData, kPublicPng, 1, null);
+      if (!destination) return undefined;
+      CGImageDestinationAddImage(destination, shown, null);
+      // Run PNG zlib encoding off the JS thread so it overlaps completely with the AX walk.
+      const finalized = await new Promise<boolean>((resolve, reject) => {
+        CGImageDestinationFinalize.async(destination!, (error, result) => {
+          if (error) reject(error);
+          else resolve(result);
+        });
+      });
+      if (!finalized) return undefined;
+      const byteLength = Number(CFDataGetLength(cfData));
+      if (byteLength <= 0) return undefined;
+      const bytePtr = CFDataGetBytePtr(cfData);
+      if (!bytePtr) return undefined;
+      // Copy into a Node-owned Buffer before releasing cfData.
+      const data = Buffer.allocUnsafe(byteLength);
+      data.set(new Uint8Array(koffi.view(bytePtr, byteLength)));
+      return { data, width, height };
+    } finally {
+      release(destination);
+      release(cfData);
+      if (shown !== image) release(shown);
+      release(context);
+      release(image);
+    }
   };
 
   return {
     /** On-screen windows of `pid`, front to back. */
     windows: (pid: number) => onScreenWindows(pid),
     /** Every app's normal on-screen windows, front to back. */
-    stack: () => onScreenWindows().filter((window) => window.layer === 0),
+    stack: () => onScreenWindows(undefined, 0),
+    /**
+     * Deduplicated PIDs owning windows whose `kCGWindowOwnerName` equals `name`,
+     * with layer-0 windows ordered before non-layer-0 windows.
+     */
+    pidsByWindowName(name: string): number[] {
+      if (!name) return [];
+      const targetName = CFStringCreateWithCString(null, name, UTF8);
+      if (!targetName) return [];
+      try {
+        const onScreen = scanPidsByWindowName(ON_SCREEN_NO_DESKTOP, targetName);
+        if (onScreen.length > 0) return onScreen;
+        return scanPidsByWindowName(ALL_WINDOWS, targetName);
+      } finally {
+        release(targetName);
+      }
+    },
     /**
      * Posts one pointer transition to `pid` only, addressed to `window` so the
      * app handles it where `point` lies. The app need not be in front and the
@@ -397,15 +1083,21 @@ export async function loadMacNative() {
      * The flags are what AppKit sets on an activation that names a window.
      */
     postActivation(pid: number, window: PointerWindow, active: boolean) {
-      const event = call<bigint>("cg", "CGEventCreate", Ref, [Ref], [0n]);
-      // NSEventTypeAppKitDefined; subtype 1 is activated, 2 deactivated.
-      call("cg", "CGEventSetType", T.Void, [Ref, T.U32], [event, 13]);
-      setField(event, FIELD.windowNumber, window.id);
-      for (const field of [FIELD.appKitSubtype, FIELD.appKitSubtypeCopy])
-        setField(event, field, active ? 1 : 2);
-      if (active) call("cg", "CGEventSetFlags", T.Void, [Ref, T.U64], [event, 0xc0000]);
-      timestamp(event);
-      post(pid, event);
+      const event = CGEventCreate(null);
+      if (!event) return;
+      try {
+        // NSEventTypeAppKitDefined; subtype 1 is activated, 2 deactivated.
+        CGEventSetType(event, 13);
+        CGEventSetIntegerValueField(event, FIELD.windowNumber, window.id);
+        const subtype = active ? 1 : 2;
+        CGEventSetIntegerValueField(event, FIELD.appKitSubtype, subtype);
+        CGEventSetIntegerValueField(event, FIELD.appKitSubtypeCopy, subtype);
+        if (active) CGEventSetFlags(event, 0xc0000);
+        timestamp(event);
+        CGEventPostToPid(pid, event);
+      } finally {
+        release(event);
+      }
     },
     /**
      * Makes `window` the key window of `pid`, which must believe it is active,
@@ -427,16 +1119,15 @@ export async function loadMacNative() {
     ) {
       // kCGScrollEventUnitPixel, two wheels: vertical first. CGEventCreateScrollWheelEvent is
       // variadic, which arm64 passes on the stack, so its fixed-argument twin is called instead.
-      const event = call<bigint>(
-        "cg",
-        "CGEventCreateScrollWheelEvent2",
-        Ref,
-        [Ref, T.U32, T.U32, T.I32, T.I32, T.I32],
-        [0n, 0, 2, wheel.vertical, wheel.horizontal, 0],
-      );
-      call("cg", "CGEventSetLocation", T.Void, [Ref, CGPoint], [event, { x: point.x, y: point.y }]);
-      address(event, window, point);
-      post(pid, event);
+      const event = CGEventCreateScrollWheelEvent2(null, 0, 2, wheel.vertical, wheel.horizontal, 0);
+      if (!event) return;
+      try {
+        CGEventSetLocation(event, { x: point.x, y: point.y });
+        address(event, window, point);
+        CGEventPostToPid(pid, event);
+      } finally {
+        release(event);
+      }
     },
     /**
      * Presses, through accessibility, the element of `pid` at a screen point or
@@ -445,33 +1136,28 @@ export async function loadMacNative() {
      * nothing there is pressable.
      */
     pressAt(pid: number, point: Point): boolean {
-      const element = out();
-      if (
-        call<number>(
-          "ax",
-          "AXUIElementCopyElementAtPosition",
-          T.I32,
-          [Ref, T.Float, T.Float, T.External],
-          [application(pid), point.x, point.y, element[0]],
-        ) !== 0
-      )
+      const app = application(pid);
+      if (!app) return false;
+      outPtr[0] = null;
+      const error = AXUIElementCopyElementAtPosition(app, point.x, point.y, outPtr);
+      let current = takeOutPtr();
+      if (error !== 0 || !current) {
+        release(current);
         return false;
-      let current = read(element);
-      for (let level = 0; current && level < 4; level++) {
-        if (actionNames(current).includes("AXPress")) {
-          return (
-            call<number>(
-              "ax",
-              "AXUIElementPerformAction",
-              T.I32,
-              [Ref, Ref],
-              [current, cfString("AXPress")],
-            ) === 0
-          );
-        }
-        current = attribute(current, "AXParent");
       }
-      return false;
+      try {
+        for (let level = 0; current && level < 4; level++) {
+          if (actionNames(current).includes("AXPress")) {
+            return AXUIElementPerformAction(current, kAXPress) === 0;
+          }
+          const parent = copyAttribute(current, kAXParent);
+          release(current);
+          current = parent;
+        }
+        return false;
+      } finally {
+        release(current);
+      }
     },
     /**
      * Whether `pid` already exposes its web content fully. Chromium and WebKit
@@ -479,30 +1165,30 @@ export async function loadMacNative() {
      * has asked for the enhanced interface. Electron reads this back as set
      * once asked, but never AXManualAccessibility, so that cannot be the check.
      */
-    webAccessibilityEnabled: (pid: number) =>
-      toBoolean(attribute(application(pid), "AXEnhancedUserInterface")) === true,
+    webAccessibilityEnabled(pid: number): boolean {
+      const app = application(pid);
+      return app ? readBooleanAttribute(app, kAXEnhancedUserInterface) === true : false;
+    },
     /**
      * Whether `pid` is an Electron app: only Electron answers
      * AXManualAccessibility. Its Chromium lists AXPress on web elements as soon
      * as any assistive app reads them, but performing it does nothing until
      * web accessibility is enabled.
      */
-    isElectron: (pid: number) =>
-      toBoolean(attribute(application(pid), "AXManualAccessibility")) !== null,
+    isElectron(pid: number): boolean {
+      const app = application(pid);
+      return app ? readBooleanAttribute(app, kAXManualAccessibility) !== null : false;
+    },
     /**
      * Asks `pid` to expose its web content fully: AXEnhancedUserInterface for
      * Chromium and WebKit, AXManualAccessibility for Electron. Chromium reports
      * an error for the first yet honors it, so the result is not meaningful.
      */
     enableWebAccessibility(pid: number) {
-      for (const name of ["AXEnhancedUserInterface", "AXManualAccessibility"])
-        call<number>(
-          "ax",
-          "AXUIElementSetAttributeValue",
-          T.I32,
-          [Ref, Ref, Ref],
-          [application(pid), cfString(name), cfTrue()],
-        );
+      const app = application(pid);
+      if (!app) return;
+      AXUIElementSetAttributeValue(app, kAXEnhancedUserInterface, kCFBooleanTrue);
+      AXUIElementSetAttributeValue(app, kAXManualAccessibility, kCFBooleanTrue);
     },
     /**
      * Posts one key transition to `pid` only. The app need not be in front.
@@ -510,58 +1196,51 @@ export async function loadMacNative() {
      * way does not depend on the keyboard layout.
      */
     postKey(pid: number, keyCode: number, down: boolean, flags: number, text?: string) {
-      const event = call<bigint>(
-        "cg",
-        "CGEventCreateKeyboardEvent",
-        Ref,
-        [Ref, T.U32, T.Boolean],
-        [0n, keyCode, down],
-      );
-      call("cg", "CGEventSetFlags", T.Void, [Ref, T.U64], [event, flags]);
-      if (text) {
-        const units = Buffer.from(text, "utf16le");
-        call(
-          "cg",
-          "CGEventKeyboardSetUnicodeString",
-          T.Void,
-          [Ref, T.I64, T.U8Array],
-          [event, units.length / 2, units],
-        );
+      const event = CGEventCreateKeyboardEvent(null, keyCode, down);
+      if (!event) return;
+      try {
+        CGEventSetFlags(event, flags);
+        if (text) {
+          const units = Buffer.from(text, "utf16le");
+          CGEventKeyboardSetUnicodeString(event, units.length / 2, units);
+        }
+        CGEventPostToPid(pid, event);
+      } finally {
+        release(event);
       }
-      post(pid, event);
     },
     /** The process owning the topmost accessibility element at a screen point. */
     pidAt(point: readonly [number, number]): number | undefined {
-      const system = call<bigint>("ax", "AXUIElementCreateSystemWide", Ref, [], []);
-      const element = out();
-      if (
-        call<number>(
-          "ax",
-          "AXUIElementCopyElementAtPosition",
-          T.I32,
-          [Ref, T.Float, T.Float, T.External],
-          [system, point[0], point[1], element[0]],
-        ) !== 0
-      )
+      outPtr[0] = null;
+      const error = AXUIElementCopyElementAtPosition(systemWide, point[0], point[1], outPtr);
+      const element = takeOutPtr();
+      if (error !== 0 || !element) {
+        release(element);
         return undefined;
-      const pid = ffi.createPointer({ paramsType: [T.I32], paramsValue: [0] });
-      if (
-        call<number>(
-          "ax",
-          "AXUIElementGetPid",
-          T.I32,
-          [Ref, T.External],
-          [read(element), pid[0]],
-        ) !== 0
-      )
-        return undefined;
-      return ffi.restorePointer({ retType: [T.I32], paramsValue: pid })[0] as unknown as number;
+      }
+      try {
+        return AXUIElementGetPid(element, pidScratch) === 0 ? pidScratch[0]! : undefined;
+      } finally {
+        release(element);
+      }
     },
     /** Whether this process may read and drive other apps (Accessibility). */
-    isAccessibilityTrusted: () => call<boolean>("ax", "AXIsProcessTrusted", T.Boolean, [], []),
-    /** Whether this process may capture other apps' windows (Screen Recording). */
-    canCaptureScreen: () =>
-      call<boolean>("cg", "CGPreflightScreenCaptureAccess", T.Boolean, [], []),
+    isAccessibilityTrusted: () => AXIsProcessTrusted(),
+    /**
+     * Whether this process may capture other apps' windows (Screen Recording).
+     * macOS binds Screen Recording TCC permission at process start, so caching `true`
+     * avoids ~6 ms of redundant TCC Mach IPC per screenshot without ever caching a stale `false`.
+     */
+    canCaptureScreen: (() => {
+      let granted = false;
+      return () => {
+        if (granted) return true;
+        granted = CGPreflightScreenCaptureAccess();
+        return granted;
+      };
+    })(),
+    /** Zero-disk in-memory window PNG capture. */
+    windowPngBuffer,
     /**
      * Writes one window, at most `maxSide` pixels on its long edge, as a PNG at `path`, in this
      * process: about 10-30 ms where `screencapture` and `sips` take 100-250. Undefined when the
@@ -569,139 +1248,46 @@ export async function loadMacNative() {
      * another Space.
      */
     windowPng: async (windowId: number, maxSide: number, path: string, timeoutMs: number) => {
-      // On macOS 26 the window server can route this through ScreenCaptureKit and wait up to
-      // 30 seconds; it runs on its own thread so the caller can give up and use screencapture.
-      const capture = ffi.load({
-        library: "cg",
-        funcName: "CGWindowListCreateImage",
-        retType: Ref,
-        paramsType: [CGRect, T.U32, T.U32, T.U32],
-        paramsValue: [
-          { x: Infinity, y: Infinity, width: 0, height: 0 },
-          ONE_WINDOW,
-          windowId,
-          WITHOUT_SHADOW,
-        ],
-        runInNewThread: true,
-      }) as unknown as Promise<bigint>;
-      const image = await Promise.race([
-        capture,
-        NodeTimersPromises.setTimeout(timeoutMs, undefined, { ref: false }),
-      ]);
-      if (image === undefined) {
-        // An image that arrives after the caller gave up is freed, not returned.
-        capture.then((late) => late && release(late)).catch(() => undefined);
-        return undefined;
-      }
-      if (!image) return undefined;
-      let shown = image;
-      let context = 0n;
+      const captured = await windowPngBuffer(windowId, maxSide, timeoutMs);
+      if (!captured) return undefined;
       try {
-        let width = call<number>("cg", "CGImageGetWidth", T.I64, [Ref], [image]);
-        let height = call<number>("cg", "CGImageGetHeight", T.I64, [Ref], [image]);
-        if (width < 1 || height < 1) return undefined;
-        const scale = maxSide / Math.max(width, height);
-        if (scale < 1) {
-          width = Math.max(1, Math.round(width * scale));
-          height = Math.max(1, Math.round(height * scale));
-          const space = call<bigint>("cg", "CGImageGetColorSpace", Ref, [Ref], [image]);
-          context = call<bigint>(
-            "cg",
-            "CGBitmapContextCreate",
-            Ref,
-            [Ref, T.I64, T.I64, T.I64, T.I64, Ref, T.U32],
-            [0n, width, height, 8, 0, space, BGRA],
-          );
-          if (!context) return undefined;
-          call(
-            "cg",
-            "CGContextSetInterpolationQuality",
-            T.Void,
-            [Ref, T.I32],
-            [context, HIGH_INTERPOLATION],
-          );
-          call(
-            "cg",
-            "CGContextDrawImage",
-            T.Void,
-            [Ref, CGRect, Ref],
-            [context, { x: 0, y: 0, width, height }, image],
-          );
-          shown = call<bigint>("cg", "CGBitmapContextCreateImage", Ref, [Ref], [context]);
-          if (!shown) return undefined;
-        }
-        const url = call<bigint>(
-          "cf",
-          "CFURLCreateFromFileSystemRepresentation",
-          Ref,
-          [Ref, T.String, T.I64, T.Boolean],
-          [0n, path, Buffer.byteLength(path), false],
-        );
-        if (!url) return undefined;
-        const destination = call<bigint>(
-          "io",
-          "CGImageDestinationCreateWithURL",
-          Ref,
-          [Ref, Ref, T.I64, Ref],
-          [url, cfString("public.png"), 1, 0n],
-        );
-        release(url);
-        if (!destination) return undefined;
-        call("io", "CGImageDestinationAddImage", T.Void, [Ref, Ref, Ref], [destination, shown, 0n]);
-        const written = call<boolean>(
-          "io",
-          "CGImageDestinationFinalize",
-          T.Boolean,
-          [Ref],
-          [destination],
-        );
-        release(destination);
-        return written ? { width, height } : undefined;
-      } finally {
-        if (shown && shown !== image) release(shown);
-        if (context) release(context);
-        release(image);
+        await NodeFSP.writeFile(path, captured.data);
+        return { width: captured.width, height: captured.height };
+      } catch {
+        return undefined;
       }
     },
     /** Delivered button releases, including synthesized input, in this login session. */
     pointerReleaseCount: (button: "left" | "right") =>
-      call<number>(
-        "cg",
-        "CGEventSourceCounterForEventType",
-        T.U32,
-        [T.I32, T.U32],
-        [0, button === "left" ? 2 : 4],
-      ),
+      CGEventSourceCounterForEventType(0, button === "left" ? 2 : 4),
     /** A left-button drag event. AppKit text selection requires a click count of one. */
     postDrag(point: { x: number; y: number }, phase: "down" | "move" | "up") {
-      const event = call<bigint>(
-        "cg",
-        "CGEventCreateMouseEvent",
-        Ref,
-        [Ref, T.U32, CGPoint, T.U32],
-        [0n, phase === "down" ? 1 : phase === "up" ? 2 : 6, point, 0],
+      const event = CGEventCreateMouseEvent(
+        null,
+        phase === "down" ? 1 : phase === "up" ? 2 : 6,
+        point,
+        0,
       );
+      if (!event) return;
       try {
         // kCGMouseEventClickState. Leaving this at zero moves the cursor but
         // TextEdit ignores the drag for selection.
-        call("cg", "CGEventSetIntegerValueField", T.Void, [Ref, T.U32, T.I64], [event, 1, 1]);
-        call("cg", "CGEventPost", T.Void, [T.U32, Ref], [0, event]);
+        CGEventSetIntegerValueField(event, 1, 1);
+        CGEventPost(0, event);
       } finally {
         release(event);
       }
     },
     /** The pointer's location in global logical points. */
     pointer(): { x: number; y: number } {
-      const event = call<bigint>("cg", "CGEventCreate", Ref, [Ref], [0n]);
-      const point = call<{ x: number; y: number }>(
-        "cg",
-        "CGEventGetLocation",
-        CGPoint,
-        [Ref],
-        [event],
-      );
-      release(event);
-      return { x: point.x, y: point.y };
+      const event = CGEventCreate(null);
+      if (!event) return { x: 0, y: 0 };
+      try {
+        const point = CGEventGetLocation(event);
+        return { x: point.x, y: point.y };
+      } finally {
+        release(event);
+      }
     },
     frontProcess,
     frontmostPid: () => frontProcess()?.pid,
@@ -711,44 +1297,323 @@ export async function loadMacNative() {
      * on the app, which can block for the whole accessibility timeout, and raises all its windows.
      */
     bringToFront(app: FrontProcess, window: number): boolean {
-      const psn = ffi.createPointer({ paramsType: [Ref], paramsValue: [app.psn] });
+      psnScratch[0] = app.psn;
       const front = (id: number) =>
-        call<number>(
-          "sl",
-          "_SLPSSetFrontProcessWithOptions",
-          T.I32,
-          [T.External, T.U32, T.U32],
-          [psn[0], id, CPS_CAUSED_BY_USER | CPS_DONT_UNHIDE],
-        ) === 0;
+        _SLPSSetFrontProcessWithOptions(psnScratch, id, CPS_CAUSED_BY_USER | CPS_DONT_UNHIDE) === 0;
       return front(window) || (window !== 0 && front(0)) || activate(app.pid);
     },
     /** Seconds since the user last pressed a mouse button; posted events do not count. */
     secondsSinceUserClick: () => Math.min(...MOUSE_DOWN_TYPES.map(secondsSince)),
     /** Whether the user holds the key with this virtual key code down. */
-    keyHeld: (keyCode: number) =>
-      call<boolean>(
-        "cg",
-        "CGEventSourceKeyState",
-        T.Boolean,
-        [T.I32, T.I16],
-        [HID_SYSTEM_STATE, keyCode],
-      ),
+    keyHeld: (keyCode: number) => CGEventSourceKeyState(HID_SYSTEM_STATE, keyCode),
     /** The value and selected text of `pid`'s focused element; xa11y can't read a selection. */
-    focusedText(pid: number) {
-      const focused = attribute(application(pid), "AXFocusedUIElement");
-      return focused
-        ? {
-            value: toString(attribute(focused, "AXValue")),
-            selected: toString(attribute(focused, "AXSelectedText")),
-          }
-        : null;
+    focusedText(pid: number): { value: string | null; selected: string | null } | null {
+      const app = application(pid);
+      if (!app) return null;
+      const focused = copyAttribute(app, kAXFocusedUIElement);
+      if (!focused) return null;
+      try {
+        const values = copyMultipleAttributes(focused, FOCUSED_TEXT_ATTRS);
+        if (!values) return { value: null, selected: null };
+        try {
+          const count = Number(CFArrayGetCount(values));
+          return {
+            value: count >= 1 ? toString(CFArrayGetValueAtIndex(values, 0)) : null,
+            selected: count >= 2 ? toString(CFArrayGetValueAtIndex(values, 1)) : null,
+          };
+        } finally {
+          release(values);
+        }
+      } finally {
+        release(focused);
+      }
     },
     /** Top-level menu bar items of `pid`. xa11y's tree omits the menu bar. */
     menuBar(pid: number): MenuItem[] {
-      const app = call<bigint>("ax", "AXUIElementCreateApplication", Ref, [T.I32], [pid]);
-      const bar = attribute(app, "AXMenuBar");
-      return bar ? toArray(attribute(bar, "AXChildren")).map(menuItem) : [];
+      const app = application(pid);
+      if (!app) return [];
+      const bar = copyAttribute(app, kAXMenuBar);
+      if (!bar) return [];
+      try {
+        const children = copyAttribute(bar, kAXChildren);
+        if (!children) return [];
+        try {
+          if (!isArray(children)) return [];
+          const count = Number(CFArrayGetCount(children));
+          const items: MenuItem[] = [];
+          for (let i = 0; i < count; i++) {
+            const child = CFArrayGetValueAtIndex(children, i);
+            if (child) items.push(createMenuItem(child));
+          }
+          return items;
+        } finally {
+          release(children);
+        }
+      } finally {
+        release(bar);
+      }
+    },
+    /**
+     * Top-level menu bar titles of `pid` in bar order (Apple menu at index 0),
+     * reading only `AXTitle` and releasing all CoreFoundation refs immediately.
+     */
+    menuBarTitles(pid: number): (string | null)[] {
+      const app = application(pid);
+      if (!app) return [];
+      const bar = copyAttribute(app, kAXMenuBar);
+      if (!bar) return [];
+      try {
+        const children = copyAttribute(bar, kAXChildren);
+        if (!children) return [];
+        try {
+          if (!isArray(children)) return [];
+          const count = Number(CFArrayGetCount(children));
+          const titles: (string | null)[] = new Array(count);
+          for (let i = 0; i < count; i++) {
+            const child = CFArrayGetValueAtIndex(children, i);
+            titles[i] = child ? readStringAttribute(child, kAXTitle) : null;
+          }
+          return titles;
+        } finally {
+          release(children);
+        }
+      } finally {
+        release(bar);
+      }
+    },
+    /** Bounds of `pid`'s currently focused/key AX window, if any. */
+    focusedWindowBounds(pid: number): Rect | null {
+      const app = application(pid);
+      if (!app) return null;
+      const win = copyAttribute(app, kAXFocusedWindow);
+      if (!win) return null;
+      try {
+        const values = copyMultipleAttributes(win, WINDOW_BOUNDS_ATTRS);
+        if (!values) return null;
+        try {
+          if (Number(CFArrayGetCount(values)) < 2) return null;
+          const posRef = CFArrayGetValueAtIndex(values, 0);
+          const sizeRef = CFArrayGetValueAtIndex(values, 1);
+          if (
+            posRef &&
+            sizeRef &&
+            typeId(posRef) === TYPE.axValue &&
+            typeId(sizeRef) === TYPE.axValue &&
+            AXValueGetValue(posRef, AX_VALUE_CGPOINT, pointScratch) &&
+            AXValueGetValue(sizeRef, AX_VALUE_CGSIZE, sizeScratch)
+          ) {
+            return {
+              x: pointScratch[0]!,
+              y: pointScratch[1]!,
+              width: sizeScratch[0]!,
+              height: sizeScratch[1]!,
+            };
+          }
+          return null;
+        } finally {
+          release(values);
+        }
+      } finally {
+        release(win);
+      }
+    },
+    /**
+     * Walks `AXChildren` along `path` from `pid`'s application root, verifying PID ownership and
+     * excluding secure/password ancestors along the way, reads attributes in one batched Mach IPC
+     * call, and returns a handle that MUST be disposed with `.release()`.
+     */
+    directPathElement(pid: number, path: readonly number[]): DirectAxElement | undefined {
+      const app = application(pid);
+      if (!app) return undefined;
+
+      let current: CfRef = app;
+      let ownsCurrent = false;
+      for (let step = 0; step < path.length; step++) {
+        const index = path[step]!;
+        if (!Number.isInteger(index) || index < 0) {
+          if (ownsCurrent) release(current);
+          return undefined;
+        }
+        const children = copyAttribute(current, kAXChildren);
+        if (!children || !isArray(children)) {
+          release(children);
+          if (ownsCurrent) release(current);
+          return undefined;
+        }
+        const count = Number(CFArrayGetCount(children));
+        if (index >= count) {
+          release(children);
+          if (ownsCurrent) release(current);
+          return undefined;
+        }
+        const child = CFArrayGetValueAtIndex(children, index);
+        if (!child) {
+          release(children);
+          if (ownsCurrent) release(current);
+          return undefined;
+        }
+        const retainedChild = CFRetain(child);
+        release(children);
+        if (ownsCurrent) release(current);
+        current = retainedChild;
+        ownsCurrent = true;
+        // Reject elements hosted by another process (e.g. XPC remote view / system sheet).
+        pidScratch[0] = 0;
+        if (AXUIElementGetPid(current, pidScratch) !== 0 || pidScratch[0] !== pid) {
+          release(current);
+          return undefined;
+        }
+        // Reject any path descending through a password/secure ancestor.
+        if (step < path.length - 1) {
+          const roles = copyMultipleAttributes(current, INTERMEDIATE_ROLE_ATTRS);
+          if (roles) {
+            let isSecureAncestor = false;
+            try {
+              if (Number(CFArrayGetCount(roles)) >= 2) {
+                const roleStr = toString(CFArrayGetValueAtIndex(roles, 0)) ?? "";
+                const subroleStr = toString(CFArrayGetValueAtIndex(roles, 1)) ?? "";
+                if (/password|secure/i.test(`${roleStr} ${subroleStr}`)) isSecureAncestor = true;
+              }
+            } finally {
+              release(roles);
+            }
+            if (isSecureAncestor) {
+              release(current);
+              return undefined;
+            }
+          }
+        }
+      }
+
+      if (!ownsCurrent) {
+        current = CFRetain(app);
+      }
+
+      const state: { ref: CfRef | null } = { ref: current };
+      cfFinalizer.register(state, current, state);
+
+      const dispose = () => {
+        if (state.ref === null) return;
+        const toRelease = state.ref;
+        state.ref = null;
+        cfFinalizer.unregister(state);
+        release(toRelease);
+      };
+
+      const values = copyMultipleAttributes(current, DIRECT_ELEMENT_ATTRS);
+      if (!values) {
+        dispose();
+        return undefined;
+      }
+
+      let axRole: string | null = null;
+      let axSubrole: string | null = null;
+      let title: string | null = null;
+      let description: string | null = null;
+      let value: string | null = null;
+      let placeholder: string | null = null;
+      let identifier: string | null = null;
+      let enabled: boolean | null = null;
+      let focused: boolean | null = null;
+      let selected: boolean | null = null;
+      let bounds: Rect | null = null;
+
+      try {
+        const count = Number(CFArrayGetCount(values));
+        if (count >= 12) {
+          axRole = toString(CFArrayGetValueAtIndex(values, 0));
+          axSubrole = toString(CFArrayGetValueAtIndex(values, 1));
+          title = toString(CFArrayGetValueAtIndex(values, 2));
+          description = toString(CFArrayGetValueAtIndex(values, 3));
+          value = toString(CFArrayGetValueAtIndex(values, 4));
+          identifier = toString(CFArrayGetValueAtIndex(values, 5));
+          enabled = toBoolean(CFArrayGetValueAtIndex(values, 6));
+          focused = toBoolean(CFArrayGetValueAtIndex(values, 7));
+          selected = toBoolean(CFArrayGetValueAtIndex(values, 8));
+          const posRef = CFArrayGetValueAtIndex(values, 9);
+          const sizeRef = CFArrayGetValueAtIndex(values, 10);
+          if (
+            posRef &&
+            sizeRef &&
+            typeId(posRef) === TYPE.axValue &&
+            typeId(sizeRef) === TYPE.axValue &&
+            AXValueGetValue(posRef, AX_VALUE_CGPOINT, pointScratch) &&
+            AXValueGetValue(sizeRef, AX_VALUE_CGSIZE, sizeScratch)
+          ) {
+            bounds = {
+              x: pointScratch[0]!,
+              y: pointScratch[1]!,
+              width: sizeScratch[0]!,
+              height: sizeScratch[1]!,
+            };
+          }
+          placeholder = toString(CFArrayGetValueAtIndex(values, 11));
+        }
+      } catch (cause) {
+        dispose();
+        throw cause;
+      } finally {
+        release(values);
+      }
+
+      const performActionCode = (axAction: string): number => {
+        if (state.ref === null || !axAction) return AX_ERROR_CANNOT_COMPLETE;
+        const interned = internedStrings.get(axAction);
+        if (interned) {
+          return AXUIElementPerformAction(state.ref, interned);
+        }
+        const tempAction = CFStringCreateWithCString(null, axAction, UTF8);
+        if (!tempAction) return AX_ERROR_CANNOT_COMPLETE;
+        try {
+          return AXUIElementPerformAction(state.ref, tempAction);
+        } finally {
+          release(tempAction);
+        }
+      };
+
+      const performAction = (axAction: string): boolean => performActionCode(axAction) === 0;
+
+      return {
+        axRole,
+        axSubrole,
+        title,
+        description,
+        value,
+        placeholder,
+        identifier,
+        enabled,
+        focused,
+        selected,
+        bounds,
+        actions: () => (state.ref ? actionNames(state.ref) : []),
+        readValue: () => (state.ref ? readStringAttribute(state.ref, kAXValue) : null),
+        setValue: (nextValue: string) => {
+          if (state.ref === null) return false;
+          const cfVal = CFStringCreateWithCString(null, nextValue, UTF8);
+          if (!cfVal) return false;
+          try {
+            return AXUIElementSetAttributeValue(state.ref, kAXValue, cfVal) === 0;
+          } finally {
+            release(cfVal);
+          }
+        },
+        focus: () =>
+          state.ref !== null &&
+          AXUIElementSetAttributeValue(state.ref, kAXFocused, kCFBooleanTrue) === 0,
+        select: () =>
+          state.ref !== null &&
+          AXUIElementSetAttributeValue(state.ref, kAXSelected, kCFBooleanTrue) === 0,
+        press: () => performActionCode("AXPress") === 0,
+        performAction,
+        performActionCode,
+        release: dispose,
+      };
     },
   };
 }
+
+export async function loadMacNative() {
+  return (cachedInstance ??= createMacNative());
+}
+
 export type MacNative = Awaited<ReturnType<typeof loadMacNative>>;

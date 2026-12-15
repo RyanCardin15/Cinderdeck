@@ -22,10 +22,17 @@ import {
   type WorkerResponse,
 } from "./protocol.ts";
 
+type ElementIndex = {
+  readonly byRef: ReadonlyMap<number, ElementTarget>;
+  readonly byName: ReadonlyMap<string, readonly ElementTarget[]>;
+};
+
 type Receipt = {
   readonly at: number;
   readonly caller: string;
   readonly snapshot: NativeSnapshot;
+  readonly byRef: ReadonlyMap<number, ElementTarget>;
+  readonly byName: ReadonlyMap<string, readonly ElementTarget[]>;
   /** How the snapshot was taken, so an action can return the same view afterwards. */
   readonly options: SnapshotOptions;
   /** The latest window image this caller received for the app, for coordinate steps. */
@@ -35,6 +42,23 @@ type Receipt = {
   /** Invalidated: kept only so the caller's next snapshot never reuses a removed ref. */
   readonly stale?: true;
 };
+
+function indexElements(elements: readonly ElementTarget[]): ElementIndex {
+  const byRef = new Map<number, ElementTarget>();
+  const byName = new Map<string, ElementTarget[]>();
+  for (const element of elements) {
+    if (!byRef.has(element.ref)) byRef.set(element.ref, element);
+    if (element.name !== null) {
+      let bucket = byName.get(element.name);
+      if (!bucket) {
+        bucket = [];
+        byName.set(element.name, bucket);
+      }
+      bucket.push(element);
+    }
+  }
+  return { byRef, byName };
+}
 
 const DEFAULT_LIMIT = 250;
 // Steps re-find their element and stop on any change, so an older snapshot is
@@ -59,31 +83,50 @@ export function resolveStepTarget(
   elements: readonly ElementTarget[],
   step: Pick<ComputerStep, "ref" | "name" | "role">,
 ): ElementTarget | undefined {
-  if (step.ref !== undefined) return elements.find((element) => element.ref === step.ref);
+  if (step.ref !== undefined) {
+    for (const element of elements) if (element.ref === step.ref) return element;
+    return undefined;
+  }
   if (step.name === undefined) return undefined;
-  const matches = elements.filter(
-    (element) =>
-      element.name === step.name && (step.role === undefined || element.role === step.role),
-  );
-  return matches.length === 1 ? matches[0] : undefined;
+  let match: ElementTarget | undefined;
+  for (const element of elements) {
+    if (element.name === step.name && (step.role === undefined || element.role === step.role)) {
+      if (match !== undefined) return undefined;
+      match = element;
+    }
+  }
+  return match;
+}
+
+function resolveStepTargetIndexed(
+  index: ElementIndex,
+  step: Pick<ComputerStep, "ref" | "name" | "role">,
+): ElementTarget | undefined {
+  if (step.ref !== undefined) return index.byRef.get(step.ref);
+  if (step.name === undefined) return undefined;
+  const bucket = index.byName.get(step.name);
+  if (!bucket) return undefined;
+  if (step.role === undefined) return bucket.length === 1 ? bucket[0] : undefined;
+  let match: ElementTarget | undefined;
+  for (const element of bucket) {
+    if (element.role === step.role) {
+      if (match !== undefined) return undefined;
+      match = element;
+    }
+  }
+  return match;
 }
 
 type ActionRequest = Extract<WorkerRequest, { kind: "action" }>;
 type PlannedStep = Pick<ActionRequest, "action" | "target" | "drop" | "screen">;
 
-/**
- * Checks one step against its snapshot and the latest capture, maps its verb to
- * the worker action that performs it, resolves element names and maps capture
- * pixels to screen points. Returns the error code that rejects the whole batch
- * when the step cannot run.
- */
-export function planStep(
-  elements: readonly ElementTarget[],
+function planStepWith(
+  resolve: (step: Pick<ComputerStep, "ref" | "name" | "role">) => ElementTarget | undefined,
   capture: Capture | undefined,
   step: ComputerStep,
 ): PlannedStep | ComputerUseError["code"] {
   const named = step.ref !== undefined || step.name !== undefined;
-  const target = resolveStepTarget(elements, step) ?? null;
+  const target = resolve(step) ?? null;
   if (named && !target) return "invalid_ref";
   if ((step.x === undefined) !== (step.y === undefined)) return "invalid_input";
   const point = step.x !== undefined && step.y !== undefined ? { x: step.x, y: step.y } : null;
@@ -128,7 +171,7 @@ export function planStep(
         to = toScreen(step.target);
         if (!to) return "invalid_point";
       } else {
-        drop = resolveStepTarget(elements, step.target);
+        drop = resolve(step.target);
         if (!drop) return "invalid_ref";
       }
       return plan(
@@ -180,6 +223,20 @@ export function planStep(
             action: listedAction(target.actions, step.perform) ?? step.perform,
           });
   }
+}
+
+/**
+ * Checks one step against its snapshot and the latest capture, maps its verb to
+ * the worker action that performs it, resolves element names and maps capture
+ * pixels to screen points. Returns the error code that rejects the whole batch
+ * when the step cannot run.
+ */
+export function planStep(
+  elements: readonly ElementTarget[],
+  capture: Capture | undefined,
+  step: ComputerStep,
+): PlannedStep | ComputerUseError["code"] {
+  return planStepWith((target) => resolveStepTarget(elements, target), capture, step);
 }
 
 export type Observation = NativeSnapshot & {
@@ -385,6 +442,7 @@ const make = Effect.gen(function* () {
       at,
       caller,
       snapshot: { ...remembered, elements },
+      ...indexElements(elements),
       options,
       capture,
       nextRef,
@@ -404,15 +462,19 @@ const make = Effect.gen(function* () {
           let root: ElementTarget | undefined;
           if (input.root !== undefined) {
             const now = yield* Clock.currentTimeMillis;
-            const latest = [...receipts.values()].findLast(
-              (receipt) =>
+            let latest: Receipt | undefined;
+            for (const receipt of receipts.values()) {
+              if (
                 !receipt.stale &&
                 receipt.caller === caller &&
                 receipt.snapshot.app === input.app &&
-                now - receipt.at <= RECEIPT_TTL_MS,
-            );
+                now - receipt.at <= RECEIPT_TTL_MS
+              ) {
+                latest = receipt;
+              }
+            }
             if (!latest) return yield* fail("snapshot_expired");
-            root = latest.snapshot.elements.find((element) => element.ref === input.root);
+            root = latest.byRef.get(input.root);
             if (!root) return yield* fail("invalid_ref");
           }
           const observation = yield* observe(caller, input.app, input.includeImage, {
@@ -452,9 +514,11 @@ const make = Effect.gen(function* () {
         if (input.steps.length === 0 || input.steps.length > MAX_BATCH_STEPS)
           return yield* fail("invalid_input");
         // Every step is checked against the snapshot before any of them runs.
+        const resolve = (target: Pick<ComputerStep, "ref" | "name" | "role">) =>
+          resolveStepTargetIndexed(receipt, target);
         const steps: PlannedStep[] = [];
         for (const step of input.steps) {
-          const planned = planStep(receipt.snapshot.elements, receipt.capture, step);
+          const planned = planStepWith(resolve, receipt.capture, step);
           if (typeof planned === "string") return yield* fail(planned);
           steps.push(planned);
         }
@@ -492,7 +556,7 @@ const make = Effect.gen(function* () {
                 const from = target ?? step.screen?.from ?? step.screen?.to;
                 if (from) {
                   yield* cursor.point(caller, action, from);
-                  // Access can be turned off while the cursor glides to the step.
+                  // Access can be turned off while the cursor glides or yields to telemetry.
                   const still = yield* Effect.result(check(app, false));
                   if (Result.isFailure(still)) {
                     error = still.failure;
@@ -513,9 +577,10 @@ const make = Effect.gen(function* () {
                   error = outcome.failure;
                   break;
                 }
-                // A drag ends where it dropped.
+                // A drag ends where it dropped; sync the cursor without an extra blocking sleep.
                 const dropped = step.drop ?? (action.kind === "drag" ? step.screen?.to : undefined);
-                if (dropped) yield* cursor.point(caller, { kind: "move" }, dropped);
+                if (dropped)
+                  yield* cursor.point(caller, { kind: "move" }, dropped, { wait: false });
                 completed.push(outcome.success.via ?? "accessibility");
                 if (
                   (action.kind === "move" || action.kind === "move_at") &&

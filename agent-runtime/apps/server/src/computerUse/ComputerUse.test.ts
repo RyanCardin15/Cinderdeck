@@ -2,6 +2,7 @@ import { expect, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";
 import * as DesktopTelemetryReceiver from "../resourceTelemetry/DesktopTelemetryReceiver.ts";
@@ -747,4 +748,144 @@ it.effect("keeps each app's latest snapshot while the agent looks at another app
       "Notes",
     ]);
   }).pipe(Effect.provide(setup(calls)));
+});
+
+it.effect("syncs the post-drag drop cursor without an extra blocking sleep", () => {
+  const calls: WorkerRequest[] = [];
+  const cursorMoves: Array<{
+    readonly x: number;
+    readonly y: number;
+    readonly cue: string | undefined;
+    readonly durationMs: number | undefined;
+  }> = [];
+  const twoButtons = [
+    seven,
+    {
+      ...seven,
+      ref: 2,
+      name: "8",
+      stableId: "eight",
+      path: [0, 1],
+      bounds: { x: 200, y: 0, width: 30, height: 30 },
+    },
+  ];
+  const layer = ComputerUse.layer.pipe(
+    Layer.provide(
+      Layer.succeed(Driver.Driver, {
+        withSession: (effect) => effect,
+        execute: (request) =>
+          Effect.sync(() => {
+            calls.push(request);
+            return request.kind === "snapshot"
+              ? { ok: true as const, snapshot: { ...snapshot, elements: twoButtons } }
+              : { ok: true as const, via: "pointer_event" as const };
+          }),
+      }),
+    ),
+    Layer.provideMerge(
+      ServerSettings.layerTest({
+        enableAgentComputerAccess: true,
+        computerUseAllowedApps: ["Calculator"],
+      }),
+    ),
+    Layer.provide(
+      Layer.mergeAll(
+        NodeServices.layer,
+        NodeCrypto.layer,
+        DesktopTelemetryReceiver.layerTest({
+          showComputerCursor: (cursor) =>
+            Effect.sync(() => {
+              cursorMoves.push({
+                x: cursor.x,
+                y: cursor.y,
+                cue: cursor.cue,
+                durationMs: cursor.durationMs,
+              });
+              return true;
+            }),
+        }),
+      ),
+    ),
+  );
+  return Effect.gen(function* () {
+    const computer = yield* ComputerUse.ComputerUse;
+    const shot = yield* computer.snapshot("a", { app: "Calculator", includeImage: false });
+    const fiber = yield* computer
+      .act("a", {
+        snapshotId: shot.snapshotId,
+        steps: [{ action: "drag", ref: 1, target: { name: "8" } }],
+      })
+      .pipe(Effect.forkChild);
+    // Yield once so the fiber reaches the pre-drag cursor glide sleep, then advance by
+    // exactly that single glide duration; if the post-drag drop move also slept, the fiber
+    // would stay blocked instead of completing.
+    yield* Effect.yieldNow;
+    expect(cursorMoves).toHaveLength(1);
+    yield* TestClock.adjust(`${cursorMoves[0]!.durationMs ?? 0} millis`);
+    const result = yield* Fiber.await(fiber);
+    expect(result._tag).toBe("Success");
+    // Both the pre-drag start point and post-drag drop point were emitted.
+    expect(cursorMoves).toHaveLength(2);
+    expect(cursorMoves[1]).toMatchObject({ x: 215, y: 15, cue: "point" });
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("stops a step when computer access is revoked during the cursor glide", () => {
+  const calls: WorkerRequest[] = [];
+  let glideDurationMs = 0;
+  const layer = ComputerUse.layer.pipe(
+    Layer.provide(
+      Layer.succeed(Driver.Driver, {
+        withSession: (effect) => effect,
+        execute: (request) =>
+          Effect.sync(() => {
+            calls.push(request);
+            return request.kind === "snapshot"
+              ? { ok: true as const, snapshot }
+              : { ok: true as const, via: "accessibility" as const };
+          }),
+      }),
+    ),
+    Layer.provideMerge(
+      ServerSettings.layerTest({
+        enableAgentComputerAccess: true,
+        computerUseAllowedApps: ["Calculator"],
+      }),
+    ),
+    Layer.provide(
+      Layer.mergeAll(
+        NodeServices.layer,
+        NodeCrypto.layer,
+        DesktopTelemetryReceiver.layerTest({
+          showComputerCursor: (cursor) =>
+            Effect.sync(() => {
+              glideDurationMs = cursor.durationMs ?? 0;
+              return true;
+            }),
+        }),
+      ),
+    ),
+  );
+  return Effect.gen(function* () {
+    const computer = yield* ComputerUse.ComputerUse;
+    const settings = yield* ServerSettings.ServerSettingsService;
+    const shot = yield* computer.snapshot("a", { app: "Calculator", includeImage: false });
+    const fiber = yield* computer
+      .act("a", {
+        snapshotId: shot.snapshotId,
+        steps: [{ action: "click", ref: 1 }],
+      })
+      .pipe(Effect.forkChild);
+    yield* Effect.yieldNow;
+    expect(glideDurationMs).toBeGreaterThan(0);
+    yield* settings.updateSettings({ enableAgentComputerAccess: false });
+    yield* TestClock.adjust(`${glideDurationMs} millis`);
+    const result = yield* Fiber.await(fiber);
+    expect(result._tag).toBe("Success");
+    if (result._tag === "Success") {
+      expect(result.value.completed).toEqual([]);
+      expect(result.value.error?.code).toBe("disabled");
+    }
+    expect(calls.filter((call) => call.kind === "action")).toHaveLength(0);
+  }).pipe(Effect.provide(layer));
 });

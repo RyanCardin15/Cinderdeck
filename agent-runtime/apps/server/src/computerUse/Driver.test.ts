@@ -35,6 +35,42 @@ const fixture = Effect.gen(function* () {
       const request = JSON.parse(line);
       if (request.app === 'crash') process.exit(1);
       if (request.app === 'malformed') { process.stdout.write('private-native-error\\n'); return; }
+      if (request.app === 'trailing') { process.stdout.write('{"ok":true}\\nextra'); return; }
+      if (request.app === 'chunked-utf8') {
+        const frame = Buffer.from(JSON.stringify({
+          ok: true,
+          snapshot: {
+            app: 'chunked-utf8',
+            pid: process.pid,
+            truncated: false,
+            offscreen: 0,
+            frontmost: false,
+            elements: [{
+              ref: 1,
+              role: 'static_text',
+              name: 'café 🚀 日本語',
+              value: null,
+              enabled: true,
+              editable: false,
+              actions: [],
+              bounds: { x: 1, y: 2, width: 30, height: 20 },
+              description: null,
+              states: [],
+              depth: 1,
+              path: [0],
+              stableId: null,
+            }],
+          },
+        }) + '\\n', 'utf8');
+        // Split right inside a multi-byte UTF-8 sequence and isolate the trailing newline.
+        const emojiByte = frame.indexOf(0xf0);
+        process.stdout.write(frame.subarray(0, emojiByte + 2));
+        setTimeout(() => {
+          process.stdout.write(frame.subarray(emojiByte + 2, frame.length - 1));
+          setTimeout(() => process.stdout.write(frame.subarray(frame.length - 1)), 5);
+        }, 5);
+        return;
+      }
       process.stdout.write(JSON.stringify({
         ok: true,
         snapshot: {
@@ -116,3 +152,126 @@ it.live("reaps a batch worker when its caller is interrupted", () =>
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.scoped),
 );
+
+it.live("decodes multi-chunk UTF-8 frames split mid-codepoint and rejects trailing bytes", () =>
+  Effect.gen(function* () {
+    const layer = yield* fixture;
+    yield* Effect.gen(function* () {
+      const driver = yield* Driver.Driver;
+      const response = yield* driver.execute(request("chunked-utf8"));
+      expect(response.ok).toBe(true);
+      if (response.ok) {
+        expect(response.snapshot?.elements[0]?.name).toBe("café 🚀 日本語");
+      }
+      // Consecutive snapshots reuse the warm reader process.
+      const second = yield* driver.execute(request("fixture"));
+      expect(workerPid(second)).toBe(workerPid(response));
+      // Trailing bytes after newline fail without leaking worker stdout.
+      const trailing = yield* Effect.result(driver.execute(request("trailing")));
+      expect(Result.isFailure(trailing)).toBe(true);
+      expect(JSON.stringify(trailing)).not.toContain("extra");
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.scoped),
+);
+
+it("validates worker responses strictly without leaking malformed input", () => {
+  const validSnapshot = {
+    ok: true,
+    sentBack: true,
+    via: "accessibility",
+    permissions: { accessibility: true, screenRecording: false },
+    snapshot: {
+      app: "Calculator",
+      pid: 42,
+      truncated: false,
+      nextOffset: 10,
+      offscreen: 2,
+      menus: ["File", "Edit"],
+      frontmost: true,
+      elements: [
+        {
+          ref: 1,
+          role: "button",
+          name: "7",
+          value: null,
+          enabled: true,
+          editable: false,
+          actions: ["press"],
+          bounds: { x: 0, y: 0, width: 30, height: 30 },
+          description: null,
+          states: ["focused"],
+          depth: 1,
+          context: ["Keypad"],
+          path: [0, 1],
+          stableId: "seven",
+        },
+      ],
+      image: {
+        data: "AAAA",
+        mimeType: "image/png",
+        width: 100,
+        height: 80,
+        window: { id: 9, bounds: { x: 10, y: 20, width: 100, height: 80 } },
+      },
+    },
+  };
+  expect(Driver.parseWorkerResponse(JSON.stringify(validSnapshot))).toEqual(validSnapshot);
+
+  const validError = {
+    ok: false,
+    sentBack: true,
+    code: "menu_not_found",
+    detail: { stage: "action", reason: "native_error", output: "missing" },
+    available: ["New Window"],
+  };
+  expect(Driver.parseWorkerResponse(JSON.stringify(validError))).toEqual(validError);
+
+  const secret = "SECRET-NATIVE-TEXT-DO-NOT-LEAK";
+  const malformedPayloads = [
+    secret,
+    JSON.stringify({ ok: "yes", secret }),
+    JSON.stringify({ ok: true, sentBack: false, secret }),
+    JSON.stringify({ ok: true, via: "invalid_via", secret }),
+    JSON.stringify({ ok: true, permissions: { accessibility: true }, secret }),
+    JSON.stringify({ ok: false, code: "not_a_code", secret }),
+    JSON.stringify({ ok: false, code: "failed", detail: { stage: "bad", reason: "unknown" } }),
+    JSON.stringify({
+      ok: false,
+      code: "failed",
+      detail: { stage: "action", reason: "unknown", output: "x".repeat(161) },
+    }),
+    JSON.stringify({ ok: false, code: "menu_not_found", available: [123] }),
+    JSON.stringify({
+      ok: true,
+      snapshot: { ...validSnapshot.snapshot, pid: 1.5 },
+    }),
+    JSON.stringify({
+      ok: true,
+      snapshot: {
+        ...validSnapshot.snapshot,
+        image: { ...validSnapshot.snapshot.image, mimeType: "image/jpeg" },
+      },
+    }),
+    JSON.stringify({
+      ok: true,
+      snapshot: {
+        ...validSnapshot.snapshot,
+        elements: [{ ...validSnapshot.snapshot.elements[0], path: ["bad"] }],
+      },
+    }),
+  ];
+  for (const payload of malformedPayloads) {
+    let caught: unknown;
+    try {
+      Driver.parseWorkerResponse(payload);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toMatchObject({
+      _tag: "ComputerUseError",
+      code: "failed",
+      detail: { stage: "worker_response", reason: "unknown" },
+    });
+    expect(JSON.stringify(caught)).not.toContain(secret);
+  }
+});

@@ -15,8 +15,8 @@ const TIP = px(20);
 const RING = px(520);
 const ARROW = "M39 59 L408 370 L186 371 L39 552 Z";
 
-const RING_STYLE = `position:absolute;left:${-RING / 2}px;top:${-RING / 2}px;width:${RING}px;height:${RING}px;box-sizing:border-box;border-radius:50%;border:${px(36)}px solid #c79ff7;box-shadow:0 0 0 1px rgba(34,34,34,.35);opacity:0;pointer-events:none`;
-const ARROW_STYLE = `position:absolute;left:${-TIP}px;top:${-TIP}px;width:${px(480)}px;height:${px(620)}px;overflow:visible;transform-origin:${TIP}px ${TIP}px;filter:drop-shadow(0 2px 3px rgba(0,0,0,.4));pointer-events:none`;
+const RING_STYLE = `position:absolute;left:${-RING / 2}px;top:${-RING / 2}px;width:${RING}px;height:${RING}px;box-sizing:border-box;border-radius:50%;border:${px(36)}px solid #c79ff7;box-shadow:0 0 0 1px rgba(34,34,34,.35);opacity:0;pointer-events:none;will-change:transform,opacity`;
+const ARROW_STYLE = `position:absolute;left:${-TIP}px;top:${-TIP}px;width:${px(480)}px;height:${px(620)}px;overflow:visible;transform-origin:${TIP}px ${TIP}px;filter:drop-shadow(0 2px 3px rgba(0,0,0,.4));pointer-events:none;will-change:transform,opacity`;
 
 const GRADIENT_STOPS: ReadonlyArray<readonly [offset: string, color: string]> = [
   [".353", "#c79ff7"],
