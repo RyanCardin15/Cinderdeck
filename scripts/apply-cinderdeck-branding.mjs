@@ -287,7 +287,7 @@ export function T3Wordmark(props: SVGProps<SVGSVGElement>) {
   ];
   let rebrandedCount = 0;
   for (const root of sourceRoots) {
-    for (const file of walkFiles(root, [".ts", ".tsx"])) {
+    for (const file of walkFiles(root, [".ts", ".tsx", ".html"])) {
       if (
         skipFiles.has(file) ||
         file.endsWith(".test.ts") ||
