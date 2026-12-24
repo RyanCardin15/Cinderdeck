@@ -1,6 +1,10 @@
 // Office.js usage review over probe events: round trips that batching would remove, slow
 // or failed syncs, and how well the add-in batches overall. Pure; callers choose the events.
-import type { ProbeDiagnostics, ProbeEvent, ProbeFinding } from "@t3tools/contracts";
+import type {
+  ProbeDiagnostics,
+  ProbeEvent,
+  ProbeFinding,
+} from "@t3tools/contracts/excel";
 import { duration } from "./ExcelProbeStore.ts";
 
 const LOOP_SITE_SYNCS = 5;

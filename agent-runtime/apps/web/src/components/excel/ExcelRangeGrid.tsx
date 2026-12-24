@@ -1,4 +1,8 @@
-import type { ScopedThreadRef, WorkbookCellValue, WorkbookRangeData } from "@t3tools/contracts";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type {
+  WorkbookCellValue,
+  WorkbookRangeData,
+} from "@t3tools/contracts/excel";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { CheckIcon, CopyIcon, MessageSquarePlusIcon } from "lucide-react";
 import { useState } from "react";

@@ -1,5 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
-import { computerCursorGlideMs } from "@t3tools/contracts";
+import { computerCursorGlideMs } from "@t3tools/contracts/resourceTelemetry";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
 import * as TestClock from "effect/testing/TestClock";

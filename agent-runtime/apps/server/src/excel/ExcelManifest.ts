@@ -2,7 +2,10 @@
 // Checks an Office add-in manifest for the mistakes that stop Excel on Mac from loading
 // it: a wrong root or identity, a host list without Excel, non-HTTPS locations, and
 // resource ids that are missing or too long. Reads text only; never fetches a URL.
-import type { ManifestIssue, ManifestReport } from "@t3tools/contracts";
+import type {
+  ManifestIssue,
+  ManifestReport,
+} from "@t3tools/contracts/excel";
 import { array, record, redactDebugText, string } from "./ExternalDebugCDP.ts";
 import {
   MAX_XML_CHARS,

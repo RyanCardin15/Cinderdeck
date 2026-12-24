@@ -1,9 +1,9 @@
-import {
-  type ExcelProbeStreamEvent,
-  type ProbeEvent,
-  type ProbeStatus,
-  WS_METHODS,
-} from "@t3tools/contracts";
+import type {
+  ExcelProbeStreamEvent,
+  ProbeEvent,
+  ProbeStatus,
+} from "@t3tools/contracts/excel";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
 import * as Stream from "effect/Stream";
 import { Atom } from "effect/reactivity";
 

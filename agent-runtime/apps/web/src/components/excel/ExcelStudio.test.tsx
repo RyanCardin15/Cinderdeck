@@ -1,8 +1,10 @@
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   EnvironmentId,
-  EXCEL_EXTERNAL_APP,
   ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import {
+  EXCEL_EXTERNAL_APP,
   type BenchmarkReport,
   type DebugSession,
   type DoctorResult,
@@ -10,7 +12,7 @@ import {
   type ProbeEvent,
   type ProbeStatus,
   type WorkbookSnapshotData,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/excel";
 import { Fragment, isValidElement, type ReactElement, type ReactNode } from "react";
 import type { StateCreator, StoreApi } from "zustand/vanilla";
 

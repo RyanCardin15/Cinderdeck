@@ -9,7 +9,7 @@ import {
   type DebugTarget,
   type ExternalDebugErrorReason,
   type MacPermissionsStatus,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/excel";
 
 export const record = (value: unknown): Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value)

@@ -1,4 +1,5 @@
-import type { ModelSelection, UnifiedSettings } from "@t3tools/contracts";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { UnifiedSettings } from "@t3tools/contracts/settings";
 import { resolveSelectableModel } from "@t3tools/shared/model";
 import { getAppModelOptionsForInstance, type AppModelOption } from "../../modelSelection";
 import {

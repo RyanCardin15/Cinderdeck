@@ -22,7 +22,7 @@ import {
   type NormalizedRegion,
   type ProbeClient,
   type ProbeEvent,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/excel";
 import { diagnose } from "./ExcelDiagnostics.ts";
 import {
   distribution,

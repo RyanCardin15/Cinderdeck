@@ -1,5 +1,6 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
   excelProbeSnippets,
   type BenchmarkComparison,
@@ -9,8 +10,7 @@ import {
   type ProbeEventLevel,
   type ProbeSnippetTarget,
   type ProbeStatus,
-  type ScopedThreadRef,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/excel";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import {
   Activity,

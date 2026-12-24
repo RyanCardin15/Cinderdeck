@@ -1,4 +1,5 @@
-import { ComputerCursorMode, OrchestratorMcpFailure } from "@t3tools/contracts";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import { ComputerCursorMode } from "@t3tools/contracts/resourceTelemetry";
 import * as Schema from "effect/Schema";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
 import * as ComputerUse from "../../../computerUse/ComputerUse.ts";

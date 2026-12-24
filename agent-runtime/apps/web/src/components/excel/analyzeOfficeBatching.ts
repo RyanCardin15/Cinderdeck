@@ -8,7 +8,7 @@ import type {
   ProbeFinding,
   WorkbookCellValue,
   WorkbookRangeData,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/excel";
 import { mSource, msg } from "gt-react";
 
 import type { MessageResolver } from "~/i18n/messages";

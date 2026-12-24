@@ -4,7 +4,7 @@ import type {
   ProbeDebugInfo,
   ProbeFinding,
   WorkbookRangeData,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/excel";
 
 import { type ComposerThreadTarget, useComposerDraftStore } from "~/composerDraftStore";
 

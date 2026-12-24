@@ -18,10 +18,10 @@ import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   EXCEL_PROBE_DEFAULT_PORT,
   ExternalDebugError,
-  ThreadId,
   type BenchmarkReport,
   type BenchmarkRequest,
   type BenchmarkResult,
@@ -54,7 +54,7 @@ import {
   type ProbeSetup,
   type WorkbookRequest,
   type WorkbookResult,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/excel";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { ServerConfig } from "../config.ts";
 import {

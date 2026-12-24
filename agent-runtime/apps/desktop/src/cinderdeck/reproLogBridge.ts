@@ -2,7 +2,10 @@
 import * as Electron from "electron";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import type { ReproLogEntry, ReproLogLevel } from "@t3tools/contracts";
+import type {
+  ReproLogEntry,
+  ReproLogLevel,
+} from "@t3tools/contracts/ipc";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import { cinderdeckHost } from "./CinderdeckHost.ts";
 

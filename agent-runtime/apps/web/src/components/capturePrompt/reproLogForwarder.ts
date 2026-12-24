@@ -1,4 +1,7 @@
-import type { ReproLogEntry, ReproLogLevel } from "@t3tools/contracts";
+import type {
+  ReproLogEntry,
+  ReproLogLevel,
+} from "@t3tools/contracts/ipc";
 
 // Matches standard ANSI CSI/OSC escape sequences so terminal logs are clean plain text.
 // eslint-disable-next-line no-control-regex -- Intentional ANSI escape stripping.

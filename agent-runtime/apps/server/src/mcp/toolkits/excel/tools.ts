@@ -14,13 +14,13 @@ import {
   DoctorResult,
   ExternalDebugError,
   MacPermissionsStatus,
-  OrchestratorMcpFailure,
   ProbeRequest,
   ProbeResult,
   WorkbookEvalRequest,
   WorkbookReadRequest,
   WorkbookResult,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/excel";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import * as Schema from "effect/Schema";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
 

@@ -8,7 +8,10 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
-import type { ExternalDebugError, MacPermissionsStatus } from "@t3tools/contracts";
+import type {
+  ExternalDebugError,
+  MacPermissionsStatus,
+} from "@t3tools/contracts/excel";
 import {
   array,
   externalDebugFailure,

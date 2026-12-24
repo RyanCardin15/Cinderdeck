@@ -30,7 +30,7 @@ import {
   ProbeResult,
   WorkbookResult,
   type BenchmarkRequest,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/excel";
 import * as ExternalDebug from "./ExternalDebug.ts";
 import { createMacBroker, type MacBrokerSpawnOptions } from "./ExternalDebugMac.ts";
 import type { CDPTarget, DebugPeer, DebugTransport } from "./ExternalDebugCDP.ts";

@@ -6,8 +6,12 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import * as Schema from "effect/Schema";
-import { DoctorResult, type DoctorFixId, type DoctorRequest } from "@t3tools/contracts";
-import type { ProbeClient } from "@t3tools/contracts";
+import {
+  DoctorResult,
+  type DoctorFixId,
+  type DoctorRequest,
+} from "@t3tools/contracts/excel";
+import type { ProbeClient } from "@t3tools/contracts/excel";
 import {
   runDoctor,
   systemDoctorDeps,

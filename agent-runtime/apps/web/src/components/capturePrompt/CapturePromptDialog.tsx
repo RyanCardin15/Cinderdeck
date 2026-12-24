@@ -1,14 +1,16 @@
 import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { ArrowUpRightIcon, FilmIcon, ImageIcon, SendIcon } from "lucide-react";
-import {
-  PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
-  type EnvironmentId,
-  type CapturedPromptFile,
-  type CapturePromptSource,
-  type ProviderInstanceId,
-  type ThreadId,
-} from "@t3tools/contracts";
+import type {
+  EnvironmentId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import { PROVIDER_SEND_TURN_MAX_IMAGE_BYTES } from "@t3tools/contracts/chatAttachment";
+import type {
+  CapturedPromptFile,
+  CapturePromptSource,
+} from "@t3tools/contracts/ipc";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   wasBootstrapThreadDeleted,
   wasBootstrapThreadNotCreated,
@@ -130,6 +132,7 @@ export function CapturePromptDialog({
       maxFileAttachmentBytes: capabilities?.fileAttachments?.maxUploadBytes ?? null,
       files: isVideo ? [{ name: loaded.file.name, sizeBytes: loaded.file.size }] : [],
       environmentId,
+      indirectRoute: null,
     });
   const canSend = Boolean(
     loaded &&

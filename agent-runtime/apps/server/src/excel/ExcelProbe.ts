@@ -23,7 +23,7 @@ import {
   type ProbeEvent,
   type ProbeEventKind,
   type ProbeStatus,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/excel";
 import {
   array,
   debugURL,

@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off
 // @effect-diagnostics preferSchemaOverJson:off
 import * as Schema from "effect/Schema";
-import { DebugSnapshot } from "@t3tools/contracts";
+import { DebugSnapshot } from "@t3tools/contracts/excel";
 import { McpSchema } from "effect/ai";
 import { record } from "./ExternalDebugCDP.ts";
 

@@ -18,7 +18,7 @@ import {
   type WorkbookSheetInfo,
   type WorkbookSnapshotData,
   type WorkbookTableInfo,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/excel";
 import {
   array,
   debugURL,
