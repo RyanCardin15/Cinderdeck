@@ -1,12 +1,12 @@
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type {
   BenchmarkComparison,
   BenchmarkListing,
   BenchmarkReport,
   BenchmarkStep,
   DebugKey,
-  ScopedThreadRef,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/excel";
 import { type M, mSource, msg, T, useGT, useMessages } from "gt-react";
 import {
   CopyIcon,

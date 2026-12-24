@@ -5,8 +5,8 @@ import {
   resolveExternalAppProfiles,
   type ExternalAppProfile,
   type MacPermissionsStatus,
-  type SystemSettingsPane,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/excel";
+import type { SystemSettingsPane } from "@t3tools/contracts/ipc";
 import { T, useGT, useMessages } from "gt-react";
 import {
   Check,

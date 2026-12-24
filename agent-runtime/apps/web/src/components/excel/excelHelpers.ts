@@ -18,7 +18,7 @@ import {
   type ProbeEventKind,
   type ProbeEventLevel,
   type ProbeSetup,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/excel";
 
 export const MAC_LOCAL_ENDPOINT = "mac://local";
 export const EXCEL_BUNDLE_ID = "com.microsoft.Excel";

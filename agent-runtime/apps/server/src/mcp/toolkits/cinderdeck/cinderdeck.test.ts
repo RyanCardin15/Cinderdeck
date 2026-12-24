@@ -5,7 +5,11 @@ import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { describe, expect, it } from "@effect/vitest";
-import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
@@ -295,7 +299,7 @@ describe("MCP Cinderdeck native toolkit", () => {
               })),
             () => Effect.void,
           );
-          const searchResults = yield* exposure.search("session-1", "cinderdeck", {
+          const { tools: searchResults } = yield* exposure.search("session-1", "cinderdeck", {
             mode: "deferred-proxy",
           });
           expect(searchResults.length).toBe(5);

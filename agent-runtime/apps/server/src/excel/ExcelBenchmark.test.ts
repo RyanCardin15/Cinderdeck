@@ -9,7 +9,7 @@ import {
   type BenchmarkReport,
   type BenchmarkStep,
   type ProbeEvent,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/excel";
 import {
   BenchmarkStore,
   compareReports,

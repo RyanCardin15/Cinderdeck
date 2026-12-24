@@ -1,7 +1,11 @@
 import { expect, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Sink from "effect/Sink";
@@ -359,7 +363,9 @@ it.effect(
         () => computerTools,
         () => Effect.void,
       );
-      const found = yield* exposure.search("session-1", "computer", { mode: "deferred-proxy" });
+      const { tools: found } = yield* exposure.search("session-1", "computer", {
+        mode: "deferred-proxy",
+      });
       expect(found.map((t) => t.name).toSorted()).toEqual([
         "computer_action",
         "computer_open",

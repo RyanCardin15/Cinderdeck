@@ -1,4 +1,4 @@
-import type { ComputerCursorMode } from "@t3tools/contracts";
+import type { ComputerCursorMode } from "@t3tools/contracts/resourceTelemetry";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";

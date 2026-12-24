@@ -6,7 +6,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import * as Schema from "effect/Schema";
-import { ProbeSetup } from "@t3tools/contracts";
+import { ProbeSetup } from "@t3tools/contracts/excel";
 import { applySetup, detectProbeSetup, removeSetup } from "./ExcelProbeSetup.ts";
 
 const PORT = 47823;

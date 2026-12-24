@@ -8,8 +8,11 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeVM from "node:vm";
 import { afterEach, describe, expect, it } from "vite-plus/test";
-import { EXCEL_PROBE_CHANNEL_PATH, EXCEL_PROBE_EVENTS_PATH } from "@t3tools/contracts";
-import type { WorkbookRequest } from "@t3tools/contracts";
+import {
+  EXCEL_PROBE_CHANNEL_PATH,
+  EXCEL_PROBE_EVENTS_PATH,
+} from "@t3tools/contracts/excel";
+import type { WorkbookRequest } from "@t3tools/contracts/excel";
 import { ProbeHub } from "./ExcelProbe.ts";
 import { EXCEL_PROBE_SCRIPT } from "./ExcelProbeScript.ts";
 import { runWorkbook } from "./ExcelWorkbook.ts";

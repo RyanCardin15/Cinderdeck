@@ -6,7 +6,7 @@ import {
   type CinderdeckRecordControlRequest,
   type CinderdeckRecordPreset,
   type CinderdeckRecordStartRequest,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/cinderdeckNative";
 import * as Effect from "effect/Effect";
 
 import * as CinderdeckNativeBridge from "../../../cinderdeck/NativeBridge.ts";

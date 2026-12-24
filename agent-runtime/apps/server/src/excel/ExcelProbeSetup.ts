@@ -16,7 +16,7 @@ import {
   type ProbePatch,
   type ProbePatchExpectation,
   type ProbeSetup,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/excel";
 import { externalDebugFailure } from "./ExternalDebugCDP.ts";
 import { unreadableManifest, validateManifest } from "./ExcelManifest.ts";
 

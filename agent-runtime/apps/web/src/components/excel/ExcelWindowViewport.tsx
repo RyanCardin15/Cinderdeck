@@ -1,5 +1,6 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
   DEBUG_KEYS,
   type DebugCommand,
@@ -8,8 +9,7 @@ import {
   type DebugModifier,
   type DebugSession,
   type FrameCaptureStats,
-  type ScopedThreadRef,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/excel";
 import { T, useGT, useMessages, Var } from "gt-react";
 import {
   ChevronDown,

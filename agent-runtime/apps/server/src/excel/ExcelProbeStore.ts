@@ -7,7 +7,7 @@ import type {
   ProbeEvent,
   ProbeEventKind,
   ProbeSummary,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/excel";
 
 export const RING_BUFFER_CAPACITY = 4_096;
 export const MAX_PROBE_EVENTS = 20_000;

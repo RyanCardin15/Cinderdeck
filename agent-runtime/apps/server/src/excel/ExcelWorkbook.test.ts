@@ -1,8 +1,11 @@
 // @effect-diagnostics globalDate:off
 import { describe, expect, it } from "vite-plus/test";
 import * as Schema from "effect/Schema";
-import type { ProbeClient } from "@t3tools/contracts";
-import { WorkbookResult, type WorkbookRequest } from "@t3tools/contracts";
+import type { ProbeClient } from "@t3tools/contracts/excel";
+import {
+  WorkbookResult,
+  type WorkbookRequest,
+} from "@t3tools/contracts/excel";
 import type { ProbeCommandOutcome, ProbeCommandRequest } from "./ExcelProbe.ts";
 import { runWorkbook, type WorkbookDeps } from "./ExcelWorkbook.ts";
 

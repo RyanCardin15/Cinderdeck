@@ -1,5 +1,6 @@
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
-import type { ProbeEvent, ScopedThreadRef } from "@t3tools/contracts";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { ProbeEvent } from "@t3tools/contracts/excel";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import {
   ChevronDownIcon,

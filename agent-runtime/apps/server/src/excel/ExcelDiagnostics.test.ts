@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vite-plus/test";
 import * as Schema from "effect/Schema";
-import { ProbeDiagnostics, type ProbeActionSummary, type ProbeEvent } from "@t3tools/contracts";
+import {
+  ProbeDiagnostics,
+  type ProbeActionSummary,
+  type ProbeEvent,
+} from "@t3tools/contracts/excel";
 import { diagnose } from "./ExcelDiagnostics.ts";
 
 const isDiagnostics = Schema.is(ProbeDiagnostics);

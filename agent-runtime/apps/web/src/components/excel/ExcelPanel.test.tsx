@@ -6,9 +6,11 @@ import {
 } from "@t3tools/client-runtime/state/excel";
 import {
   EnvironmentId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import {
   EXCEL_EXTERNAL_APP,
   EXCEL_PROBE_DEFAULT_PORT,
-  ThreadId,
   type BenchmarkListing,
   type BenchmarkReport,
   type DebugSession,
@@ -17,7 +19,7 @@ import {
   type ProbeEvent,
   type ProbeSetup,
   type ProbeStatus,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/excel";
 
 import {
   buildProbeSetupPrompt,

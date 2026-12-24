@@ -1,7 +1,7 @@
 // @effect-diagnostics preferSchemaOverJson:off
 import { describe, expect, it } from "vite-plus/test";
 import * as Schema from "effect/Schema";
-import { ManifestReport } from "@t3tools/contracts";
+import { ManifestReport } from "@t3tools/contracts/excel";
 import { unreadableManifest, validateManifest } from "./ExcelManifest.ts";
 
 const isReport = Schema.is(ManifestReport);

@@ -1,5 +1,8 @@
 import * as NodeNet from "node:net";
-import { CinderdeckNativeError, type CinderdeckNativeErrorCode } from "@t3tools/contracts";
+import {
+  CinderdeckNativeError,
+  type CinderdeckNativeErrorCode,
+} from "@t3tools/contracts/cinderdeckNative";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";

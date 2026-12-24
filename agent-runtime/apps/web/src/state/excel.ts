@@ -3,13 +3,15 @@ import {
   type ExcelProbeStreamState,
 } from "@t3tools/client-runtime/state/excel";
 import type {
-  DebugSession,
   EnvironmentId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import type {
+  DebugSession,
   MacPermissionsStatus,
   ProbeEvent,
   ProbeStatus,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/excel";
 import { useMessages } from "gt-react";
 
 import { connectionAtomRuntime } from "../connection/runtime";

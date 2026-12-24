@@ -1,4 +1,7 @@
-import { EXCEL_EXTERNAL_APP, type DoctorRequest } from "@t3tools/contracts";
+import {
+  EXCEL_EXTERNAL_APP,
+  type DoctorRequest,
+} from "@t3tools/contracts/excel";
 import * as Effect from "effect/Effect";
 
 import * as ExternalDebug from "../../../excel/ExternalDebug.ts";

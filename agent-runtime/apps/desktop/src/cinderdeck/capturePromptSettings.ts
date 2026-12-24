@@ -1,5 +1,8 @@
 // @effect-diagnostics globalTimers:off -- Settings round trips use the native process pipe.
-import type { CapturePromptSettings, CapturePromptSettingsUpdate } from "@t3tools/contracts";
+import type {
+  CapturePromptSettings,
+  CapturePromptSettingsUpdate,
+} from "@t3tools/contracts/ipc";
 
 function isSettings(value: unknown): value is CapturePromptSettings {
   return (

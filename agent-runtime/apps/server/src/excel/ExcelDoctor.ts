@@ -25,7 +25,7 @@ import type {
   ManifestReport,
   ProbeStatus,
   SideloadEntry,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/excel";
 import {
   array,
   externalDebugFailure,

@@ -1,12 +1,12 @@
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
   excelProbeSnippets,
   type DoctorFixId,
   type ProbeSetup,
   type ProbeSnippetTarget,
-  type ScopedThreadRef,
-  type SystemSettingsPane,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/excel";
+import type { SystemSettingsPane } from "@t3tools/contracts/ipc";
 import { type M, mSource, msg, T, useGT, useMessages, Var } from "gt-react";
 import {
   AlertTriangleIcon,

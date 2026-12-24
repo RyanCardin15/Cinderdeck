@@ -2,7 +2,7 @@ import {
   computerCursorGlideMs,
   type ComputerCursorCue,
   type DesktopTelemetryShowComputerCursor,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/resourceTelemetry";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";

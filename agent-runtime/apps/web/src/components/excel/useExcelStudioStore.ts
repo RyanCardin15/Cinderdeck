@@ -1,4 +1,5 @@
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type {
   DoctorResult,
   EvalResultData,
@@ -6,10 +7,9 @@ import type {
   ProbeDiagnostics,
   ProbeEvent,
   ProbeStatus,
-  ScopedThreadRef,
   WorkbookRangeData,
   WorkbookSnapshotData,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/excel";
 import { create } from "zustand";
 
 const MAX_PROBE_EVENTS = 2000;

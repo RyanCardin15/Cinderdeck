@@ -8,7 +8,7 @@ import * as NodePath from "node:path";
 import * as PlatformNodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as PlatformNodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
-import { CinderdeckNativeError } from "@t3tools/contracts";
+import { CinderdeckNativeError } from "@t3tools/contracts/cinderdeckNative";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as ComputerUse from "../computerUse/ComputerUse.ts";

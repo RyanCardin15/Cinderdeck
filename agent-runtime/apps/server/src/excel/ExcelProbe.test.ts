@@ -21,7 +21,7 @@ import {
   EXCEL_PROBE_STREAM_PATH,
   ProbeStatus,
   type ExcelProbeStreamEvent,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/excel";
 import {
   ProbeHub,
   RING_BUFFER_CAPACITY,

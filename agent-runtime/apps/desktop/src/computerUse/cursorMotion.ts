@@ -2,7 +2,7 @@ import {
   computerCursorGlideMs,
   type ComputerCursorMode,
   type ComputerCursorStyle,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/resourceTelemetry";
 
 /**
  * A glide is a cubic Hermite curve from the current position and velocity to the target,

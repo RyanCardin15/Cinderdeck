@@ -2,7 +2,8 @@
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
-import { PROVIDER_SEND_TURN_MAX_FILE_BYTES, type CapturePromptSource } from "@t3tools/contracts";
+import { PROVIDER_SEND_TURN_MAX_FILE_BYTES } from "@t3tools/contracts/chatAttachment";
+import type { CapturePromptSource } from "@t3tools/contracts/ipc";
 
 const mimeByExtension = new Map([
   [".png", "image/png"],
