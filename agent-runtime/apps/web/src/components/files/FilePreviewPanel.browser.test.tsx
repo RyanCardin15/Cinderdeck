@@ -38,6 +38,7 @@ vi.mock(import("@t3tools/client-runtime/state/runtime"), async (original) => ({
 vi.mock(import("~/state/session"), async (original) => ({
   ...(await original()),
   readEnvironmentScope: () => true,
+  readPreparedConnection: () => ({ httpBaseUrl: "http://environment.test" }) as never,
   useEnvironmentScope: () => true,
 }));
 vi.mock(import("~/state/filesystem"), async (original) => ({
@@ -95,10 +96,10 @@ vi.mock(import("~/state/assets"), async (original) => {
   const { Atom } = await import("effect/reactivity");
   const Effect = await import("effect/Effect");
   // Like the real query family, a minted URL stays cached until the atom is refreshed.
-  const createUrl = Atom.family((_key: string) =>
+  const createUrl = Atom.family((path: string) =>
     Atom.make(
       Effect.sync(() => ({
-        relativeUrl: `/api/assets/mint-${++state.browserAssetMints}/page.html`,
+        relativeUrl: `/api/assets/mint-${++state.browserAssetMints}/${path}`,
         expiresAt: Number.MAX_SAFE_INTEGER,
       })),
     ).pipe(Atom.keepAlive),
@@ -138,8 +139,20 @@ vi.mock(import("./OfficeFilePreview"), () => ({
 }));
 vi.mock(import("./FileBreadcrumbs"), () => ({ FileBreadcrumbs: () => <></> }));
 vi.mock(import("./FileBrowserPanel"), () => ({
-  default: ({ onRefreshSelectedFile }: { onRefreshSelectedFile?: () => void }) => (
+  default: ({
+    onRefreshSelectedFile,
+    onSelectedFilesChange,
+  }: {
+    onRefreshSelectedFile?: () => void;
+    onSelectedFilesChange?: (paths: readonly string[]) => void;
+  }) => (
     <div role="tree">
+      <button
+        type="button"
+        onClick={() => onSelectedFilesChange?.(["a.txt", "docs/b.txt", "c.txt"])}
+      >
+        Select three files
+      </button>
       {onRefreshSelectedFile ? (
         <button type="button" onClick={onRefreshSelectedFile}>
           Refresh workspace files
@@ -297,6 +310,19 @@ function deepActiveElement() {
   let active = document.activeElement;
   while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
   return active;
+}
+
+async function selectSourceLines(root: ShadowRoot, from: number, keys: string) {
+  await userEvent.click(root.querySelector<HTMLElement>(`[data-line="${from}"]`)!);
+  await vi.waitFor(() => {
+    expect(deepActiveElement()?.matches("[data-content]")).toBe(true);
+    expect(root.querySelector("[data-caret]")).not.toBeNull();
+  });
+  // Anchor the selection at the start of the file regardless of the click column.
+  await userEvent.keyboard(
+    isMacPlatform(navigator.platform) ? "{Meta>}{ArrowUp}{/Meta}" : "{Control>}{Home}{/Control}",
+  );
+  await userEvent.keyboard(`{Shift>}${keys}{/Shift}`);
 }
 
 describe("source file focus", () => {
@@ -464,7 +490,11 @@ describe("source file focus", () => {
 
     await vi.waitFor(() => expect(editor()?.getAttribute("contenteditable")).toBe("true"));
     await userEvent.click(editor()!);
-    await userEvent.keyboard("{Control>}{Home}{/Control}x");
+    await userEvent.keyboard(
+      isMacPlatform(navigator.platform)
+        ? "{Meta>}{ArrowUp}{/Meta}x"
+        : "{Control>}{Home}{/Control}x",
+    );
     await vi.waitFor(() => expect(editor()?.textContent).toContain("xconst server"));
     expect(state.optimistic?.contents).toContain("xconst server");
     await userEvent.keyboard(
@@ -597,6 +627,44 @@ describe("source file scroll", () => {
     await screen.rerender(sourceFile("a.ts", 2000));
 
     await vi.waitFor(() => expect(scroller()?.scrollTop).toBe(4200));
+  });
+
+  it("returns a file opened from a line link to where it was scrolled after the panel remounts", async () => {
+    using _settings = setup();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    using _style = { [Symbol.dispose]: () => style.remove() };
+    await preloadHighlighter({ themes: Object.values(DEFAULT_THEMES), langs: ["typescript"] });
+    const contents = Array.from({ length: 2000 }, (_, i) => `const line${i} = ${i};`).join("\n");
+    const linkedFile = () => {
+      state.file = {
+        relativePath: "linked.ts",
+        contents,
+        byteLength: contents.length,
+        truncated: false,
+      };
+      return (
+        <div style={{ height: 400, display: "flex", flexDirection: "column" }}>
+          {filePreview("linked.ts", null, { line: 200, requestId: 1 })}
+        </div>
+      );
+    };
+    const scroller = () => document.querySelector<HTMLElement>(".file-preview-virtualizer");
+
+    await using screen = await render(linkedFile());
+    await vi.waitFor(() => expect(scroller()?.scrollTop).toBeGreaterThan(1000));
+    // A wheel event is how the user takes the scroll position over from the reveal.
+    scroller()!.dispatchEvent(new WheelEvent("wheel"));
+    scroller()!.scrollTop = 9000;
+    await vi.waitFor(() => expect(scroller()?.scrollTop).toBe(9000));
+
+    await screen.rerender(<div />);
+    await vi.waitFor(() => expect(scroller()).toBeNull());
+    await screen.rerender(linkedFile());
+
+    await vi.waitFor(() => expect(scroller()?.scrollTop).toBeGreaterThan(0));
+    expect(scroller()?.scrollTop).toBe(9000);
   });
 
   it("centers a linked line in a scrolled read-only file, and again when the viewer is rebuilt", async () => {
@@ -1315,14 +1383,7 @@ describe("source file highlight quoting", () => {
       expect(shadowRoot?.querySelector("[data-content]")).not.toBeNull();
       return shadowRoot!;
     });
-    const firstLine = root.querySelector<HTMLElement>('[data-line="1"]')!;
-    await userEvent.click(firstLine);
-    await vi.waitFor(() => {
-      expect(deepActiveElement()?.matches("[data-content]")).toBe(true);
-      expect(root.querySelector("[data-caret]")).not.toBeNull();
-    });
-
-    await userEvent.keyboard("{Shift>}{ArrowDown}{ArrowDown}{ArrowRight}{/Shift}");
+    await selectSourceLines(root, 1, "{ArrowDown}{ArrowDown}{ArrowRight}");
     const quoteButton = await vi.waitFor(() => {
       const toolbar = document.querySelector("[data-file-selection-toolbar]");
       expect(toolbar).not.toBeNull();
@@ -1353,12 +1414,8 @@ describe("source file highlight quoting", () => {
     );
 
     // Highlight again and click Comment -> inline form exposes zero-note Quote action.
-    await userEvent.click(firstLine);
-    await vi.waitFor(() => {
-      expect(deepActiveElement()?.matches("[data-content]")).toBe(true);
-      expect(root.querySelector("[data-caret]")).not.toBeNull();
-    });
-    await userEvent.keyboard("{Shift>}{ArrowDown}{ArrowRight}{/Shift}");
+    // Start elsewhere so a fast second click cannot select a word as a double click.
+    await selectSourceLines(root, 2, "{ArrowDown}{ArrowRight}");
     const commentButton = await vi.waitFor(() => {
       const button = document.querySelector<HTMLButtonElement>(
         '[data-file-selection-toolbar] button[aria-label="Comment on selection"]',
@@ -1558,14 +1615,7 @@ describe("source file highlight quoting", () => {
       expect(shadowRoot?.querySelector("[data-content]")).not.toBeNull();
       return shadowRoot!;
     });
-    const firstLine = root.querySelector<HTMLElement>('[data-line="1"]')!;
-    await userEvent.click(firstLine);
-    await vi.waitFor(() => {
-      expect(deepActiveElement()?.matches("[data-content]")).toBe(true);
-      expect(root.querySelector("[data-caret]")).not.toBeNull();
-    });
-
-    await userEvent.keyboard("{Shift>}{ArrowDown}{ArrowRight}{/Shift}");
+    await selectSourceLines(root, 1, "{ArrowDown}{ArrowRight}");
     await vi.waitFor(() =>
       expect(document.querySelector("[data-file-selection-toolbar]")).not.toBeNull(),
     );
@@ -1575,12 +1625,8 @@ describe("source file highlight quoting", () => {
       expect(document.querySelector("[data-file-selection-toolbar]")).toBeNull(),
     );
 
-    await userEvent.click(firstLine);
-    await vi.waitFor(() => {
-      expect(deepActiveElement()?.matches("[data-content]")).toBe(true);
-      expect(root.querySelector("[data-caret]")).not.toBeNull();
-    });
-    await userEvent.keyboard("{Shift>}{ArrowDown}{ArrowRight}{/Shift}");
+    // Start elsewhere so a fast second click cannot select a word as a double click.
+    await selectSourceLines(root, 2, "{ArrowDown}{ArrowRight}");
     await vi.waitFor(() =>
       expect(document.querySelector("[data-file-selection-toolbar]")).not.toBeNull(),
     );
@@ -1590,4 +1636,32 @@ describe("source file highlight quoting", () => {
       expect(document.querySelector("[data-file-selection-toolbar]")).toBeNull(),
     );
   });
+});
+
+it("saves every file selected in the explorer and carries on past one that fails", async () => {
+  using _settings = setup();
+  localStorage.setItem("t3code.fileExplorerOpen", "true");
+  state.file = { relativePath: "a.txt", contents: "a\n", byteLength: 2, truncated: false };
+  await using screen = await render(filePreview("a.txt", null, null));
+  const realFetch = globalThis.fetch;
+  using _fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = String(input);
+    if (!url.startsWith("http://environment.test/api/assets/")) return realFetch(input, init);
+    return url.endsWith("/a.txt") ? new Response(null, { status: 404 }) : new Response("x");
+  });
+  const saved: string[] = [];
+  using _click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (
+    this: HTMLAnchorElement,
+  ) {
+    saved.push(this.download);
+  });
+
+  await expect.element(screen.getByRole("button", { name: "Save file" })).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "Select three files" }));
+  const save = screen.getByRole("button", { name: "Save 3 files" });
+  await userEvent.dblClick(save);
+  await vi.waitFor(() => expect(saved).toContain("c.txt"));
+  await expect.element(save).not.toHaveAttribute("aria-disabled");
+  // The second click lands while the first batch is still saving.
+  expect(saved).toEqual(["b.txt", "c.txt"]);
 });
