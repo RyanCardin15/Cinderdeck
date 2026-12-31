@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "repository": "https://github.com/pingdotgg/t3code.git",
   "branch": "main",
-  "commit": "2b60931f05267b572f8c5b1dd03919de67ba588d",
+  "commit": "340ae9cdeb6db9f26e24ed2da7a4efbe248c1f78",
   "excludedPaths": [
     ".github",
     ".repos",
@@ -11,5 +11,5 @@
     "infra",
     "packaging"
   ],
-  "syncedAt": "2026-12-28T15:32:12.557473+00:00"
+  "syncedAt": "2026-12-31T15:32:14.545505+00:00"
 }
