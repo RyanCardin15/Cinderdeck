@@ -1,16 +1,11 @@
-// @effect-diagnostics nodeBuiltinImport:off
-// @effect-diagnostics preferSchemaOverJson:off
+// oxlint-disable effecttsgo/node-builtin-import -- The tests exercise real manifest, cache and ledger files in temporary directories.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import * as Schema from "effect/Schema";
-import {
-  DoctorResult,
-  type DoctorFixId,
-  type DoctorRequest,
-} from "@t3tools/contracts/excel";
+import { DoctorResult, type DoctorFixId, type DoctorRequest } from "@t3tools/contracts/excel";
 import type { ProbeClient } from "@t3tools/contracts/excel";
 import {
   runDoctor,
@@ -204,14 +199,20 @@ describe("Excel add-in doctor", () => {
   it("applies only to macOS, and touches nothing elsewhere", async () => {
     const at = await mac();
     const exec = machine();
-    const untouched = new Proxy(
-      {},
-      {
-        get: () => () => {
-          throw new Error("The file system was used.");
-        },
-      },
-    ) as DoctorFs;
+    const fail = () => {
+      throw new Error("The file system was used.");
+    };
+    const untouched: DoctorFs = {
+      readFile: fail,
+      readdir: fail,
+      stat: fail,
+      lstat: fail,
+      mkdir: fail,
+      writeFile: fail,
+      rename: fail,
+      unlink: fail,
+      rmdir: fail,
+    };
     const linux = deps(at, exec, { platform: "linux", fs: untouched });
     const result = await run(linux, { action: "check", projectRoot: at.project });
     expect(result.checks.map((entry) => [entry.id, entry.status])).toEqual(
@@ -524,6 +525,27 @@ describe("Excel add-in doctor", () => {
     const orphaned = await run(deps(at, exec), { action: "check" });
     expect(orphaned.sideloads).toMatchObject([{ managedByCinderdeck: true, stale: true }]);
     expect(exec.changes()).toEqual([]);
+  });
+
+  it("leaves unrelated files and manually edited sideloads alone", async () => {
+    const at = await mac();
+    const d = deps(at, machine());
+    const source = join(at.project, "manifest.xml");
+    const dest = join(at.wef, NAME);
+    await put(source, manifest());
+    const add = (replace = false) =>
+      run(d, { action: "fix", fixId: "sideload.add", manifestPath: source, replace });
+    await put(dest, "another file");
+    expect((await add()).fixResult).toMatchObject({ blocked: "exists" });
+    expect(await read(dest)).toBe("another file");
+    expect((await add(true)).fixResult?.ok).toBe(true);
+    const edited = manifest({ name: "Edited outside Cinderdeck" });
+    await put(dest, edited);
+    expect((await add()).fixResult).toMatchObject({ blocked: "exists" });
+    expect(
+      (await run(d, { action: "fix", fixId: "sideload.remove", entry: NAME })).fixResult,
+    ).toMatchObject({ blocked: "not_managed" });
+    expect(await read(dest)).toBe(edited);
   });
 
   it("removes only the manifests it sideloaded", async () => {

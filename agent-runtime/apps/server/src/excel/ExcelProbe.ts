@@ -1,11 +1,6 @@
-// @effect-diagnostics nodeBuiltinImport:off
-// @effect-diagnostics globalDate:off
-// @effect-diagnostics globalDateInEffect:off
-// @effect-diagnostics globalTimers:off
-// @effect-diagnostics globalTimersInEffect:off
-// @effect-diagnostics preferSchemaOverJson:off
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-date, effecttsgo/global-timers -- The local HTTP listener tracks long polls and compares wall-clock timestamps with add-in telemetry.
 // Loopback ingestion and command channel for the development-only add-in probe, with
-// ~120ms batched delivery to WebSocket and SSE subscribers and port fallback on
+// ~120ms batched delivery to WebSocket subscribers and port fallback on
 // EADDRINUSE. Transient, bounded state.
 import * as NodeCrypto from "node:crypto";
 import * as NodeHttp from "node:http";
@@ -14,7 +9,6 @@ import {
   EXCEL_PROBE_EVENTS_PATH,
   EXCEL_PROBE_HEADER,
   EXCEL_PROBE_SCRIPT_PATH,
-  EXCEL_PROBE_STREAM_PATH,
   type ExcelProbeStreamEvent,
   type ProbeActionSummary,
   type ProbeClient,
@@ -82,13 +76,24 @@ const kinds = new Set<string>([
   "error",
   "jank",
 ]);
+export function redactProbeText(raw: string, limit = 8192): string {
+  return redactDebugText(
+    raw
+      .slice(0, limit * 2)
+      .replace(
+        /(\b(?:(?:access|refresh|id|auth)[_-]?token|api[_-]?key|authorization|client[_-]?secret|password|cookie|token|secret)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|Bearer\s+[^\s,;}]+|[^\s,;}"']+)/gi,
+        "$1[redacted]",
+      ),
+    limit,
+  );
+}
 const count = (value: unknown, maximum: number) =>
   Math.max(0, Math.min(maximum, Math.round(number(value))));
 // A call site is `function@url:line:column`. The URL keeps its path, which names the
 // source file, and loses credentials, query and fragment.
 function normalizeSite(raw: string): string {
   const match = /^([^@]{0,120})@(.+):(\d{1,7}):(\d{1,7})$/.exec(raw.slice(0, 600));
-  if (!match) return redactDebugText(raw, 300);
+  if (!match) return redactProbeText(raw, 300);
   let location = match[2]!;
   try {
     const url = new URL(location);
@@ -98,9 +103,9 @@ function normalizeSite(raw: string): string {
     url.hash = "";
     location = ["data:", "blob:", "javascript:"].includes(url.protocol) ? url.protocol : url.href;
   } catch {
-    location = redactDebugText(location.split(/[?#]/)[0]!, 200);
+    location = redactProbeText(location.split(/[?#]/)[0]!, 200);
   }
-  return `${redactDebugText(match[1]!, 80)}@${location.slice(0, 200)}:${match[3]}:${match[4]}`;
+  return `${redactProbeText(match[1]!, 80)}@${location.slice(0, 200)}:${match[3]}:${match[4]}`;
 }
 function normalizeActions(raw: unknown): ProbeActionSummary | null {
   if (typeof raw !== "object" || raw === null) return null;
@@ -115,7 +120,7 @@ function normalizeActions(raw: unknown): ProbeActionSummary | null {
       .slice(0, 8)
       .flatMap((entry) => {
         const item = record(entry);
-        const name = redactDebugText(string(item.name), 120);
+        const name = redactProbeText(string(item.name), 120);
         return name ? [{ name, count: count(item.count, 1_000_000) }] : [];
       }),
   };
@@ -123,19 +128,19 @@ function normalizeActions(raw: unknown): ProbeActionSummary | null {
 export function normalizeProbeDebug(raw: unknown): ProbeDebugInfo | null {
   if (typeof raw !== "object" || raw === null) return null;
   const value = record(raw);
-  const code = redactDebugText(string(value.code), 160);
-  const message = redactDebugText(string(value.message), 2000);
+  const code = redactProbeText(string(value.code), 160);
+  const message = redactProbeText(string(value.message), 2000);
   if (!code && !message) return null;
   const debug: { -readonly [K in keyof ProbeDebugInfo]: ProbeDebugInfo[K] } = { code, message };
-  const location = redactDebugText(string(value.location), 500);
+  const location = redactProbeText(string(value.location), 500);
   if (location) debug.location = location;
-  const statement = redactDebugText(string(value.statement), 600);
+  const statement = redactProbeText(string(value.statement), 600);
   if (statement) debug.statement = statement;
   const surrounding = array(value.surrounding)
     .slice(0, 10)
-    .flatMap((line) => (typeof line === "string" && line ? [redactDebugText(line, 400)] : []));
+    .flatMap((line) => (typeof line === "string" && line ? [redactProbeText(line, 400)] : []));
   if (surrounding.length) debug.surrounding = surrounding;
-  const innerCode = redactDebugText(string(value.innerCode), 160);
+  const innerCode = redactProbeText(string(value.innerCode), 160);
   if (innerCode) debug.innerCode = innerCode;
   return debug;
 }
@@ -164,9 +169,9 @@ export function normalizeProbeEvent(
   if (name)
     event.name = isUrlKind(kind)
       ? (debugURL(name) || name.slice(0, 32)).slice(0, 512)
-      : redactDebugText(name, 512);
+      : redactProbeText(name, 512);
   const detail = string(value.x);
-  if (detail) event.detail = redactDebugText(detail, 2000);
+  if (detail) event.detail = redactProbeText(detail, 2000);
   if (Number.isInteger(value.s)) event.status = Math.max(-1, Math.min(999, number(value.s)));
   const bytes = number(value.b);
   if (bytes > 0) event.bytes = Math.min(Math.round(bytes), 2 ** 40);
@@ -256,9 +261,12 @@ type Client = {
   // The page's own gate: it executes commands only on loopback or by explicit opt-in.
   gate: boolean;
   channelAt: number;
+  deliveredThrough: number;
   parked: Parked | null;
   queue: Command[];
   executing: Command | null;
+  uncertain: Pick<Command, "id" | "name"> | null;
+  retired: boolean;
   allowance: number;
   refilled: number;
 };
@@ -270,10 +278,8 @@ type Subscriber = {
   diagnosed: number;
   deliver: (event: ExcelProbeStreamEvent) => void;
 };
-// @effect-diagnostics-next-line extendsNativeError:off - a local throw sentinel caught by the HTTP handler, never an Effect failure.
+// oxlint-disable-next-line effecttsgo/extends-native-error -- a local throw sentinel caught by the HTTP handler, never an Effect failure.
 class TokenMismatch extends Error {}
-
-const SSE_ACTOR = "__sse__";
 
 const sameToken = (expected: string, presented: string) => {
   const a = Buffer.from(expected),
@@ -293,7 +299,9 @@ export class ProbeHub {
   >();
   private readonly waiters = new Set<() => void>();
   private readonly subscribers = new Set<Subscriber>();
-  private readonly sseResponses = new Set<NodeHttp.ServerResponse>();
+  private closed = false;
+  private readonly leases = new Map<string, number>();
+  private readonly manual = new Set<string>();
   private batchTimer: ReturnType<typeof setInterval> | null = null;
   private commands = 0;
   private readonly requestedPort: number;
@@ -309,6 +317,8 @@ export class ProbeHub {
   // Starts on first use so idle servers and tests never hold a port. A fixed port that is
   // taken falls back to the next ten.
   ensureListening(): Promise<void> {
+    if (this.closed)
+      return Promise.reject(externalDebugFailure("busy", "The probe listener is closed."));
     if (this.server?.listening) return Promise.resolve();
     this.starting ??= this.bindWithFallback().catch((error) => {
       this.starting = null;
@@ -324,6 +334,11 @@ export class ProbeHub {
       if (candidate > 65535) break;
       try {
         const server = await this.listenOnPort(candidate);
+        if (this.closed) {
+          server.close();
+          server.closeAllConnections();
+          break;
+        }
         this.server = server;
         const address = server.address();
         this.activePort = typeof address === "object" && address ? address.port : candidate;
@@ -360,14 +375,7 @@ export class ProbeHub {
       clearInterval(this.batchTimer);
       this.batchTimer = null;
     }
-    for (const response of this.sseResponses) {
-      try {
-        response.end();
-      } catch {
-        /* already closed */
-      }
-    }
-    this.sseResponses.clear();
+    this.closed = true;
     this.subscribers.clear();
     for (const client of this.clients.values()) this.release(client);
     this.server?.close();
@@ -375,6 +383,8 @@ export class ProbeHub {
     this.server = null;
     this.starting = null;
     this.collectors.clear();
+    this.leases.clear();
+    this.manual.clear();
     this.clients.clear();
     this.notify();
   }
@@ -386,15 +396,41 @@ export class ProbeHub {
     if (before === this.armed) return;
     for (const client of this.clients.values()) this.answer(client, []);
   }
+  // Benchmark leases and explicit user collection have independent lifetimes.
+  retain(actor: string) {
+    this.leases.set(actor, (this.leases.get(actor) ?? 0) + 1);
+    this.collect(actor);
+    return () => {
+      const count = this.leases.get(actor) ?? 0;
+      if (count > 1) this.leases.set(actor, count - 1);
+      else {
+        this.leases.delete(actor);
+        if (!this.manual.has(actor)) this.disarm(actor);
+      }
+    };
+  }
   arm(actor: string) {
+    this.manual.add(actor);
+    this.collect(actor);
+  }
+  private collect(actor: string) {
     const before = this.armed;
     const existing = this.collectors.get(actor);
     if (existing) existing.touched = Date.now();
-    else this.collectors.set(actor, new ProbeCollector(Date.now()));
+    else {
+      this.collectors.set(actor, new ProbeCollector(Date.now()));
+      for (const subscriber of this.subscribers)
+        if (subscriber.actor === actor) {
+          subscriber.cursor = 0;
+          subscriber.diagnosed = -1;
+        }
+    }
     this.armedChanged(before);
     this.markDirty(actor);
   }
   disarm(actor: string) {
+    this.manual.delete(actor);
+    if (this.leases.has(actor)) return;
     const before = this.armed;
     this.collectors.delete(actor);
     this.armedChanged(before);
@@ -411,20 +447,28 @@ export class ProbeHub {
     const before = this.armed;
     const now = Date.now();
     for (const [actor, collector] of this.collectors) {
-      if (actor === SSE_ACTOR && this.sseResponses.size > 0) continue;
-      if (now - collector.touched > idleMs) {
+      if (!this.leases.has(actor) && now - collector.touched > idleMs) {
+        this.manual.delete(actor);
         this.collectors.delete(actor);
         this.markDirty(actor);
       }
     }
     this.armedChanged(before);
   }
+  private connected(client: Client, now: number) {
+    return (
+      !client.retired &&
+      (client.parked !== null || client.executing !== null || now - client.touched < CONNECTED_MS)
+    );
+  }
   private commandCapable(client: Client, now: number) {
     return (
+      !client.retired &&
       client.gate &&
       client.token !== null &&
       (client.parked !== null ||
         client.executing !== null ||
+        (client.uncertain !== null && this.connected(client, now)) ||
         now - client.channelAt <= CHANNEL_RECENT_MS)
     );
   }
@@ -434,8 +478,7 @@ export class ProbeHub {
       page: client.page,
       title: client.title,
       office: client.office,
-      connected:
-        client.parked !== null || client.executing !== null || now - client.touched < CONNECTED_MS,
+      connected: this.connected(client, now),
       firstSeen: client.firstSeen,
       lastSeen: client.lastSeen,
       pendingSyncs: client.pendingSyncs,
@@ -456,17 +499,17 @@ export class ProbeHub {
   // Outstanding Office syncs and requests across connected pages, and the oldest
   // flush, so a caller knows every event up to that time has been delivered.
   activity() {
-    const clients = this.connectedClients().filter((client) => client.connected);
-    return {
-      clients: clients.length,
-      pending: clients.reduce(
-        (sum, client) => sum + client.pendingSyncs + client.pendingRequests,
-        0,
-      ),
-      deliveredThrough: clients.length
-        ? Math.min(...clients.map((client) => client.lastSeen))
-        : null,
-    };
+    const now = Date.now();
+    let clients = 0,
+      pending = 0,
+      through = Infinity;
+    for (const client of this.clients.values()) {
+      if (!this.connected(client, now)) continue;
+      clients++;
+      pending += client.pendingSyncs + client.pendingRequests;
+      through = Math.min(through, client.deliveredThrough);
+    }
+    return { clients, pending, deliveredThrough: clients ? through : null };
   }
   private notify() {
     for (const waiter of this.waiters) waiter();
@@ -488,7 +531,7 @@ export class ProbeHub {
     const deadline = Date.now() + timeoutMs;
     while (!this.activity().clients) {
       const remaining = deadline - Date.now();
-      if (remaining <= 0) return false;
+      if (this.closed || remaining <= 0) return false;
       await this.waitForIngest(remaining);
     }
     return true;
@@ -649,15 +692,18 @@ export class ProbeHub {
       token: null,
       gate: false,
       channelAt: 0,
+      deliveredThrough: 0,
       parked: null,
       queue: [],
       executing: null,
+      uncertain: null,
+      retired: false,
       allowance: RATE_BURST,
       refilled: received,
     };
     client.page = debugURL(string(info.page)).slice(0, 512);
-    client.title = redactDebugText(string(info.title), 256);
-    client.office = string(info.office) ? redactDebugText(string(info.office), 256) : null;
+    client.title = redactProbeText(string(info.title), 256);
+    client.office = string(info.office) ? redactProbeText(string(info.office), 256) : null;
     client.pendingSyncs = count(info.pendingSyncs, 10_000);
     client.pendingRequests = count(info.pendingRequests, 10_000);
     client.loadedAfterMs = Number.isFinite(info.loadedAfter)
@@ -666,7 +712,10 @@ export class ProbeHub {
     client.droppedEvents += count(value.dropped, 1_000_000_000);
     client.touched = received;
     // Page clock; events up to here have been sent.
-    if (flushed) client.lastSeen = reported;
+    if (flushed) {
+      client.lastSeen = reported;
+      if (!value.backlog) client.deliveredThrough = reported;
+    }
     if (typeof info.visible === "boolean") client.visible = info.visible;
     if (Number.isInteger(info.version)) client.probeVersion = count(info.version, 1000);
     client.gate = info.commands === true;
@@ -703,11 +752,11 @@ export class ProbeHub {
       const events = array(value.events)
         .slice(0, 500)
         .flatMap((raw) => normalizeProbeEvent(client.id, raw, received) ?? []);
-      for (const [actor, collector] of this.collectors) {
+      for (const collector of this.collectors.values()) {
         for (const event of events) collector.push(event, received);
-        this.markDirty(actor);
       }
-    } else this.markDirty();
+    }
+    this.markDirty();
     this.notify();
     return { armed: this.armed, channel: eligible, ...(issued ? { token: issued } : {}) };
   }
@@ -723,7 +772,8 @@ export class ProbeHub {
   private answer(client: Client, fallback: ChannelReply["commands"] | null) {
     const parked = client.parked;
     if (!parked) return;
-    const next = client.executing ? null : client.queue.shift();
+    const next =
+      client.executing || client.retired || client.uncertain ? null : client.queue.shift();
     if (!next && fallback === null) return;
     client.parked = null;
     clearTimeout(parked.timer);
@@ -735,7 +785,7 @@ export class ProbeHub {
       id: command.id,
       name: command.name,
       args: command.args,
-      // The page gives up slightly earlier, so its own timeout result arrives in time.
+      // Older installed pages use this budget for their own watchdog.
       timeoutMs: Math.max(100, command.deadline - Date.now() - 250),
     };
   }
@@ -777,6 +827,13 @@ export class ProbeHub {
     for (const raw of array(value.results).slice(0, 8)) {
       const result = record(raw);
       const command = client.executing;
+      if (client.uncertain?.id === string(result.id)) {
+        // Older probes can acknowledge the watchdog deadline before work settles.
+        if (record(result.error).code === "timeout") continue;
+        if (client.uncertain.name === "reload" && result.ok === true) client.retired = true;
+        client.uncertain = null;
+        continue;
+      }
       if (!command || command.id !== string(result.id)) continue;
       const error = record(result.error);
       command.finish(
@@ -792,19 +849,25 @@ export class ProbeHub {
               clientId: client.id,
               durationMs: received - command.started,
               error: {
-                code: redactDebugText(string(error.code), 80) || "failed",
-                message: redactDebugText(string(error.message), 4000) || "The add-in page failed.",
+                code: redactProbeText(string(error.code), 80) || "failed",
+                message: redactProbeText(string(error.message), 4000) || "The add-in page failed.",
               },
             },
       );
       if (result.ok === true && command.name === "reload") {
         // The page is reloading and will obtain a new client id; retire this old id immediately.
-        client.channelAt = 0;
-        client.visible = false;
+        client.retired = true;
       }
     }
     this.markDirty();
     this.notify();
+    if (client.retired) {
+      client.channelAt = 0;
+      client.visible = false;
+      this.release(client);
+      respond(200, this.reply([]));
+      return () => undefined;
+    }
     const hold = Math.max(
       0,
       Math.min(
@@ -846,19 +909,11 @@ export class ProbeHub {
         }
       );
     }
-    const visible = capable.filter((client) => client.visible !== false);
-    if (visible.length === 1) return visible[0]!;
-    // After a reload the old page may stay within the 25 s grace window with no live
-    // parked channel poll; prefer the sole actively-parked page.
-    const parkedVisible = visible.filter((client) => client.parked !== null);
-    if (parkedVisible.length === 1) return parkedVisible[0]!;
     if (capable.length === 1) return capable[0]!;
-    const parkedCapable = capable.filter((client) => client.parked !== null);
-    if (parkedCapable.length === 1) return parkedCapable[0]!;
     if (capable.length > 1)
       return {
         code: "ambiguous_client",
-        message: `${capable.length} add-in pages accept commands. Pass clientId to choose one.`,
+        message: `${capable.length} add-in pages accept commands. Pass clientId to choose one of ${capable.map((client) => client.id).join(", ")}.`,
       };
     const connected = this.connectedClients().filter((client) => client.connected).length;
     return {
@@ -876,6 +931,12 @@ export class ProbeHub {
     const selected = this.select(request.clientId, started);
     if (!("id" in selected)) return refuse(null, selected);
     const client = selected;
+    if (client.uncertain)
+      return refuse(client.id, {
+        code: "busy",
+        message:
+          "A previous command may still be running. Wait for it to finish or reload the add-in manually.",
+      });
     if (client.queue.length >= MAX_QUEUED_PER_CLIENT || this.commands >= MAX_COMMANDS)
       return refuse(client.id, {
         code: "busy",
@@ -922,8 +983,34 @@ export class ProbeHub {
           finished = true;
           clearTimeout(command.timer);
           this.commands -= 1;
-          if (client.executing === command) client.executing = null;
-          else {
+          if (client.executing === command) {
+            client.executing = null;
+            if (
+              !outcome.ok &&
+              (outcome.error.code === "timeout" || outcome.error.code === "no_client") &&
+              (command.name === "eval" || command.name === "reload")
+            ) {
+              client.uncertain = { id: command.id, name: command.name };
+              outcome = {
+                ...outcome,
+                error: {
+                  code: "outcome_unknown",
+                  message:
+                    "The page did not confirm completion. The command may still have effects. Check the workbook before retrying.",
+                },
+              };
+              for (const waiting of client.queue.splice(0))
+                waiting.finish({
+                  ok: false,
+                  clientId: client.id,
+                  durationMs: Date.now() - waiting.started,
+                  error: {
+                    code: "busy",
+                    message: "A preceding command may still be running. This command was not sent.",
+                  },
+                });
+            }
+          } else {
             const index = client.queue.indexOf(command);
             if (index >= 0) client.queue.splice(index, 1);
           }
@@ -960,8 +1047,6 @@ export class ProbeHub {
     if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(remote)) return reply(403);
     if (request.method === "GET" && path === EXCEL_PROBE_SCRIPT_PATH)
       return reply(200, EXCEL_PROBE_SCRIPT, "text/javascript; charset=utf-8");
-    if (request.method === "GET" && path === EXCEL_PROBE_STREAM_PATH)
-      return this.handleSseStream(request, response);
     const channel = path === EXCEL_PROBE_CHANNEL_PATH;
     if (request.method !== "POST" || (path !== EXCEL_PROBE_EVENTS_PATH && !channel))
       return reply(404);
@@ -993,27 +1078,5 @@ export class ProbeHub {
         reply(400);
       }
     });
-  }
-  private handleSseStream(request: NodeHttp.IncomingMessage, response: NodeHttp.ServerResponse) {
-    response.writeHead(200, {
-      "content-type": "text/event-stream; charset=utf-8",
-      "cache-control": "no-store",
-      connection: "keep-alive",
-      "x-content-type-options": "nosniff",
-    });
-    response.flushHeaders?.();
-    this.sseResponses.add(response);
-    if (!this.collectors.has(SSE_ACTOR)) this.arm(SSE_ACTOR);
-    const unsubscribe = this.subscribe(SSE_ACTOR, 0, (event) => {
-      if (response.writableEnded) return;
-      response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
-    });
-    const cleanup = () => {
-      unsubscribe();
-      this.sseResponses.delete(response);
-      if (this.sseResponses.size === 0) this.disarm(SSE_ACTOR);
-    };
-    request.once("close", cleanup);
-    response.once("close", cleanup);
   }
 }

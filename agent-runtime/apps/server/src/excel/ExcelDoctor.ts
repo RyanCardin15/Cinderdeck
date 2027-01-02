@@ -1,6 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off
-// @effect-diagnostics globalDate:off
-// @effect-diagnostics preferSchemaOverJson:off
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-date -- macOS diagnostics read local manifests, certificates and a timestamped sideload ledger.
 // Checks what Excel on this Mac needs to load and debug a development add-in, and applies
 // a small set of explicit fixes. Every effect on the machine goes through the injected
 // file system and command runner, and every path is built from the home directory given.
@@ -277,7 +275,14 @@ async function sideloads(deps: DoctorDeps): Promise<Sideloads> {
     const stat = await deps.fs.lstat(path).catch(() => null);
     if (!stat?.isFile()) continue;
     const { report, bytes } = await manifestReport(deps, path, fileName);
-    const managed = ledger.find((entry) => entry.fileName === fileName);
+    const managed =
+      bytes &&
+      ledger.find(
+        (entry) =>
+          entry.fileName === fileName &&
+          entry.id.toLowerCase() === report.id?.toLowerCase() &&
+          entry.sha256 === sha256(bytes),
+      );
     let stale: boolean | undefined;
     if (managed) {
       // Stale when the project's manifest was edited or removed after it was sideloaded.
@@ -925,6 +930,20 @@ async function fix(deps: DoctorDeps, input: DoctorRequest, state: State): Promis
         folder?.isSymbolicLink()
       )
         return refused("unsafe_path", "The sideload location is a link, so nothing was written.");
+      const owned = ledger.find(
+        (entry) =>
+          entry.fileName === fileName && entry.id.toLowerCase() === report.id!.toLowerCase(),
+      );
+      const stillManaged = async () => {
+        if (!owned || !same?.managedByCinderdeck) return false;
+        const current = await deps.fs.readFile(destination).catch(() => null);
+        return current !== null && sha256(current) === owned.sha256;
+      };
+      if (existing && !input.replace && !(await stillManaged()))
+        return refused(
+          "exists",
+          `${fileName} already exists and does not match the sideload record. Pass replace to overwrite it.`,
+        );
       const restart = `${running ? "Quit and reopen Excel" : "Open Excel"}, then choose Insert > My Add-ins to find it.`;
       if (dryRun)
         return result({
@@ -934,7 +953,14 @@ async function fix(deps: DoctorDeps, input: DoctorRequest, state: State): Promis
           restartRequired: running,
         });
       await deps.fs.mkdir(location.sideloads, { recursive: true });
-      await replaceFile(deps.fs, destination, bytes);
+      if (!existing) {
+        // An unrelated file created after the check must never be replaced.
+        await deps.fs.writeFile(destination, bytes, { flag: "wx", mode: 0o644 });
+      } else {
+        if (!input.replace && !(await stillManaged()))
+          return refused("exists", "The sideloaded file changed. Check it before replacing it.");
+        await replaceFile(deps.fs, destination, bytes);
+      }
       await writeLedger(deps, [
         ...ledger.filter((entry) => entry.fileName !== fileName),
         {
@@ -977,10 +1003,24 @@ async function fix(deps: DoctorDeps, input: DoctorRequest, state: State): Promis
           message: `Would remove ${fileName} from Excel's sideload folder.`,
           restartRequired: running,
         });
+      const ledger = await readLedger(deps);
+      const owned = ledger.find(
+        (candidate) =>
+          candidate.fileName === fileName &&
+          candidate.id.toLowerCase() === entry.report.id?.toLowerCase(),
+      );
+      const current = await deps.fs.readFile(destination).catch(() => null);
+      if (
+        !owned ||
+        !current ||
+        owned.sha256 !== sha256(current) ||
+        (await deps.fs.lstat(location.sideloads)).isSymbolicLink()
+      )
+        return refused("not_managed", "The sideloaded file changed. It was left alone.");
       await deps.fs.unlink(destination);
       await writeLedger(
         deps,
-        (await readLedger(deps)).filter((candidate) => candidate.fileName !== fileName),
+        ledger.filter((candidate) => candidate.fileName !== fileName),
       );
       return result({
         ok: true,

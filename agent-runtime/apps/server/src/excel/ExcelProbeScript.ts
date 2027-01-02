@@ -25,10 +25,10 @@ export const EXCEL_PROBE_SCRIPT = String.raw`/* Cinderdeck Excel add-in probe (d
   var clientId = newId();
   var nativeFetch = typeof g.fetch === "function" ? g.fetch.bind(g) : null;
   var dropped = 0, armed = false, office = null, loadedAfter = perf ? perf.now() : null;
-  var pendingSyncs = 0, pendingRequests = 0, inflight = false, timer = null, timerAt = 0, backoff = 1000;
+  var activeRuns = 0, pendingSyncs = 0, pendingRequests = 0, inflight = false, timer = null, timerAt = 0, backoff = 1000;
   var token = null, channelOn = false, channelBusy = false, channelFailures = 0, channelRetryAt = 0, channelGeneration = 0;
   var channelController = null, channelWatchdog = null;
-  var results = [], flushWaiters = [], reloadPending = false, api = null;
+  var results = [], flushWaiters = [], commandActive = false, reloadPending = false, api = null;
   // A fixed ring, so a chatty idle page never shifts or reallocates its buffer.
   var MAX_QUEUE = 2000, ring = new Array(MAX_QUEUE), ringHead = 0, queued = 0;
 
@@ -69,8 +69,10 @@ export const EXCEL_PROBE_SCRIPT = String.raw`/* Cinderdeck Excel add-in probe (d
     catch (e) { return ""; }
   }
   // Common credential forms never leave the page, whatever text they appear in.
+  var secretKey = /^(?:(?:access|refresh|id|auth)[_-]?token|api[_-]?key|authorization|client[_-]?secret|password|cookie|token|secret)$/i;
   function scrub(value, limit) {
     return String(value).slice(0, limit * 2)
+      .replace(/(\b(?:(?:access|refresh|id|auth)[_-]?token|api[_-]?key|authorization|client[_-]?secret|password|cookie|token|secret)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|Bearer\s+[^\s,;}]+|[^\s,;}"']+)/gi, "$1[redacted]")
       .replace(/(https?:\/\/[^\s"'<>?#]+)[?#][^\s"'<>]*/gi, "$1")
       .replace(/\bBearer\s+[^\s"',;}<>]+/gi, "Bearer [redacted]")
       .replace(/\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, "[redacted token]")
@@ -159,10 +161,14 @@ export const EXCEL_PROBE_SCRIPT = String.raw`/* Cinderdeck Excel add-in probe (d
   function internalExcelRun(batch) {
     var runner = rawExcelRun || (g.Excel && g.Excel.run);
     if (typeof runner !== "function") return Promise.reject(problem("unsupported", "This page does not have the Excel Office.js runtime loaded."));
-    return runner.call(g.Excel, function (context) {
+    activeRuns++;
+    var finished = function () { activeRuns--; };
+    try {
+      return settle(runner.call(g.Excel, function (context) {
       try { if (internalContexts && context && typeof context === "object") internalContexts.add(context); } catch (e) {}
-      return batch(context);
-    });
+        return batch(context);
+      }), finished, finished);
+    } catch (error) { finished(); throw error; }
   }
   var extendedSet = false, extendedPrevious;
   // Statement-level error detail costs Office.js time, so it is on only while collecting.
@@ -262,12 +268,14 @@ export const EXCEL_PROBE_SCRIPT = String.raw`/* Cinderdeck Excel add-in probe (d
       var wrappedRun = function () {
         var args = Array.prototype.slice.call(arguments), index = args.length - 1, batch = args[index];
         if (typeof batch !== "function") return run.apply(this, arguments);
+        activeRuns++;
         var info = { id: ++runSequence, syncs: 0 }, t0 = now();
         args[index] = function (context) {
           try { if (contexts && context && typeof context === "object") contexts.set(context, info); } catch (e) {}
           return batch.apply(this, arguments);
         };
         var finish = function (ok, error) {
+          activeRuns--;
           try { push({ k: "run", t0: t0, t1: now(), n: host + " run " + info.id, r: info.id, c: info.syncs, ok: ok, x: ok ? "" : code(error) }); } catch (e) {}
         };
         var result;
@@ -306,14 +314,17 @@ export const EXCEL_PROBE_SCRIPT = String.raw`/* Cinderdeck Excel add-in probe (d
       var method = String((init && init.method) || (input && input.method) || "GET").toUpperCase();
       var t0 = now();
       pending(1);
-      return nativeFetch(input, init).then(function (response) {
+      var request;
+      try { request = nativeFetch(input, init); } catch (error) { pending(-1); throw error; }
+      return request.then(function (response) {
         pending(-1);
-        var length = Number(response.headers && response.headers.get ? response.headers.get("content-length") : NaN);
+        try { var length = Number(response.headers && response.headers.get ? response.headers.get("content-length") : NaN);
         push({ k: "fetch", t0: t0, t1: now(), n: clean(url), x: method, s: response.status, ok: response.ok, b: isFinite(length) && length >= 0 ? length : undefined });
+        } catch (ignored) {}
         return response;
       }, function (error) {
         pending(-1);
-        push({ k: "fetch", t0: t0, t1: now(), n: clean(url), x: method + " " + describe(error), s: 0, ok: false });
+        try { push({ k: "fetch", t0: t0, t1: now(), n: clean(url), x: method + " " + scrub(describe(error), 1000), s: 0, ok: false }); } catch (ignored) {}
         throw error;
       });
     };
@@ -329,11 +340,19 @@ export const EXCEL_PROBE_SCRIPT = String.raw`/* Cinderdeck Excel add-in probe (d
       if (info && !own(info.u)) {
         var t0 = now();
         pending(1);
-        xhr.addEventListener("loadend", function () {
+        var done = false;
+        var finish = function () {
+          if (done) return;
+          done = true;
           pending(-1);
+          try { xhr.removeEventListener("loadend", finish); } catch (ignored) {}
+          try {
           var length = Number(xhr.getResponseHeader && xhr.getResponseHeader("content-length"));
           push({ k: "xhr", t0: t0, t1: now(), n: clean(info.u), x: info.m, s: xhr.status, ok: xhr.status >= 200 && xhr.status < 400, b: isFinite(length) && length >= 0 ? length : undefined });
-        });
+          } catch (ignored) {}
+        };
+        xhr.addEventListener("loadend", finish);
+        try { return send.apply(this, arguments); } catch (error) { finish(); throw error; }
       }
       return send.apply(this, arguments);
     };
@@ -374,34 +393,41 @@ export const EXCEL_PROBE_SCRIPT = String.raw`/* Cinderdeck Excel add-in probe (d
   });
 
   // Console and failures. Blackbox this script in Web Inspector to keep original call sites.
-  function describeCheap(value) {
-    if (typeof value === "string") return value;
-    if (typeof value === "number" || typeof value === "boolean" || value === null || value === undefined) return String(value);
-    if (value && typeof value === "object" && "message" in value) return (value.name || "Error") + ": " + value.message + (value.code ? " (" + value.code + ")" : "");
-    if (Array.isArray(value)) return value.length <= 8 ? describe(value) : "[Array(" + value.length + ")]";
-    if (value && typeof value === "object") {
-      var tag = value.constructor && value.constructor.name ? value.constructor.name : "Object";
-      if (tag === "Object" && Object.keys(value).length <= 8) return describe(value);
-      return "[" + tag + "]";
+  // Console capture must not execute user getters or toJSON hooks.
+  function describeConsole(value) {
+    if (value === null || typeof value !== "object") return typeof value === "function" ? "[Function]" : String(value);
+    var budget = armed ? 48 : 8;
+    function copy(input, depth) {
+      if (input === null || typeof input !== "object") return typeof input === "function" ? "[Function]" : input;
+      if (depth > 3 || budget <= 0) return "[Object]";
+      if (typeof ArrayBuffer === "function" && ArrayBuffer.isView && ArrayBuffer.isView(input)) return "[ArrayBuffer view]";
+      if (Array.isArray(input) && input.length > budget) return "[Array(" + input.length + ")]";
+      var output = Array.isArray(input) ? [] : Object.create(null), keys = Object.keys(input);
+      if (depth === 0 && Object.getOwnPropertyDescriptor(input, "message") && keys.indexOf("message") < 0) keys.unshift("message");
+      for (var i = 0; i < keys.length && budget > 0; i++) {
+        budget--;
+        var key = keys[i], descriptor = Object.getOwnPropertyDescriptor(input, key);
+        output[key] = secretKey.test(key) ? "[redacted]" : descriptor && "value" in descriptor ? copy(descriptor.value, depth+1) : "[Getter]";
+      }
+      return output;
     }
-    return String(value);
+    return JSON.stringify(copy(value, 0));
   }
   ["log", "info", "warn", "error", "debug"].forEach(function (level) {
     var original = g.console && g.console[level];
     if (typeof original !== "function") return;
     g.console[level] = function () {
       try {
-        var fmt = armed || level === "error" || level === "warn" ? describe : describeCheap;
-        push({ k: "console", t: now(), l: level, x: Array.prototype.slice.call(arguments, 0, 10).map(fmt).join(" ").slice(0, 2000) });
+        push({ k: "console", t: now(), l: level, x: scrub(Array.prototype.slice.call(arguments, 0, 10).map(describeConsole).join(" "), 2000) });
       } catch (e) {}
       return original.apply(this, arguments);
     };
   });
   if (typeof g.addEventListener === "function") {
     g.addEventListener("error", function (event) {
-      push({ k: "error", t: now(), x: describe(event.error || event.message), n: event.filename ? clean(event.filename) + ":" + event.lineno : "" });
+      push({ k: "error", t: now(), x: scrub(describe(event.error || event.message), 2000), n: event.filename ? clean(event.filename) + ":" + event.lineno : "" });
     });
-    g.addEventListener("unhandledrejection", function (event) { push({ k: "error", t: now(), x: "Unhandled rejection: " + describe(event.reason) }); });
+    g.addEventListener("unhandledrejection", function (event) { push({ k: "error", t: now(), x: "Unhandled rejection: " + scrub(describe(event.reason), 2000) }); });
   }
 
   // Main-thread stalls where there is no Long Tasks API (WebKit): timer drift beyond
@@ -422,7 +448,7 @@ export const EXCEL_PROBE_SCRIPT = String.raw`/* Cinderdeck Excel add-in probe (d
   function envelope(events, droppedCount) {
     var message = {
       v: VERSION, sent: now(), dropped: droppedCount, events: events,
-      client: { id: clientId, page: clean(g.location.href), title: doc ? String(doc.title).slice(0, 200) : "", office: office, loadedAfter: loadedAfter, pendingSyncs: pendingSyncs, pendingRequests: pendingRequests, visible: !doc || doc.visibilityState !== "hidden", commands: commandsAllowed, version: VERSION }
+      client: { id: clientId, page: clean(g.location.href).slice(0, 512), title: doc ? String(doc.title).slice(0, 200) : "", office: office, loadedAfter: loadedAfter, pendingSyncs: pendingSyncs, pendingRequests: pendingRequests, visible: !doc || doc.visibilityState !== "hidden", commands: commandsAllowed, version: VERSION }
     };
     if (token) message.token = token;
     return message;
@@ -430,7 +456,9 @@ export const EXCEL_PROBE_SCRIPT = String.raw`/* Cinderdeck Excel add-in probe (d
   function post(url, body, keepalive, signal) {
     var options = { method: "POST", body: body, credentials: "omit", cache: "no-store", keepalive: !!keepalive, headers: { "content-type": "text/plain", "x-cinderdeck-probe": "1" } };
     if (signal) options.signal = signal;
-    return nativeFetch(url, options).then(function (response) {
+    var call;
+    try { call = nativeFetch(url, options); } catch (error) { return Promise.reject(error); }
+    return call.then(function (response) {
       if (response.ok) return response.json();
       var failure = new Error(String(response.status));
       failure.reset = response.status === 409;
@@ -473,27 +501,45 @@ export const EXCEL_PROBE_SCRIPT = String.raw`/* Cinderdeck Excel add-in probe (d
     else if (!channelOn) soon(armed ? 250 : backoff);
     else if (armed) soon(2000);
   }
+  // JSON wire budgets are UTF-8 bytes. Count without allocating an encoded buffer.
+  function bytesOf(text) {
+    var bytes = 0;
+    for (var i = 0; i < text.length; i++) {
+      var c = text.charCodeAt(i);
+      if (c < 128) bytes++;
+      else if (c < 2048) bytes += 2;
+      else if (c >= 55296 && c <= 56319 && text.charCodeAt(i+1) >= 56320 && text.charCodeAt(i+1) <= 57343) { bytes += 4; i++; }
+      else bytes += 3;
+    }
+    return bytes;
+  }
   function takeBatch() {
     if (!armed || !queued) return [];
     var MAX_BATCH_BYTES = 400000;
-    var batch = [], bytes = 1024;
+    var batch = [], bytes = bytesOf(JSON.stringify(envelope([], dropped))) + 64;
     while (queued && batch.length < 500) {
       var next = ring[ringHead], encoded = "";
       try { encoded = JSON.stringify(next); } catch (e) { shift(); dropped++; continue; }
-      if (encoded.length > MAX_BATCH_BYTES) { shift(); dropped++; continue; }
-      if (batch.length && bytes + encoded.length + 1 > MAX_BATCH_BYTES) break;
+      var size = bytesOf(encoded);
+      if (bytes + size + 1 > MAX_BATCH_BYTES) {
+        if (batch.length) break;
+        shift(); dropped++; continue;
+      }
       batch.push(shift());
-      bytes += encoded.length + 1;
+      bytes += size + 1;
     }
     return batch;
   }
   function flush(done) {
-    if (inflight || !nativeFetch) { if (done) done(); return; }
+    if (inflight || !nativeFetch) { if (done) done(false, 0); return; }
     inflight = true;
     if (timer !== null) { clearTimeout(timer); timer = null; }
     var events = takeBatch(), reported = dropped;
-    var body = JSON.stringify(envelope(events, reported));
-    post(eventsEndpoint, body, body.length < 60000).then(function (reply) {
+    var message = envelope(events, reported), success = false;
+    if (queued) message.backlog = true;
+    var body = JSON.stringify(message);
+    post(eventsEndpoint, body, bytesOf(body) < 60000).then(function (reply) {
+      success = true;
       dropped = Math.max(0, dropped - reported);
       backoff = 1000;
       adopt(reply);
@@ -503,25 +549,33 @@ export const EXCEL_PROBE_SCRIPT = String.raw`/* Cinderdeck Excel add-in probe (d
       else { setArmed(false); backoff = Math.min(backoff * 2, 10000); }
     }).then(function () {
       inflight = false;
-      if (done) done();
+      if (done) done(success, events.length);
       var waiting = flushWaiters;
       flushWaiters = [];
-      for (var i = 0; i < waiting.length; i++) waiting[i]();
+      for (var i = 0; i < waiting.length; i++) waiting[i](success);
       schedule();
     });
   }
   // Resolves once everything queued at the call has been sent.
   function flushNow() {
-    return new Promise(function (resolve) {
-      var attempt = function () {
-        if (inflight) flushWaiters.push(attempt);
-        else flush(resolve);
+    return new Promise(function (resolve, reject) {
+      // Freeze the target count. New activity must not keep a flush alive forever.
+      var remaining = queued;
+      var attempt = function (ok) {
+        if (ok === false) return reject(problem("flush_failed", "Telemetry delivery failed."));
+        if (inflight) { flushWaiters.push(attempt); return; }
+        flush(function (sent, count) {
+          if (!sent || (!count && remaining > 0)) return reject(problem("flush_failed", "Telemetry delivery did not complete."));
+          remaining -= count;
+          if (remaining > 0) attempt();
+          else resolve();
+        });
       };
       attempt();
     });
   }
   function channel() {
-    if (channelBusy || !channelOn || !nativeFetch || reloadPending) return;
+    if (channelBusy || commandActive || !channelOn || !nativeFetch || reloadPending) return;
     channelBusy = true;
     var generation = ++channelGeneration, finished = false;
     var sending = results.splice(0, results.length);
@@ -586,22 +640,23 @@ export const EXCEL_PROBE_SCRIPT = String.raw`/* Cinderdeck Excel add-in probe (d
   function bounded(value) {
     var json;
     try { json = JSON.stringify(value); } catch (e) { throw problem("too_large", "The result could not be serialized."); }
-    if (json !== undefined && json.length > 200000) throw problem("too_large", "The result exceeded 200 KB. Narrow the request.");
+    if (json !== undefined && bytesOf(json) > 200000) throw problem("too_large", "The result exceeded 200 KB. Narrow the request.");
     return value;
   }
   function execute(command, next) {
     var started = now(), finished = false, id = String(command && command.id), name = String(command && command.name);
-    var limit = Math.max(100, Math.min(30000, Number(command && command.timeoutMs) || 5000));
+    // A token refresh can restart polling while a timed-out Promise still owns the page.
+    commandActive = true;
+    var owner = clientId;
     var finish = function (ok, value, error) {
       if (finished) return;
       finished = true;
-      clearTimeout(watchdog);
       var result = { id: id, ok: ok, ms: Math.round(now() - started) };
       if (ok) result.value = value; else result.error = error;
-      results.push(result);
+      commandActive = false;
+      if (owner === clientId) results.push(result);
       next();
     };
-    var watchdog = setTimeout(function () { finish(false, null, problem("timeout", "The add-in page did not finish " + name + " within " + Math.round(limit) + " ms.")); }, limit);
     if (!commandsAllowed) return finish(false, null, problem("commands_disabled", "This page is not served from localhost, so it ignores commands. Tag the probe script with data-cinderdeck-commands=\"allow\" to opt in."));
     var handler = Object.prototype.hasOwnProperty.call(handlers, name) ? handlers[name] : null;
     if (!handler) return finish(false, null, problem("unsupported", "This probe does not support the " + name + " command."));
@@ -670,11 +725,15 @@ export const EXCEL_PROBE_SCRIPT = String.raw`/* Cinderdeck Excel add-in probe (d
     if (sheet) data.sheetName = sheet.slice(0, 500);
     for (var f = 0; f < fields.length; f++) {
       var grid = range[RANGE_PROPERTIES[fields[f]]], convert = fields[f] === "values" ? cell : cellText;
-      if (!grid || typeof grid.length !== "number") continue;
+      if (!grid || typeof grid.length !== "number") { data.truncated = true; continue; }
       var rows = [];
       for (var r = 0; r < grid.length && r < 500; r++) {
         var row = [];
-        for (var c = 0; grid[r] && c < grid[r].length && c < 100; c++) row.push(convert(grid[r][c]));
+        for (var c = 0; grid[r] && c < grid[r].length && c < 100; c++) {
+          var value = grid[r][c];
+          if (typeof value === "string" && value.length > 1000) data.truncated = true;
+          row.push(convert(value));
+        }
         rows.push(row);
       }
       data[fields[f]] = rows;
@@ -684,8 +743,8 @@ export const EXCEL_PROBE_SCRIPT = String.raw`/* Cinderdeck Excel add-in probe (d
   // One Excel.run and two round trips: collections first, then what depends on them.
   function workbookSnapshot(args) {
     requireExcel();
-    var previewRows = clampInt(args.previewRows, 1, 50, 20), previewColumns = clampInt(args.previewColumns, 1, 26, 12);
-    var attempt = function (withSelection) {
+    var previewRows = clampInt(args.previewRows, 1, 500, 20), previewColumns = clampInt(args.previewColumns, 1, 100, 12);
+    var attempt = function (withSelection, withNames) {
       return internalExcelRun(function (context) {
         var workbook = context.workbook, has13 = supported("1.3"), has14 = supported("1.4"), has17 = supported("1.7");
         if (has17) workbook.load("name");
@@ -697,13 +756,30 @@ export const EXCEL_PROBE_SCRIPT = String.raw`/* Cinderdeck Excel add-in probe (d
         active.load("name");
         var tables = workbook.tables;
         tables.load(has13 ? "items/name,items/id,items/showHeaders,items/showTotals" : "items/name,items/id");
-        var names = has14 ? workbook.names : null;
+        var names = has14 && withNames ? workbook.names : null;
         if (names) names.load(has17 ? "items/name,items/type,items/value,items/formula,items/scope" : "items/name,items/type,items/value,items/scope");
         var selection = withSelection ? workbook.getSelectedRange() : null;
         if (selection) selection.load("address,rowCount,columnCount");
         return context.sync().then(function () {
           var sheetItems = sheets.items.slice(0, 100), tableItems = tables.items.slice(0, 100), nameItems = names ? names.items.slice(0, 200) : [];
+          var warnings = [], localNames = [];
+          if (!names) warnings.push(has14 ? "Defined names could not be loaded." : "Defined names require ExcelApi 1.4.");
+          if (!withSelection) warnings.push("The selection could not be read as a range.");
+          if (sheets.items.length > sheetItems.length) {
+            warnings.push("Showing 100 of " + sheets.items.length + " sheets, including the active sheet.");
+            if (!sheetItems.some(function (sheet) { return sheet.name === active.name; })) {
+              for (var index = 100; index < sheets.items.length; index++) {
+                if (sheets.items[index].name === active.name) { sheetItems[99] = sheets.items[index]; break; }
+              }
+            }
+          }
+          if (tables.items.length > tableItems.length) warnings.push("Showing 100 of " + tables.items.length + " tables.");
           var used = sheetItems.map(function (sheet) {
+            if (names && sheet.names && typeof sheet.names.load === "function") {
+              var local = sheet.names;
+              local.load(has17 ? "items/name,items/type,items/value,items/formula" : "items/name,items/type,items/value");
+              localNames.push({ sheet: sheet, names: local });
+            }
             var range = has14 ? sheet.getUsedRangeOrNullObject(true) : sheet.getUsedRange(true);
             range.load("address,rowCount,columnCount");
             return range;
@@ -723,11 +799,22 @@ export const EXCEL_PROBE_SCRIPT = String.raw`/* Cinderdeck Excel add-in probe (d
           });
           var preview = null;
           if (selection) {
-            var rows = Math.min(selection.rowCount, previewRows), columns = Math.min(selection.columnCount, previewColumns);
+            var columns = Math.min(selection.columnCount, previewColumns);
+            var rows = Math.min(selection.rowCount, previewRows, Math.max(1, Math.floor(5000 / Math.max(1, columns))));
             preview = rows < selection.rowCount || columns < selection.columnCount ? selection.getCell(0, 0).getResizedRange(rows - 1, columns - 1) : selection;
             preview.load("address,rowCount,columnCount,values,formulas");
           }
           return context.sync().then(function () {
+            var nameCount = names ? names.items.length : 0, workbookCount = nameItems.length;
+            localNames.forEach(function (local) {
+              nameCount += local.names.items.length;
+              for (var i = 0; i < local.names.items.length && nameItems.length < 200; i++) {
+                nameItems.push(local.names.items[i]);
+                nameSheets.push(local.sheet);
+              }
+            });
+            if (nameCount > nameItems.length) warnings.push("Showing 200 of " + nameCount + " defined names on the inspected sheets and workbook.");
+            if (tableParts.some(function (part) { return part.columns.items.length > 64; })) warnings.push("Table columns are limited to the first 64.");
             var result = {
               workbookName: has17 ? short(workbook.name) : documentName(),
               host: officeContext("host") || "Excel",
@@ -752,28 +839,50 @@ export const EXCEL_PROBE_SCRIPT = String.raw`/* Cinderdeck Excel add-in probe (d
                 };
               }),
               namedItems: nameItems.map(function (item, index) {
-                var entry = { name: short(item.name), type: short(item.type, 100), scope: short(item.scope, 100) };
+                var entry = { name: short(item.name), type: short(item.type, 100), scope: index >= workbookCount ? "Worksheet" : short(item.scope, 100) };
                 if (has17 && item.formula !== undefined && item.formula !== null) entry.formula = short(typeof item.formula === "string" ? item.formula : describe(item.formula), 4000);
                 if (item.value !== undefined && item.value !== null) entry.value = short(typeof item.value === "string" ? item.value : describe(item.value), 4000);
+                if ((typeof item.value === "string" && item.value.length > 4000) || (has17 && typeof item.formula === "string" && item.formula.length > 4000)) {
+                  if (warnings.indexOf("Long defined names were clipped.") < 0) warnings.push("Long defined names were clipped.");
+                }
                 var sheet = nameSheets[index];
-                if (sheet && sheet.isNullObject !== true) entry.sheetName = short(sheet.name);
+                if (sheet && (index >= workbookCount || sheet.isNullObject !== true)) entry.sheetName = short(sheet.name);
                 return entry;
               }),
               capturedAt: now()
             };
-            // Keep the shape and drop the bulkiest parts until it fits.
-            if (JSON.stringify(result).length > 200000 && result.selection) { delete result.selection.values; delete result.selection.formulas; result.selection.truncated = true; }
-            if (JSON.stringify(result).length > 200000) result.namedItems = result.namedItems.slice(0, 40);
-            if (JSON.stringify(result).length > 200000) result.tables = result.tables.map(function (table) { table.columns = table.columns.slice(0, 8); return table; });
+            // Leave room in the byte budget for omission notices.
+            var large = function () { return bytesOf(JSON.stringify(result)) > 195000; };
+            if (large() && result.selection) {
+              delete result.selection.values;
+              delete result.selection.formulas;
+              result.selection.truncated = true;
+              warnings.push("Selection values and formulas omitted to fit the response.");
+            }
+            if (large() && result.namedItems.length) {
+              do { result.namedItems.length = Math.floor(result.namedItems.length / 2); } while (result.namedItems.length && large());
+              warnings.push("Response size limited defined names to " + result.namedItems.length + " of " + nameCount + ".");
+            }
+            if (large()) {
+              result.tables.forEach(function (table) { table.columns = table.columns.slice(0, 8); });
+              warnings.push("Response size limited table columns to eight.");
+            }
+            if (warnings.length) { result.truncated = true; result.warnings = warnings; }
             return result;
           });
         });
       });
     };
     // A chart or shape selection has no range; the rest of the snapshot is still useful.
-    return attempt(true).then(null, function (error) {
+    return attempt(true, true).then(null, function (error) {
       if (error && error.probe === true) throw error;
-      return attempt(false).then(null, function () { throw error; });
+      // A failed Office batch invalidates its proxies. Retry in fresh contexts,
+      // independently omitting selection and optional defined names.
+      return attempt(false, true).then(null, function () {
+        return attempt(true, false).then(null, function () {
+          return attempt(false, false).then(null, function () { throw error; });
+        });
+      });
     });
   }
   function readRange(args) {
@@ -800,7 +909,7 @@ export const EXCEL_PROBE_SCRIPT = String.raw`/* Cinderdeck Excel add-in probe (d
         return context.sync().then(function () {
           var data = rangeData(clipped, fields, totalRows, totalColumns);
           var droppable = ["text", "valueTypes", "numberFormats", "formulas"];
-          for (var d = 0; d < droppable.length && JSON.stringify(data).length > 195000; d++) {
+          for (var d = 0; d < droppable.length && bytesOf(JSON.stringify(data)) > 195000; d++) {
             if (data[droppable[d]]) { delete data[droppable[d]]; data.truncated = true; }
           }
           return data;
@@ -890,7 +999,7 @@ export const EXCEL_PROBE_SCRIPT = String.raw`/* Cinderdeck Excel add-in probe (d
       if (budget <= 0) return "[truncated]";
       if (value === null || type === "boolean") { budget -= 5; return value; }
       if (type === "number") { budget -= 10; return isFinite(value) ? value : String(value); }
-      if (type === "string") { var text = value.length > 4000 ? value.slice(0, 4000) + "..." : value; budget -= text.length + 2; return text; }
+      if (type === "string") { var text = scrub(value, 4000) + (value.length > 4000 ? "..." : ""); budget -= text.length + 2; return text; }
       if (type === "undefined") return "[undefined]";
       if (type === "function") return "[Function" + (value.name ? " " + value.name : "") + "]";
       if (type !== "object") return String(value).slice(0, 200);
@@ -920,9 +1029,10 @@ export const EXCEL_PROBE_SCRIPT = String.raw`/* Cinderdeck Excel add-in probe (d
           return out;
         }
         var keys = Object.keys(value);
-        out = {};
+        out = Object.create(null);
         for (i = 0; i < keys.length && i < 200; i++) {
           var item;
+          if (secretKey.test(keys[i])) { out[keys[i]] = "[redacted]"; continue; }
           try { item = value[keys[i]]; } catch (e) { item = "[unreadable]"; }
           if (item === undefined) continue;
           budget -= keys[i].length + 3;
@@ -985,13 +1095,14 @@ export const EXCEL_PROBE_SCRIPT = String.raw`/* Cinderdeck Excel add-in probe (d
     domSummary: domSummary,
     reload: function (args) {
       if (pendingSyncs > 0 && args.force !== true) throw problem("busy", pendingSyncs + " Office sync" + (pendingSyncs === 1 ? " is" : "s are") + " still running. Retry when finished, or pass force to reload anyway.");
+      if (activeRuns > 0 && args.force !== true) throw problem("busy", "Office work is still running. Wait for it to finish or pass force to reload anyway.");
       reloadPending = true;
       return { reloading: true };
     },
     eval: evaluate
   };
 
-  if (typeof g.addEventListener === "function") g.addEventListener("pagehide", function () { if (armed) { inflight = false; flush(); } });
+  if (typeof g.addEventListener === "function") g.addEventListener("pagehide", function () { if (armed) flush(); });
   if (doc && typeof doc.addEventListener === "function") doc.addEventListener("visibilitychange", function () { soon(0); });
   push({ k: "probe", t: now(), x: "Probe loaded " + Math.round(loadedAfter || 0) + " ms after navigation start" });
   api = {

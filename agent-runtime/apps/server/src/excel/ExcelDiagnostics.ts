@@ -1,10 +1,6 @@
 // Office.js usage review over probe events: round trips that batching would remove, slow
 // or failed syncs, and how well the add-in batches overall. Pure; callers choose the events.
-import type {
-  ProbeDiagnostics,
-  ProbeEvent,
-  ProbeFinding,
-} from "@t3tools/contracts/excel";
+import type { ProbeDiagnostics, ProbeEvent, ProbeFinding } from "@t3tools/contracts/excel";
 import { duration } from "./ExcelProbeStore.ts";
 
 const LOOP_SITE_SYNCS = 5;
@@ -279,8 +275,8 @@ export function diagnose(events: ReadonlyArray<ProbeEvent>): ProbeDiagnostics {
     const flush = (series: ProbeEvent[]) => {
       if (series.length < UNBATCHED_RUNS) return;
       const ids = new Set(series.map((run) => run.run));
-      const inside = syncs.filter(
-        (sync) => sync.client === series[0]!.client && sync.run !== undefined && ids.has(sync.run),
+      const inside = [...ids].flatMap((id) =>
+        id === undefined ? [] : (byRun.get(`${series[0]!.client}\0${id}`) ?? []),
       );
       findings.add(`unbatched-runs\0${series[0]!.client}`, series, () => ({
         rule: "unbatched-runs",

@@ -1,14 +1,9 @@
-// @effect-diagnostics globalTimers:off
-// @effect-diagnostics globalTimersInEffect:off
-// @effect-diagnostics globalDate:off
-// @effect-diagnostics globalDateInEffect:off
-// @effect-diagnostics cryptoRandomUUID:off
-// @effect-diagnostics nodeBuiltinImport:off
-// @effect-diagnostics preferSchemaOverJson:off
+// oxlint-disable effecttsgo/global-timers, effecttsgo/global-timers-in-effect, effecttsgo/global-date, effecttsgo/node-builtin-import -- Native helper and CDP callbacks use Node timers and session identifiers outside the Effect runtime.
 // Unified Excel & external window debug service: Mac ScreenCaptureKit + loopback CDP,
 // ProbeHub telemetry with 120ms batched streams, PubSub session streams, and benchmark runner.
 import * as NodeCrypto from "node:crypto";
 import * as NodePath from "node:path";
+import * as NodeTimersPromises from "node:timers/promises";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -280,7 +275,7 @@ function parsePermissions(raw: unknown): MacPermissionsStatus {
 type Run = {
   readonly actor: string;
   readonly sessionId: string;
-  cancelled: boolean;
+  readonly controller: AbortController;
   report: BenchmarkReport;
   done: Promise<void>;
 };
@@ -314,10 +309,12 @@ const make = Effect.gen(function* () {
   const hub = new ProbeHub(options.probePort);
   const store = new BenchmarkStore(options.reportsDirectory);
   const runs = new Map<string, Run>();
-  // Sessions whose benchmark is being set up: a second start must not slip in meanwhile.
-  const startingBenchmarks = new Set<string>();
+  let closing = false;
+  // Hold input ownership from before setup through native teardown.
+  const benchmarkSessions = new Set<string>();
   const sessions = new Map<string, Session>();
   const reservations = new Map<string, string>();
+  const attaching = new Set<Session>();
   const sessionChanges = yield* PubSub.unbounded<string>();
   const runPromise = Effect.runPromiseWith(yield* Effect.context<never>());
 
@@ -496,12 +493,20 @@ const make = Effect.gen(function* () {
   sweep.unref();
 
   yield* Effect.addFinalizer(() =>
-    Effect.promise(async () => {
+    Effect.gen(function* () {
+      closing = true;
       clearInterval(sweep);
-      for (const run of runs.values()) run.cancelled = true;
-      await Promise.all([...runs.values()].map((run) => run.done));
+      for (const run of runs.values()) run.controller.abort();
+      yield* Effect.forEach([...runs.values()], (run) => Effect.promise(() => run.done), {
+        concurrency: 4,
+        discard: true,
+      });
       hub.close();
-      await Promise.all([...sessions.values()].map(closeSession));
+      yield* Effect.forEach(
+        [...attaching, ...sessions.values()],
+        (session) => Effect.promise(() => closeSession(session)),
+        { concurrency: 4, discard: true },
+      );
       sessions.clear();
     }),
   );
@@ -563,6 +568,7 @@ const make = Effect.gen(function* () {
         let session: Session | undefined;
         try {
           const target = (await transport.discover(endpoint)).find((t) => t.id === input.targetId);
+          if (closing) throw externalDebugFailure("disconnected");
           if (!target) throw externalDebugFailure("target_missing");
           const { socketURL: _socket, ...publicTarget } = target;
           session = {
@@ -612,7 +618,12 @@ const make = Effect.gen(function* () {
               publishSessionsChanged(current.actor);
             },
           );
+          if (closing) {
+            peer.close();
+            throw externalDebugFailure("disconnected");
+          }
           session.peer = peer;
+          attaching.add(session);
           // Enable observation only; never navigate or disrupt Office sign-in state.
           if (target.type !== "mac-window") {
             await peer.call("Runtime.enable");
@@ -633,7 +644,8 @@ const make = Effect.gen(function* () {
               );
             }
           }
-          if (session.view.state !== "connected") throw externalDebugFailure("disconnected");
+          if (closing || session.view.state !== "connected")
+            throw externalDebugFailure("disconnected");
           add(
             session,
             "connection",
@@ -648,6 +660,7 @@ const make = Effect.gen(function* () {
           if (session) await closeSession(session);
           throw cause;
         } finally {
+          if (session) attaching.delete(session);
           reservations.delete(key);
         }
       });
@@ -887,7 +900,10 @@ const make = Effect.gen(function* () {
       if (input.action === "pauseCapture" || input.action === "resumeCapture") {
         const paused = input.action === "pauseCapture";
         session.view = { ...session.view, capturePaused: paused };
-        if (!paused) session.frameAt = 0;
+        if (!paused) {
+          session.frameAt = 0;
+          wake(session);
+        }
         publishSessionsChanged(session.actor);
       }
       if (!observing) {
@@ -918,9 +934,7 @@ const make = Effect.gen(function* () {
         if (isWindow(session)) {
           // A running benchmark owns this window's input; observation stays available.
           if (
-            [...runs.values()].some(
-              (run) => run.sessionId === session.view.sessionId && run.report.state === "running",
-            ) &&
+            benchmarkSessions.has(session.view.sessionId) &&
             !OBSERVING_NATIVE_ACTIONS.has(input.action)
           ) {
             throw externalDebugFailure("busy", "A benchmark is currently driving this window.");
@@ -1127,10 +1141,17 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const visibleReports = async (actor: string) =>
-    (await store.list()).filter((report) =>
-      [...runs.values()].every((run) => run.report.id !== report.id || run.actor === actor),
-    );
+  const waitForRun = async (run: Run, waitMs: number) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, waitMs);
+    });
+    try {
+      await Promise.race([run.done, deadline]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
 
   const filterSamples = (report: BenchmarkReport | null, includeSamples: boolean | undefined) =>
     report && !includeSamples ? { ...report, samples: [] } : report;
@@ -1142,9 +1163,9 @@ const make = Effect.gen(function* () {
     steps: NonNullable<BenchmarkRequest["steps"]>,
   ): Promise<BenchmarkResult> => {
     const baseline = input.baselineId
-      ? await store.get(input.baselineId)
+      ? await store.get(input.baselineId, actor)
       : input.baselineTag
-        ? await store.tagged(input.baselineTag)
+        ? await store.tagged(input.baselineTag, actor)
         : null;
     if (input.baselineId && !baseline) {
       throw externalDebugFailure("invalid_command", `Baseline ${input.baselineId} not found.`);
@@ -1162,193 +1183,209 @@ const make = Effect.gen(function* () {
           "The probe listener is unavailable; Office.js and network metrics are missing.",
       );
     });
-    const wasArmed = hub.isArmed(actor);
-    hub.arm(actor);
-    // Give an installed probe a moment to switch from idle polling to streaming.
-    if (!(await hub.waitForClient(3000))) {
-      warnings.push(
-        "No add-in probe is connected, so Office.js, network, mark/measure and console metrics are missing. Use cinderdeck_excel_probe setup to install the development hook, then reload the add-in.",
-      );
-    }
-
-    let paint = true;
-    let processes = 0;
+    const requireSession = () => {
+      if (closing || !sessions.has(session.view.sessionId) || session.view.state !== "connected")
+        throw externalDebugFailure("disconnected");
+    };
+    requireSession();
+    const release = hub.retain(actor);
+    let registered = false;
     try {
-      const enabled = await peerFor(session).call("Native.benchmark", { enabled: true });
-      processes = Math.max(0, Math.round(number(enabled.processes)));
-      if (enabled.grouped === false) {
+      // Give an installed probe a moment to switch from idle polling to streaming.
+      if (!(await hub.waitForClient(3000))) {
         warnings.push(
-          "CPU and memory cover only the app process; its WebKit processes could not be grouped.",
+          "No add-in probe is connected, so Office.js, network, mark/measure and console metrics are missing. Use cinderdeck_excel_probe setup to install the development hook, then reload the add-in.",
         );
       }
-    } catch {
-      paint = false;
-      warnings.push(
-        "Repaint timing and CPU/memory sampling are unavailable for this window; durations use add-in activity only.",
-      );
-    }
 
-    const plan = {
-      iterations: input.iterations ?? 5,
-      warmup: input.warmup ?? 1,
-      setup: input.setup ?? [],
-      steps,
-      region: input.region ?? null,
-      settleMs: input.settleMs ?? 600,
-      timeoutMs: input.timeoutMs ?? 20_000,
-      paint,
-    };
-    const id = `bench-${NodeCrypto.randomUUID()}`;
-    const report: BenchmarkReport = {
-      id,
-      name: input.name?.trim() || `${session.view.target.app || "Excel"} benchmark`,
-      state: "running",
-      createdAt: Date.now(),
-      finishedAt: null,
-      progress: { iteration: 0, iterations: plan.warmup + plan.iterations, step: "" },
-      target: { app: session.view.target.app ?? "", title: session.view.target.title },
-      clients: hub.connectedClients().filter((client) => client.connected).length,
-      iterations: plan.iterations,
-      warmup: plan.warmup,
-      region: plan.region,
-      paintMeasured: paint,
-      processesMeasured: processes,
-      steps: [],
-      samples: [],
-      warnings,
-      error: null,
-      comparison: null,
-      spec: {
-        setup: [...plan.setup],
-        steps: [...plan.steps],
-        settleMs: plan.settleMs,
-        timeoutMs: plan.timeoutMs,
-      },
-      ...(input.tag?.trim() ? { tags: [input.tag.trim()] } : {}),
-    };
-    const run: Run = {
-      actor,
-      sessionId: session.view.sessionId,
-      cancelled: false,
-      report,
-      done: Promise.resolve(),
-    };
-
-    const deps: BenchmarkDeps = {
-      now: () => Date.now(),
-      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-      act: async (step) => {
-        const {
-          label: _label,
-          waitMs: _wait,
-          until: _until,
-          settleMs: _settle,
-          timeoutMs: _timeout,
-          action,
-          ...fields
-        } = step;
-        session.touched = Date.now();
-        if (action === "wait") return Date.now();
-        const result = await executeNative(session, {
-          sessionId: session.view.sessionId,
-          action,
-          ...fields,
-        });
-        return number(result.at) || Date.now();
-      },
-      timeline: async (since) => {
-        const value = await peerFor(session).call("Native.timeline", { since });
-        return {
-          changes: array(value.changes).map((raw) => {
-            const change = record(raw);
-            return {
-              t: number(change.t),
-              area: number(change.area),
-              rects: array(change.rects).map((rect) => array(rect).map(number)),
-            };
-          }),
-          samples: array(value.samples).map((raw) => {
-            const sample = record(raw);
-            return {
-              t: number(sample.t),
-              cpu: number(sample.cpu),
-              memory: number(sample.memory),
-              processes: Math.max(0, Math.round(number(sample.processes))),
-            };
-          }),
-        };
-      },
-      metrics: async () => {
-        try {
-          const raw = await peerFor(session).call("Native.metrics");
-          const m = parseMetrics(raw);
-          return {
-            t: m.sampledAt,
-            cpu: m.cpuPercent,
-            memory: m.memoryMb,
-            processes: m.processCount,
-          };
-        } catch {
-          return null;
+      requireSession();
+      let paint = true;
+      let processes = 0;
+      try {
+        const enabled = await peerFor(session).call("Native.benchmark", { enabled: true });
+        processes = Math.max(0, Math.round(number(enabled.processes)));
+        if (enabled.grouped === false) {
+          warnings.push(
+            "CPU and memory cover only the app process; its WebKit processes could not be grouped.",
+          );
         }
-      },
-      probeEvents: (from, to) => hub.events(actor, from, to),
-      probeActivity: () => hub.activity(),
-      probeClients: () => hub.connectedClients(),
-      waitForActivity: (timeoutMs) => hub.waitForIngest(timeoutMs),
-      flush: () => hub.flush(1000),
-      cancelled: () => run.cancelled || session.view.state !== "connected",
-      progress: (iteration, step) => {
-        run.report = {
-          ...run.report,
-          progress: { ...run.report.progress, iteration, step },
-        };
-      },
-    };
+      } catch {
+        paint = false;
+        warnings.push(
+          "Repaint timing and CPU/memory sampling are unavailable for this window; durations use add-in activity only.",
+        );
+      }
 
-    runs.set(id, run);
-    startingBenchmarks.delete(session.view.sessionId);
-    store.put(report);
-    add(
-      session,
-      "action",
-      `benchmark started (${plan.iterations} iterations, ${plan.steps.length} steps)`,
-    );
-    run.done = runBenchmark(deps, plan, report, (next) => {
-      run.report = next;
-    })
-      .then(async (finished) => {
-        run.report = baseline
-          ? { ...finished, comparison: compareReports(finished.steps, baseline) }
-          : finished;
-        await store.save(run.report).catch(() => {
+      requireSession();
+      const plan = {
+        iterations: input.iterations ?? 5,
+        warmup: input.warmup ?? 1,
+        setup: input.setup ?? [],
+        steps,
+        region: input.region ?? null,
+        settleMs: input.settleMs ?? 600,
+        timeoutMs: input.timeoutMs ?? 20_000,
+        paint,
+      };
+      const id = `bench-${NodeCrypto.randomUUID()}`;
+      const report: BenchmarkReport = {
+        id,
+        name: input.name?.trim() || `${session.view.target.app || "Excel"} benchmark`,
+        state: "running",
+        createdAt: Date.now(),
+        finishedAt: null,
+        progress: { iteration: 0, iterations: plan.warmup + plan.iterations, step: "" },
+        target: { app: session.view.target.app ?? "", title: session.view.target.title },
+        clients: hub.connectedClients().filter((client) => client.connected).length,
+        iterations: plan.iterations,
+        warmup: plan.warmup,
+        region: plan.region,
+        paintMeasured: paint,
+        processesMeasured: processes,
+        steps: [],
+        samples: [],
+        warnings,
+        error: null,
+        comparison: null,
+        spec: {
+          setup: [...plan.setup],
+          steps: [...plan.steps],
+          settleMs: plan.settleMs,
+          timeoutMs: plan.timeoutMs,
+        },
+        ...(input.tag?.trim() ? { tags: [input.tag.trim()] } : {}),
+      };
+      const run: Run = {
+        actor,
+        sessionId: session.view.sessionId,
+        controller: new AbortController(),
+        report,
+        done: Promise.resolve(),
+      };
+
+      const deps: BenchmarkDeps = {
+        now: () => Date.now(),
+        sleep: (ms) =>
+          NodeTimersPromises.setTimeout(ms, undefined, { signal: run.controller.signal }),
+        act: async (step) => {
+          const {
+            label: _label,
+            waitMs: _wait,
+            until: _until,
+            settleMs: _settle,
+            timeoutMs: _timeout,
+            action,
+            ...fields
+          } = step;
+          session.touched = Date.now();
+          if (action === "wait") return Date.now();
+          const result = await executeNative(session, {
+            sessionId: session.view.sessionId,
+            action,
+            ...fields,
+          });
+          return number(result.at) || Date.now();
+        },
+        timeline: async (since) => {
+          const value = await peerFor(session).call("Native.timeline", { since });
+          return {
+            changes: array(value.changes).map((raw) => {
+              const change = record(raw);
+              return {
+                t: number(change.t),
+                area: number(change.area),
+                rects: array(change.rects).map((rect) => array(rect).map(number)),
+              };
+            }),
+            samples: array(value.samples).map((raw) => {
+              const sample = record(raw);
+              return {
+                t: number(sample.t),
+                cpu: number(sample.cpu),
+                memory: number(sample.memory),
+                processes: Math.max(0, Math.round(number(sample.processes))),
+              };
+            }),
+          };
+        },
+        metrics: async () => {
+          try {
+            const raw = await peerFor(session).call("Native.metrics");
+            const m = parseMetrics(raw);
+            return {
+              t: m.sampledAt,
+              cpu: m.cpuPercent,
+              memory: m.memoryMb,
+              processes: m.processCount,
+            };
+          } catch {
+            return null;
+          }
+        },
+        probeEvents: (from, to) => hub.events(actor, from, to),
+        probeActivity: () => hub.activity(),
+        probeClients: () => hub.connectedClients(),
+        waitForActivity: (timeoutMs) => hub.waitForIngest(timeoutMs),
+        flush: () => hub.flush(1000),
+        cancelled: () =>
+          run.controller.signal.aborted || closing || session.view.state !== "connected",
+        progress: (iteration, step) => {
           run.report = {
             ...run.report,
-            warnings: [
-              ...run.report.warnings,
-              "The report could not be saved for later comparison.",
-            ],
+            progress: { ...run.report.progress, iteration, step },
           };
-        });
-        add(session, "action", `benchmark ${run.report.state}`);
+        },
+      };
+
+      runs.set(id, run);
+      store.put(report, actor);
+      add(
+        session,
+        "action",
+        `benchmark started (${plan.iterations} iterations, ${plan.steps.length} steps)`,
+      );
+      run.done = runBenchmark(deps, plan, report, (next) => {
+        run.report = next;
       })
-      .finally(async () => {
-        if (!wasArmed) hub.disarm(actor);
-        if (session.view.state === "connected") {
-          await session.peer?.call("Native.benchmark", { enabled: false }).catch(() => undefined);
-        }
-      });
-    if (input.waitMs) {
-      await Promise.race([run.done, new Promise((resolve) => setTimeout(resolve, input.waitMs))]);
+        .then(async (finished) => {
+          run.report = baseline
+            ? { ...finished, comparison: compareReports(finished.steps, baseline) }
+            : finished;
+          await store.save(run.report, actor).catch(() => {
+            run.report = {
+              ...run.report,
+              warnings: [
+                ...run.report.warnings,
+                "The report could not be saved for later comparison.",
+              ],
+            };
+            store.put(run.report, actor);
+          });
+          add(session, "action", `benchmark ${run.report.state}`);
+        })
+        .finally(async () => {
+          release();
+          if (session.view.state === "connected") {
+            await session.peer?.call("Native.benchmark", { enabled: false }).catch(() => undefined);
+          }
+          benchmarkSessions.delete(session.view.sessionId);
+          runs.delete(id);
+        });
+      registered = true;
+      if (input.waitMs) {
+        await waitForRun(run, input.waitMs);
+      }
+      return { report: filterSamples(run.report, input.includeSamples), reports: [] };
+    } finally {
+      if (!registered) release();
     }
-    return { report: filterSamples(run.report, input.includeSamples), reports: [] };
   };
 
   const benchmark: ExternalDebug["Service"]["benchmark"] = Effect.fn("ExternalDebug.benchmark")(
     function* (actor, input) {
       return yield* attempt(async () => {
         if (input.action === "list") {
-          return { report: null, reports: (await visibleReports(actor)).map(listing) };
+          return { report: null, reports: (await store.list(actor)).map(listing) };
         }
         if (input.action === "delete") {
           if (!input.runId) {
@@ -1358,15 +1395,14 @@ const make = Effect.gen(function* () {
           if (activeRun && activeRun.actor !== actor) {
             throw externalDebugFailure("session_missing");
           }
-          if (activeRun && activeRun.report.state === "running") {
-            activeRun.cancelled = true;
+          if (activeRun) {
+            activeRun.controller.abort();
             await activeRun.done;
           }
-          if ((await store.delete(input.runId)) === "running") {
+          if ((await store.delete(input.runId, actor)) === "running") {
             throw externalDebugFailure("busy", "The benchmark is still running.");
           }
-          runs.delete(input.runId);
-          return { report: null, reports: (await visibleReports(actor)).map(listing) };
+          return { report: null, reports: (await store.list(actor)).map(listing) };
         }
         if (input.action !== "start") {
           if (!input.runId) throw externalDebugFailure("invalid_command", "runId is required.");
@@ -1377,13 +1413,14 @@ const make = Effect.gen(function* () {
             if (run?.report.state === "running") {
               throw externalDebugFailure("busy", "The benchmark is still running.");
             }
-            const tagged = await store.tag(input.runId, input.tag ?? "");
+            if (run) await run.done;
+            const tagged = await store.tag(input.runId, input.tag ?? "", actor);
             if (!tagged) throw externalDebugFailure("session_missing");
             if (run) run.report = tagged;
             return { report: filterSamples(tagged, input.includeSamples), reports: [] };
           }
           if (input.action === "export") {
-            const report = run?.report ?? (await store.get(input.runId));
+            const report = run?.report ?? (await store.get(input.runId, actor));
             if (!report) throw externalDebugFailure("session_missing");
             return {
               report: filterSamples(report, false),
@@ -1391,14 +1428,11 @@ const make = Effect.gen(function* () {
               exported: exportReport(report, input.format ?? "json"),
             };
           }
-          if (run && input.action === "cancel") run.cancelled = true;
+          if (run && input.action === "cancel") run.controller.abort();
           if (run && input.waitMs) {
-            await Promise.race([
-              run.done,
-              new Promise((resolve) => setTimeout(resolve, input.waitMs)),
-            ]);
+            await waitForRun(run, input.waitMs);
           }
-          const report = run?.report ?? (await store.get(input.runId));
+          const report = run?.report ?? (await store.get(input.runId, actor));
           if (!report) throw externalDebugFailure("session_missing");
           return { report: filterSamples(report, input.includeSamples), reports: [] };
         }
@@ -1414,20 +1448,16 @@ const make = Effect.gen(function* () {
             "Benchmarks require a mac-window session for paint & input measurement.",
           );
         }
-        if (
-          startingBenchmarks.has(session.view.sessionId) ||
-          [...runs.values()].some(
-            (run) => run.sessionId === session.view.sessionId && run.report.state === "running",
-          )
-        ) {
+        if (benchmarkSessions.has(session.view.sessionId)) {
           throw externalDebugFailure("busy", "A benchmark is already running on this session.");
         }
         // Claimed before the first await, so two starts cannot both pass the check above.
-        startingBenchmarks.add(session.view.sessionId);
+        benchmarkSessions.add(session.view.sessionId);
         try {
           return await startBenchmark(actor, session, input, input.steps);
-        } finally {
-          startingBenchmarks.delete(session.view.sessionId);
+        } catch (error) {
+          benchmarkSessions.delete(session.view.sessionId);
+          throw error;
         }
       });
     },
@@ -1533,7 +1563,7 @@ const make = Effect.gen(function* () {
         if (session.actor !== actor) throw externalDebugFailure("session_missing");
         for (const run of runs.values()) {
           if (run.sessionId === input.sessionId) {
-            run.cancelled = true;
+            run.controller.abort();
             await run.done;
           }
         }

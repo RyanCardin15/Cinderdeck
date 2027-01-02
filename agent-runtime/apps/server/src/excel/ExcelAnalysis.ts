@@ -7,6 +7,7 @@ import {
   MAX_COLUMNS,
   MAX_ROWS,
   quoteSheet,
+  shiftFormula,
   tokenizeFormula,
   type FormulaReference,
   type FormulaToken,
@@ -43,6 +44,8 @@ export type Issue = {
   // How many cells share this issue, and where it spreads when it is an error.
   readonly count: number;
   readonly affected?: number;
+  // The first few cells it spreads to.
+  readonly reaches?: ReadonlyArray<string>;
 };
 export type FormulaGroup = {
   readonly sheet: string;
@@ -58,6 +61,8 @@ export type TraceNode = {
   readonly formula?: string;
   readonly value?: CellValue;
   readonly via?: string;
+  // Numbers typed among the formulas of a range.
+  readonly typed?: string;
 };
 
 type Area = {
@@ -114,6 +119,20 @@ const contains = (area: Area, sheet: number, row: number, column: number) =>
   column >= area.column1 &&
   column <= area.column2;
 
+const LOCAL_NAMES = /(?:^|\.)(?:LET|LAMBDA)$/i;
+const intersection = (a: Area, b: Area): Area[] => {
+  const area = {
+    sheet: a.sheet,
+    row1: Math.max(a.row1, b.row1),
+    row2: Math.min(a.row2, b.row2),
+    column1: Math.max(a.column1, b.column1),
+    column2: Math.min(a.column2, b.column2),
+  };
+  return a.sheet === b.sheet && area.row1 <= area.row2 && area.column1 <= area.column2
+    ? [area]
+    : [];
+};
+
 export class WorkbookModel {
   readonly sheets: ReadonlyArray<SheetGrid>;
   readonly formulas: ReadonlyArray<FormulaCell>;
@@ -140,13 +159,7 @@ export class WorkbookModel {
           const row = sheet.row + r;
           const column = sheet.column + c;
           const tokens = tokenizeFormula(formula);
-          const areas: Area[] = [];
-          for (const token of tokens) {
-            if (token.type === "reference")
-              areas.push(...this.resolve(token.reference, sheetNumber));
-            else if (token.type === "name")
-              areas.push(...(this.names.get(token.text.toLowerCase()) ?? []));
-          }
+          const areas = this.reads(tokens, sheetNumber);
           const cell: FormulaCell = {
             sheet: sheetNumber,
             row,
@@ -166,6 +179,41 @@ export class WorkbookModel {
       });
     });
     this.formulas = formulas;
+  }
+
+  // The areas a formula reads. A name bound by LET or LAMBDA hides a workbook name, and two
+  // areas with only a space between them mean the cells they share.
+  private reads(tokens: ReadonlyArray<FormulaToken>, home: number): Area[] {
+    const bound = new Set<string>();
+    if (tokens.some((token) => token.type === "function" && LOCAL_NAMES.test(token.text)))
+      tokens.forEach((token, i) => {
+        if (token.type !== "name") return;
+        const before = tokens.slice(0, i).findLast((item) => item.type !== "space")?.type;
+        const after = tokens.slice(i + 1).find((item) => item.type !== "space")?.type;
+        if ((before === "open" || before === "separator") && after === "separator")
+          bound.add(token.text.toLowerCase());
+      });
+    const areas: Area[] = [];
+    let previous: ReadonlyArray<Area> = [];
+    let previousAt = -9;
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i]!;
+      let found: ReadonlyArray<Area>;
+      if (token.type === "reference") found = this.resolve(token.reference, home);
+      else if (token.type === "name")
+        found = bound.has(token.text.toLowerCase())
+          ? []
+          : (this.names.get(token.text.toLowerCase()) ?? []);
+      else continue;
+      if (previousAt === i - 2 && tokens[i - 1]!.type === "space") {
+        areas.length -= previous.length;
+        found = previous.flatMap((a) => found.flatMap((b) => intersection(a, b)));
+      }
+      areas.push(...found);
+      previous = found;
+      previousAt = i;
+    }
+    return areas;
   }
 
   private resolve(reference: FormulaReference, home: number): Area[] {
@@ -272,96 +320,157 @@ export class WorkbookModel {
       }));
   }
 
-  // Where a reference to this cell or block leads, one level at a time.
+  // Where a reference to this cell or block leads. Each node follows the one it was found from.
   trace(
     sheetName: string,
     target: { row1: number; column1: number; row2: number; column2: number },
     direction: "precedents" | "dependents",
     options: { readonly depth: number; readonly limit: number },
-  ): { readonly nodes: TraceNode[]; readonly truncated: boolean } {
+  ): { readonly nodes: TraceNode[]; readonly truncated: boolean; readonly deeper: boolean } {
     const start = this.sheetIndex.get(sheetName.toLowerCase());
-    if (start === undefined) return { nodes: [], truncated: false };
-    const nodes: TraceNode[] = [];
+    if (start === undefined) return { nodes: [], truncated: false, deeper: false };
+    type Found = { readonly node: TraceNode | null; readonly area: Area; readonly next: Found[] };
+    const root: Found = { node: null, area: { sheet: start, ...target }, next: [] };
     const seen = new Set<string>();
-    let frontier: Area[] = [{ sheet: start, ...target }];
+    let frontier: Found[] = [root];
+    let count = 0;
     let truncated = false;
-    const add = (node: TraceNode, area: Area, next: Area[]) => {
-      const id = `${area.sheet}!${node.address}`;
-      if (seen.has(id)) return;
-      if (nodes.length >= options.limit) {
-        truncated = true;
-        return;
-      }
-      seen.add(id);
-      nodes.push(node);
-      next.push(area);
-    };
-    for (let depth = 1; depth <= options.depth && frontier.length && !truncated; depth++) {
-      const next: Area[] = [];
+    let deeper = false;
+    // The last round only finds out whether there is more.
+    for (let depth = 1; depth <= options.depth + 1 && frontier.length && !truncated; depth++) {
+      const next: Found[] = [];
+      const add = (from: Found, area: Area, node: () => TraceNode): void => {
+        const id = `${area.sheet}!${areaText(area)}`;
+        if (seen.has(id)) return;
+        if (depth > options.depth) {
+          deeper = true;
+          return;
+        }
+        if (count >= options.limit) {
+          truncated = true;
+          return;
+        }
+        seen.add(id);
+        count++;
+        const found: Found = { node: node(), area, next: [] };
+        from.next.push(found);
+        next.push(found);
+      };
       if (direction === "precedents") {
-        for (const area of frontier)
-          for (const cell of this.within(area)) {
-            for (const source of cell.areas) {
-              const single = source.row1 === source.row2 && source.column1 === source.column2;
-              const formula = single
-                ? this.index.get(key(source.sheet, source.row1, source.column1))?.formula
-                : undefined;
-              add(
-                {
-                  sheet: this.sheets[source.sheet]!.name,
-                  address: areaText(source),
-                  depth,
-                  via: this.label(cell),
-                  ...(formula === undefined ? {} : { formula }),
-                  ...(single
-                    ? { value: this.value(source.sheet, source.row1, source.column1) }
-                    : {}),
-                },
-                source,
-                next,
-              );
-              if (truncated) break;
-            }
-            if (truncated) break;
+        for (const from of frontier)
+          for (const cell of this.within(from.area)) {
+            for (const source of cell.areas)
+              add(from, source, () => this.sourceNode(source, depth, cell));
+            if (truncated || deeper) break;
           }
       } else {
         // One pass over every formula per level answers for the whole frontier.
         for (const cell of this.formulas) {
-          if (truncated) break;
-          const hit = cell.areas.find((area) =>
-            frontier.some(
-              (source) =>
-                area.sheet === source.sheet &&
-                area.row1 <= source.row2 &&
-                area.row2 >= source.row1 &&
-                area.column1 <= source.column2 &&
-                area.column2 >= source.column1,
-            ),
-          );
-          if (!hit) continue;
-          add(
-            {
+          if (truncated || deeper) break;
+          for (const from of frontier) {
+            const hit = cell.areas.find((area) => intersection(area, from.area).length);
+            if (!hit) continue;
+            const area = {
+              sheet: cell.sheet,
+              row1: cell.row,
+              row2: cell.row,
+              column1: cell.column,
+              column2: cell.column,
+            };
+            add(from, area, () => ({
               sheet: this.sheets[cell.sheet]!.name,
               address: cellAddress(cell.row, cell.column),
               depth,
               formula: cell.formula,
               value: this.value(cell.sheet, cell.row, cell.column),
               via: `${quoteSheet(this.sheets[hit.sheet]!.name)}!${areaText(hit)}`,
-            },
-            {
-              sheet: cell.sheet,
-              row1: cell.row,
-              row2: cell.row,
-              column1: cell.column,
-              column2: cell.column,
-            },
-            next,
-          );
+            }));
+            break;
+          }
         }
       }
       frontier = next;
     }
-    return { nodes, truncated };
+    const nodes: TraceNode[] = [];
+    const stack = [...root.next].reverse();
+    for (let found = stack.pop(); found; found = stack.pop()) {
+      nodes.push(found.node!);
+      for (let i = found.next.length - 1; i >= 0; i--) stack.push(found.next[i]!);
+    }
+    return { nodes, truncated, deeper: deeper && !truncated };
+  }
+
+  private sourceNode(source: Area, depth: number, reader: FormulaCell): TraceNode {
+    const node = {
+      sheet: this.sheets[source.sheet]!.name,
+      address: areaText(source),
+      depth,
+      via: this.label(reader),
+    };
+    if (source.row1 === source.row2 && source.column1 === source.column2) {
+      const formula = this.index.get(key(source.sheet, source.row1, source.column1))?.formula;
+      return {
+        ...node,
+        ...(formula === undefined ? {} : { formula }),
+        value: this.value(source.sheet, source.row1, source.column1),
+      };
+    }
+    // A few numbers among formulas are often what went wrong, and lead nowhere themselves.
+    const grid = this.sheets[source.sheet]!;
+    const typed: string[] = [];
+    let numbers = 0;
+    let formulas = 0;
+    const lastRow = Math.min(source.row2, grid.row + grid.formulas.length - 1);
+    const lastColumn = Math.min(source.column2, grid.column + (grid.formulas[0]?.length ?? 0) - 1);
+    for (let row = Math.max(source.row1, grid.row); row <= lastRow; row++)
+      for (let column = Math.max(source.column1, grid.column); column <= lastColumn; column++) {
+        const content = grid.formulas[row - grid.row]![column - grid.column];
+        if (isFormula(content)) formulas++;
+        else if (typeof content === "number" && ++numbers <= 5)
+          typed.push(`${cellAddress(row, column)} ${content}`);
+      }
+    return numbers && numbers < formulas
+      ? { ...node, typed: `${typed.join(", ")}${numbers > 5 ? ` and ${numbers - 5} more` : ""}` }
+      : node;
+  }
+
+  // The formulas outside an area that read any part of it.
+  readers(
+    sheetName: string,
+    area: { row1: number; column1: number; row2: number; column2: number },
+  ): Array<{ sheet: string; row: number; column: number; formula: string }> {
+    const sheet = this.sheetIndex.get(sheetName.toLowerCase());
+    return this.formulas
+      .filter(
+        (cell) =>
+          !contains({ ...area, sheet: sheet ?? -1 }, cell.sheet, cell.row, cell.column) &&
+          cell.areas.some((source) => intersection(source, { ...area, sheet: sheet ?? -1 }).length),
+      )
+      .map((cell) => ({
+        sheet: this.sheets[cell.sheet]!.name,
+        row: cell.row,
+        column: cell.column,
+        formula: cell.formula,
+      }));
+  }
+
+  // How many formulas on one sheet read another.
+  flows(): Array<{ from: string; to: string; count: number }> {
+    const counts = new Map<string, { from: string; to: string; count: number }>();
+    for (const cell of this.formulas)
+      for (const source of new Set(cell.areas.map((area) => area.sheet))) {
+        if (source === cell.sheet) continue;
+        const id = `${source}>${cell.sheet}`;
+        const flow = counts.get(id);
+        if (flow) flow.count++;
+        else
+          counts.set(id, {
+            from: this.sheets[source]!.name,
+            to: this.sheets[cell.sheet]!.name,
+            count: 1,
+          });
+      }
+    return [...counts.values()].sort((a, b) => b.count - a.count);
   }
 
   private label(cell: FormulaCell): string {
@@ -402,7 +511,8 @@ export class WorkbookModel {
       if (rows) rows.push(error.row);
       else columns.set(column, [error.row]);
     }
-    const sourced = (area: Area) => {
+    // The first error inside an area.
+    const sourced = (area: Area): number | null => {
       const grid = this.sheets[area.sheet]!;
       const last = Math.min(area.column2, grid.column + (grid.values[0]?.length ?? 0) - 1);
       for (let column = Math.max(area.column1, grid.column); column <= last; column++) {
@@ -415,25 +525,54 @@ export class WorkbookModel {
           if (rows[middle]! < area.row1) low = middle + 1;
           else high = middle;
         }
-        if (low < rows.length && rows[low]! <= area.row2) return true;
+        if (low < rows.length && rows[low]! <= area.row2)
+          return key(area.sheet, rows[low]!, column);
       }
-      return false;
+      return null;
     };
+    // Each error is charged to the root that its first bad input leads back to.
+    const parents = new Map<number, number>();
     const roots = errors.filter((error) => {
-      const cell = this.index.get(key(error.sheet, error.row, error.column));
-      return !cell || !cell.areas.some(sourced);
+      const id = key(error.sheet, error.row, error.column);
+      for (const area of this.index.get(id)?.areas ?? []) {
+        const source = sourced(area);
+        if (source === null) continue;
+        parents.set(id, source);
+        return false;
+      }
+      return true;
     });
+    const reached = new Map<number, number>();
+    const spreads = new Map<number, string[]>();
+    for (const start of parents.keys()) {
+      const path = new Set<number>();
+      let at = start;
+      // Errors inside a circular reference lead back to no root.
+      while (parents.has(at) && !path.has(at) && path.size < 10_000) {
+        path.add(at);
+        at = parents.get(at)!;
+      }
+      reached.set(at, (reached.get(at) ?? 0) + 1);
+      const named = spreads.get(at) ?? [];
+      const cell = this.index.get(start);
+      if (cell && named.length < 3) spreads.set(at, [...named, this.label(cell)]);
+    }
     // Identical roots, such as one broken formula filled down, are one finding.
-    const grouped = new Map<string, { first: (typeof errors)[number]; count: number }>();
+    const grouped = new Map<
+      string,
+      { first: (typeof errors)[number]; count: number; affected: number }
+    >();
     for (const root of roots) {
       const cell = this.index.get(key(root.sheet, root.row, root.column));
       const id = `${root.sheet}|${root.value}|${cell?.r1c1 ?? `constant${root.row}:${root.column}`}`;
+      const spread = reached.get(key(root.sheet, root.row, root.column)) ?? 0;
       const group = grouped.get(id);
-      if (group) group.count++;
-      else grouped.set(id, { first: root, count: 1 });
+      if (group) {
+        group.count++;
+        group.affected += spread;
+      } else grouped.set(id, { first: root, count: 1, affected: spread });
     }
-    const downstream = errors.length - roots.length;
-    for (const { first, count } of grouped.values()) {
+    for (const { first, count, affected } of grouped.values()) {
       const cell = this.index.get(key(first.sheet, first.row, first.column));
       issues.push({
         kind: "error",
@@ -442,50 +581,118 @@ export class WorkbookModel {
         address: cellAddress(first.row, first.column),
         detail: `${first.value} starts here: ${cell?.formula ?? "typed value"}`.slice(0, 500),
         count,
-        affected: downstream,
+        affected,
+        reaches: spreads.get(key(first.sheet, first.row, first.column)) ?? [],
       });
     }
   }
 
-  // A cell that breaks a pattern its neighbours on both sides agree on.
+  // A cell that breaks the pattern around it: cells on both sides share a formula and it does
+  // not, or a number ends a run that otherwise calculates.
   private patterns(issues: Issue[]): void {
-    const at = (sheet: number, row: number, column: number) =>
-      this.index.get(key(sheet, row, column))?.r1c1;
-    this.sheets.forEach((grid, sheet) =>
+    this.sheets.forEach((grid, sheet) => {
+      const at = (row: number, column: number) => this.index.get(key(sheet, row, column));
+      const content = (row: number, column: number) =>
+        grid.formulas[row - grid.row]?.[column - grid.column] ?? null;
       grid.formulas.forEach((cells, r) =>
         cells.forEach((value, c) => {
+          if (value === null || (typeof value === "string" && !isFormula(value))) return;
           const row = grid.row + r;
           const column = grid.column + c;
-          const own = at(sheet, row, column);
-          const pairs = [
-            [at(sheet, row - 1, column), at(sheet, row + 1, column)],
-            [at(sheet, row, column - 1), at(sheet, row, column + 1)],
+          const own = at(row, column)?.r1c1;
+          // What a neighbour's formula would be in this cell.
+          const expected = (cell: FormulaCell) =>
+            shiftFormula(cell.formula, row - cell.row, column - cell.column).slice(0, 200);
+          const axes = [
+            { step: [1, 0], sides: "above and below" },
+            { step: [0, 1], sides: "on both sides" },
           ] as const;
-          // Agreeing with either neighbour along one axis makes the cell part of that pattern.
-          if (own !== undefined && pairs.some(([a, b]) => a === own || b === own)) return;
-          const broken = pairs.find(([a, b]) => a !== undefined && a === b && a !== own);
-          if (!broken) return;
-          if (own !== undefined)
+          // Agreeing with a neighbour along either axis makes the cell part of that pattern.
+          if (
+            own !== undefined &&
+            axes.some(
+              ({ step: [dr, dc] }) =>
+                at(row - dr, column - dc)?.r1c1 === own || at(row + dr, column + dc)?.r1c1 === own,
+            )
+          )
+            return;
+          const note = (kind: IssueKind, severity: Issue["severity"], detail: string) =>
             issues.push({
-              kind: "inconsistent-formula",
-              severity: "medium",
+              kind,
+              severity,
               sheet: grid.name,
               address: cellAddress(row, column),
-              detail: `${String(value).slice(0, 200)} differs from the ${broken === pairs[0] ? "cells above and below" : "cells on both sides"}`,
+              detail,
               count: 1,
             });
-          else if (typeof value === "number")
-            issues.push({
-              kind: "overwritten-formula",
-              severity: "high",
-              sheet: grid.name,
-              address: cellAddress(row, column),
-              detail: `${value} is typed over a formula its neighbours share`,
-              count: 1,
+          for (const { step, sides } of axes) {
+            // The nearest formula each way, past other odd cells but not past a gap.
+            const near = (sign: 1 | -1, test: (cell: FormulaCell) => boolean) => {
+              for (let i = 1; i <= 3; i++) {
+                const [y, x] = [row + sign * i * step[0], column + sign * i * step[1]];
+                const cell = at(y, x);
+                if (cell && cell.r1c1 !== own && test(cell)) return { cell, distance: i };
+                if (content(y, x) === null) return null;
+              }
+              return null;
+            };
+            const before = near(-1, (cell) => {
+              const after = near(1, (other) => other.r1c1 === cell.r1c1);
+              return (
+                after !== null &&
+                Math.abs(cell.row - row) + Math.abs(cell.column - column) + after.distance <= 4
+              );
             });
+            if (!before) continue;
+            if (own === undefined)
+              note(
+                "overwritten-formula",
+                "high",
+                `${String(value)} is typed over a formula; its neighbours suggest ${expected(before.cell)}`,
+              );
+            else
+              note(
+                "inconsistent-formula",
+                "medium",
+                `${String(value).slice(0, 200)} differs from the cells ${sides}, which suggest ${expected(before.cell)}`,
+              );
+            return;
+          }
+          if (typeof value !== "number") return;
+          for (const { step } of axes)
+            for (const sign of [1, -1] as const) {
+              const cell = (i: number) =>
+                [row + sign * i * step[0], column + sign * i * step[1]] as const;
+              // One more typed number may stand between this one and the run.
+              const first = at(...cell(1)) ? 1 : typeof content(...cell(1)) === "number" ? 2 : 0;
+              const run = first === 0 ? undefined : at(...cell(first));
+              if (
+                !run ||
+                at(...cell(first + 1))?.r1c1 !== run.r1c1 ||
+                at(...cell(first + 2))?.r1c1 !== run.r1c1 ||
+                // A run that starts from this number, as growth from a first year does, needs it.
+                run.areas.some((area) => contains(area, sheet, row, column)) ||
+                (first === 2 && run.areas.some((area) => contains(area, sheet, ...cell(1)))) ||
+                // More numbers on the other side are data that the run continues from, and a
+                // number that starts a column may be its heading.
+                typeof content(...cell(-1)) === "number" ||
+                (sign === 1 && typeof content(...cell(-1)) !== "string") ||
+                // In a row, numbers above or below make a column of data such as years or ids.
+                (step[1] === 1 &&
+                  (typeof content(row - 1, column) === "number" ||
+                    typeof content(row + 1, column) === "number"))
+              )
+                continue;
+              note(
+                "overwritten-formula",
+                "medium",
+                `${value} is typed where the cells beside it calculate; they suggest ${expected(run)}`,
+              );
+              return;
+            }
         }),
-      ),
-    );
+      );
+    });
   }
 
   private tokens(issues: Issue[]): void {

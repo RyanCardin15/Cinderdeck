@@ -339,3 +339,72 @@ export function formulaR1C1(
   });
   return text;
 }
+
+const dollar = (text: string | number, absolute: boolean) => (absolute ? `$${text}` : `${text}`);
+
+// The formula as Excel would fill it that many rows and columns away.
+export function shiftFormula(formula: string, rows: number, columns: number): string {
+  if (rows === 0 && columns === 0) return formula;
+  let text = "=";
+  for (const token of tokenizeFormula(formula)) {
+    if (token.type !== "reference") {
+      text += token.text;
+      continue;
+    }
+    const it = token.reference;
+    const row1 = it.rowAbsolute1 ? it.row1 : it.row1 + rows;
+    const row2 = it.rowAbsolute2 ? it.row2 : it.row2 + rows;
+    const column1 = it.columnAbsolute1 ? it.column1 : it.column1 + columns;
+    const column2 = it.columnAbsolute2 ? it.column2 : it.column2 + columns;
+    text += token.text.slice(0, token.text.lastIndexOf("!") + 1);
+    if (
+      Math.min(row1, row2, column1, column2) < 1 ||
+      Math.max(row1, row2) > MAX_ROWS ||
+      Math.max(column1, column2) > MAX_COLUMNS
+    ) {
+      text += "#REF!";
+      continue;
+    }
+    const r1 = dollar(row1, it.rowAbsolute1);
+    const r2 = dollar(row2, it.rowAbsolute2);
+    const c1 = dollar(columnLetters(column1), it.columnAbsolute1);
+    const c2 = dollar(columnLetters(column2), it.columnAbsolute2);
+    if (it.kind === "cell") text += c1 + r1;
+    else if (it.kind === "range") text += `${c1}${r1}:${c2}${r2}`;
+    else text += it.kind === "columns" ? `${c1}:${c2}` : `${r1}:${r2}`;
+    if (it.spill) text += "#";
+  }
+  return text;
+}
+
+// Upper case and without Excel's function prefixes, except inside text, where both count.
+const bare = (formula: string) =>
+  formula.replaceAll(/"(?:[^"]|"")*"|'(?:[^']|'')*'|[^"']+/g, (part) =>
+    part.startsWith('"') ? part : part.replaceAll(/_xl(?:fn|ws|udf)\./gi, "").toUpperCase(),
+  );
+
+// Whether two formulas mean the same: Excel respells case, spacing, sheet quotes and prefixes.
+export function sameFormula(a: string, b: string): boolean {
+  const plain = (formula: string) =>
+    bare(
+      formulaR1C1(
+        tokenizeFormula(formula).filter((token) => token.text !== "@"),
+        1,
+        1,
+      ),
+    );
+  return a === b || plain(a) === plain(b);
+}
+
+// Whether two formulas differ in nothing but where they point. Inserting, deleting or renaming
+// elsewhere rewrites references and leaves the rest of a formula alone.
+export function sameShape(a: string, b: string): boolean {
+  const shape = (formula: string) =>
+    tokenizeFormula(formula)
+      .filter((token) => token.type !== "space")
+      .map((token) =>
+        token.type === "reference" || token.text.toUpperCase() === "#REF!" ? "@" : bare(token.text),
+      )
+      .join(" ");
+  return shape(a) === shape(b);
+}

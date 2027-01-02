@@ -1,9 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off
-// @effect-diagnostics globalFetch:off
-// @effect-diagnostics globalFetchInEffect:off
-// @effect-diagnostics globalDate:off
-// @effect-diagnostics globalTimers:off
-// @effect-diagnostics preferSchemaOverJson:off
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-fetch, effecttsgo/global-fetch-in-effect -- The local HTTP listener tracks long polls and compares wall-clock timestamps with add-in telemetry.
 import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";
@@ -18,7 +13,6 @@ import {
   EXCEL_PROBE_EVENTS_PATH,
   EXCEL_PROBE_HEADER,
   EXCEL_PROBE_SCRIPT_PATH,
-  EXCEL_PROBE_STREAM_PATH,
   ProbeStatus,
   type ExcelProbeStreamEvent,
 } from "@t3tools/contracts/excel";
@@ -123,6 +117,18 @@ describe("distribution and summarize", () => {
     expect(ev?.detail).toBe("GET Bearer [redacted]");
     expect(ev?.duration).toBe(40);
     expect(ev?.bytes).toBe(1024);
+    const consoleEvent = normalizeProbeEvent(
+      "client-12345678",
+      {
+        k: "console",
+        t: now,
+        x: '{"password":"two words","refreshToken":"more words","apiKey":"another"}',
+      },
+      now,
+    );
+    expect(consoleEvent?.detail).toBe(
+      '{"password":[redacted],"refreshToken":[redacted],"apiKey":[redacted]}',
+    );
 
     // Implausible timestamp (>24h away) is rejected
     expect(normalizeProbeEvent("client-12345678", { k: "mark", t: now - 48 * 3600_000 }, now)).toBe(
@@ -157,7 +163,7 @@ describe("distribution and summarize", () => {
   });
 });
 
-describe("ProbeHub HTTP, SSE, batching, and port fallback", () => {
+describe("ProbeHub HTTP, batching, and port fallback", () => {
   it.live(
     "serves the v2 probe script, enforces headers, ingests events, and batches subscriber updates",
     () =>
@@ -255,21 +261,58 @@ describe("ProbeHub HTTP, SSE, batching, and port fallback", () => {
     expect(hub.listeningPort).toBeLessThanOrEqual(blockedPort + 10);
   });
 
-  it("streams SSE snapshot and batched events on loopback", async () => {
+  it.live("resets stream cursors on rearm and reports client changes to idle subscribers", () =>
+    Effect.gen(function* () {
+      const now = yield* Clock.currentTimeMillis;
+      const hub = createHub(0);
+      const active: ExcelProbeStreamEvent[] = [],
+        idle: ExcelProbeStreamEvent[] = [];
+      hub.arm("a");
+      hub.subscribe("a", 0, (event) => active.push(event));
+      hub.subscribe("b", 0, (event) => idle.push(event));
+      const emit = (name: string) =>
+        hub.ingest({
+          client: { id: "page-123456" },
+          events: [{ k: "mark", t: now, n: name }],
+        });
+      emit("old");
+      hub.flushBatches();
+      expect(idle).toHaveLength(2);
+      hub.disarm("a");
+      hub.arm("a");
+      emit("fresh");
+      hub.flushBatches();
+      expect(active.at(-1)?.events.map((event) => event.name)).toEqual(["fresh"]);
+    }),
+  );
+
+  it("keeps collection open until both manual capture and all benchmarks finish", () => {
+    const hub = createHub(0);
+    const release1 = hub.retain("a");
+    const release2 = hub.retain("a");
+    release1();
+    expect(hub.isArmed("a")).toBe(true);
+    hub.arm("a");
+    release2();
+    expect(hub.isArmed("a")).toBe(true);
+    hub.disarm("a");
+    expect(hub.isArmed("a")).toBe(false);
+  });
+
+  it("does not expose a separate telemetry stream on the probe listener", async () => {
     const hub = createHub(0);
     await hub.ensureListening();
-    const controller = new AbortController();
-    const res = await fetch(`http://127.0.0.1:${hub.listeningPort}${EXCEL_PROBE_STREAM_PATH}`, {
-      signal: controller.signal,
-    });
-    expect(res.status).toBe(200);
-    expect(res.headers.get("content-type")).toContain("text/event-stream");
-    const reader = res.body!.getReader();
-    const first = await reader.read();
-    const text = new TextDecoder().decode(first.value);
-    expect(text).toContain("event: snapshot");
-    controller.abort();
-    await reader.cancel().catch(() => undefined);
+    const res = await fetch(
+      `http://127.0.0.1:${hub.listeningPort}/__cinderdeck/excel-probe/stream`,
+    );
+    expect(res.status).toBe(404);
+  });
+  it("closes a listener even when binding has not finished", async () => {
+    const hub = createHub(0);
+    const started = hub.ensureListening();
+    hub.close();
+    await expect(started).rejects.toBeDefined();
+    await expect(hub.ensureListening()).rejects.toBeDefined();
   });
 });
 
@@ -759,7 +802,7 @@ describe("Excel add-in command channel", () => {
       expect(await later).toMatchObject({ ok: false, error: { code: "timeout" } });
     }));
 
-  it("chooses the visible page, and asks which one when several could answer", () =>
+  it("asks which page even when only one is visible", () =>
     withHub(async (hub) => {
       expect(await hub.command({ name: "ping" })).toMatchObject({
         ok: false,
@@ -771,7 +814,13 @@ describe("Excel add-in command channel", () => {
       const hidden = await connectPage(hub, "client-0008-hidden", { visible: false });
       await shown.poll();
       await hidden.poll();
-      const toShown = hub.command({ name: "ping", timeoutMs: 2000 });
+      expect(await hub.command({ name: "eval" })).toMatchObject({
+        error: {
+          code: "ambiguous_client",
+          message: expect.stringMatching(/client-0007-shown.*client-0008-hidden/),
+        },
+      });
+      const toShown = hub.command({ clientId: "client-0007-shown", name: "ping", timeoutMs: 2000 });
       expect((await shown.poll()).body.commands).toMatchObject([{ name: "ping" }]);
       const toHidden = hub.command({
         clientId: "client-0008-hidden",
@@ -794,6 +843,23 @@ describe("Excel add-in command channel", () => {
       hub.close();
       expect(await toShown).toMatchObject({ ok: false, error: { code: "no_client" } });
       expect(await toHidden).toMatchObject({ ok: false, error: { code: "no_client" } });
+    }));
+
+  it("quarantines delivered evaluations until the page confirms completion", () =>
+    withHub(async (hub) => {
+      const { poll } = await connectPage(hub, "client-uncertain");
+      await poll();
+      const call = hub.command({ name: "eval", timeoutMs: 150 });
+      const command = (await poll()).body.commands![0]!;
+      const later = hub.command({ name: "reload" });
+      expect(await call).toMatchObject({ error: { code: "outcome_unknown" } });
+      expect(await later).toMatchObject({ error: { code: "busy" } });
+      expect(await hub.command({ name: "eval" })).toMatchObject({ error: { code: "busy" } });
+      await poll({ results: [{ id: command.id, ok: true }] });
+      const retry = hub.command({ name: "ping" });
+      const ping = (await poll()).body.commands![0]!;
+      await poll({ results: [{ id: ping.id, ok: true }] });
+      expect(await retry).toMatchObject({ ok: true });
     }));
 
   it("times out a page that never answers and bounds what may wait for it", () =>
@@ -820,14 +886,17 @@ describe("Excel add-in command channel", () => {
       expect(await retry).toMatchObject({ ok: true, value: "pong" });
     }));
 
-  it("prefers the sole parked page after a reload and retires pages that answered reload", () =>
+  it("requires explicit targeting and retires a page before dispatching anything after reload", () =>
     withHub(async (hub) => {
       const ghost = await connectPage(hub, "client-0011-ghost");
       await ghost.poll();
       const fresh = await connectPage(hub, "client-0012-fresh");
       // Fresh page parks a long-poll while the ghost client is no longer parked.
       const { reply: parked } = await park(hub, () => fresh.poll({ waitMs: 2000 }));
-      const cmd = hub.command({ name: "ping", timeoutMs: 2000 });
+      expect(await hub.command({ name: "reload" })).toMatchObject({
+        error: { code: "ambiguous_client" },
+      });
+      const cmd = hub.command({ clientId: "client-0012-fresh", name: "ping", timeoutMs: 2000 });
       const delivered = await parked;
       expect(delivered.body.commands).toMatchObject([{ name: "ping" }]);
       await fresh.poll({
@@ -843,12 +912,15 @@ describe("Excel add-in command channel", () => {
         timeoutMs: 2000,
       });
       const reloadDelivered = await reloadParked;
-      await fresh.poll({
+      const queued = hub.command({ clientId: "client-0012-fresh", name: "ping" });
+      const ack = await fresh.poll({
         results: [
           { id: reloadDelivered.body.commands![0]!.id, ok: true, value: { reloading: true } },
         ],
         waitMs: 0,
       });
+      expect(ack.body.commands).toEqual([]);
+      expect(await queued).toMatchObject({ error: { code: "no_client" } });
       expect(await reloadCmd).toMatchObject({ ok: true, clientId: "client-0012-fresh" });
       expect(
         await hub.command({ clientId: "client-0012-fresh", name: "ping", timeoutMs: 500 }),

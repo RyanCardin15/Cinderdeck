@@ -410,6 +410,13 @@ const T3_MCP_TOOL_DEFINITIONS = {
     "device",
     "device",
   ),
+  cinderdeck_excel_cells: tool(["Read", "Reading", "Read", "a workbook"], "device", "device"),
+  cinderdeck_excel_edit: tool(["Edit", "Editing", "Edited", "a workbook"], "device", "device"),
+  cinderdeck_excel_analyze: tool(
+    ["Analyze", "Analyzing", "Analyzed", "a workbook"],
+    "device",
+    "device",
+  ),
   cinderdeck_excel_eval: tool(
     ["Evaluate in", "Evaluating in", "Evaluated in", "Excel taskpane"],
     "device",

@@ -1,11 +1,7 @@
-// @effect-diagnostics globalDate:off
 import { describe, expect, it } from "vite-plus/test";
 import * as Schema from "effect/Schema";
 import type { ProbeClient } from "@t3tools/contracts/excel";
-import {
-  WorkbookResult,
-  type WorkbookRequest,
-} from "@t3tools/contracts/excel";
+import { WorkbookResult, type WorkbookRequest } from "@t3tools/contracts/excel";
 import type { ProbeCommandOutcome, ProbeCommandRequest } from "./ExcelProbe.ts";
 import { runWorkbook, type WorkbookDeps } from "./ExcelWorkbook.ts";
 
@@ -57,6 +53,7 @@ describe("live workbook inspection", () => {
       { action: "readRange", sheetName: "Totals[1]" },
       { action: "readRange", sheetName: "s".repeat(32) },
       { action: "readRange", address: "A1", name: "Totals" },
+      { action: "readRange", address: "Summary!A1", sheetName: "Other" },
       { action: "readRange", name: "1Total" },
       { action: "readRange", name: "My Name" },
       { action: "readRange", name: "Total!A1" },
@@ -435,7 +432,7 @@ describe("live workbook inspection", () => {
       values: [["v".repeat(5000)]],
     });
     expect(long?.values?.[0]?.[0]).toHaveLength(1000);
-    expect(long).not.toHaveProperty("truncated");
+    expect(long?.truncated).toBe(true);
   });
 
   it("summarizes the page without scripts, field values or handlers", async () => {
@@ -492,6 +489,8 @@ describe("live workbook inspection", () => {
         value: {
           name: "Summary",
           password: "hunter2",
+          accessToken: "secret-value",
+          apiKey: "secret-key",
           nested: { access_token: "abc", url: "https://contoso.com/a?sig=1", rows: [1, "two"] },
         },
         durationMs: 12.5,
@@ -509,10 +508,12 @@ describe("live workbook inspection", () => {
     }).run({ action: "eval", code: "sheet.getRange('ZZZZ1')", mode: "excel" });
     expect(result.evalResult).toEqual({
       resultType: "object",
-      preview: "p".repeat(8000),
+      preview: expect.stringContaining('"accessToken":"[redacted]"'),
       value: {
         name: "Summary",
         password: "[redacted]",
+        accessToken: "[redacted]",
+        apiKey: "[redacted]",
         nested: { access_token: "[redacted]", url: "https://contoso.com/a", rows: [1, "two"] },
       },
       durationMs: 12.5,
@@ -568,14 +569,11 @@ describe("live workbook inspection", () => {
     });
     expect(huge.log).toEqual([["error", "workbook eval failed: too_large"]]);
     const hostile = page({
-      value: new Proxy(
-        {},
-        {
-          get: () => {
-            throw new Error("trap");
-          },
+      value: {
+        get workbookName() {
+          throw new Error("trap");
         },
-      ),
+      },
     });
     const unreadable = await hostile.run({ action: "snapshot" });
     expect(unreadable).toMatchObject({

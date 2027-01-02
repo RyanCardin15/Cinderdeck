@@ -1,11 +1,12 @@
 import type {
   ExcelProbeStreamEvent,
+  ProbeDiagnostics,
   ProbeEvent,
   ProbeStatus,
 } from "@t3tools/contracts/excel";
 import { WS_METHODS } from "@t3tools/contracts/rpc";
 import * as Stream from "effect/Stream";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import {
@@ -19,6 +20,7 @@ export const MAX_EXCEL_PROBE_STREAM_EVENTS = 400;
 export interface ExcelProbeStreamState {
   readonly status: ProbeStatus;
   readonly events: ReadonlyArray<ProbeEvent>;
+  readonly diagnostics: ProbeDiagnostics | null;
 }
 
 const EMPTY_EXCEL_PROBE_STREAM_STATE: ExcelProbeStreamState | null = null;
@@ -54,11 +56,12 @@ export function applyExcelProbeStreamEvent(
       frame.events.length > MAX_EXCEL_PROBE_STREAM_EVENTS
         ? frame.events.slice(frame.events.length - MAX_EXCEL_PROBE_STREAM_EVENTS)
         : frame.events;
-    return { status: frame.status, events };
+    return { status: frame.status, events, diagnostics: frame.diagnostics ?? null };
   }
   return {
     status: frame.status,
     events: mergeExcelProbeStreamEvents(current.events, frame.events),
+    diagnostics: frame.diagnostics !== undefined ? frame.diagnostics : current.diagnostics,
   };
 }
 
@@ -96,6 +99,15 @@ export function createExcelEnvironmentAtoms<R, E>(
           Stream.scan(() => EMPTY_EXCEL_PROBE_STREAM_STATE, applyExcelProbeStreamEvent),
           Stream.filter((view): view is ExcelProbeStreamState => view !== null),
         ),
+    }),
+    liveStream: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+      label: "environment-data:excel:live-stream",
+      tag: WS_METHODS.subscribeExcelLive,
+      idleTtlMs: 5_000,
+    }),
+    live: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:excel:live",
+      tag: WS_METHODS.excelLive,
     }),
     discover: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:excel:discover",

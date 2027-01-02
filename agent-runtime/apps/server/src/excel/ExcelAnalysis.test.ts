@@ -40,6 +40,30 @@ describe("workbook analysis", () => {
     expect(found).toContain("inconsistent-formula@B3x1");
     expect(found).toContain("overwritten-formula@B5x1");
     expect(found.filter((item) => item.includes("B7"))).toEqual([]);
+    expect(model.issues().issues.find((issue) => issue.address === "B5")?.detail).toContain(
+      "=A5*3",
+    );
+  });
+
+  it("finds numbers typed at the ends of a run and side by side, but not its starting value", () => {
+    const column = (cells: CellValue[]) =>
+      kinds(
+        new WorkbookModel([
+          sheet(
+            "S",
+            cells.map((cell) => ["x", cell]),
+          ),
+        ]),
+      ).filter((item) => item.startsWith("overwritten"));
+    const sum = (row: number) => `=D${row}+E${row}`;
+    expect(column(["Total", 9, sum(3), sum(4), sum(5)])).toEqual(["overwritten-formula@B2x1"]);
+    expect(column(["Total", sum(2), sum(3), sum(4), 9, "=SUM(B2:B5)"])).toEqual([
+      "overwritten-formula@B5x1",
+    ]);
+    expect(column(["Total", sum(2), 8, 9, sum(5)])).toHaveLength(2);
+    expect(column(["Revenue", 100, "=B2*1.1", "=B3*1.1", "=B4*1.1"])).toEqual([]);
+    expect(column([2024, sum(2), sum(3), sum(4)])).toEqual([]);
+    expect(column(["Actual", 1, 2, 3, sum(5), sum(6), sum(7)])).toEqual([]);
   });
 
   it("reports where an error starts, not every cell it reaches", () => {
@@ -48,6 +72,42 @@ describe("workbook analysis", () => {
     ]);
     const errors = model.issues().issues.filter((issue) => issue.kind === "error");
     expect(errors).toMatchObject([{ address: "A1", count: 1, affected: 2 }]);
+  });
+
+  it("charges each error to its own root", () => {
+    const bad = "#DIV/0!";
+    const model = new WorkbookModel([
+      sheet(
+        "S",
+        [
+          ["=1/0", "=A1", "=B1"],
+          ["=2/0", 1, 1],
+        ],
+        [
+          [bad, bad, bad],
+          [bad, 1, 1],
+        ],
+      ),
+    ]);
+    const errors = model.issues().issues.filter((issue) => issue.kind === "error");
+    expect(errors.map((e) => [e.address, e.affected])).toEqual([
+      ["A1", 2],
+      ["A2", 0],
+    ]);
+  });
+
+  it("reads only what a LET name or an intersection really refers to", () => {
+    const names = [{ name: "rate", refersTo: "=S!$A$1" }];
+    expect(
+      kinds(new WorkbookModel([sheet("S", [["=LET(rate,2,rate*3)"]])], names)).join(),
+    ).not.toContain("circular");
+    const crossed = new WorkbookModel([
+      sheet("S", [
+        ["=SUM(A1:A2 A2:B2)", 1],
+        [3, 4],
+      ]),
+    ]);
+    expect(kinds(crossed).join()).not.toContain("circular");
   });
 
   it("finds circular references through a range and another sheet", () => {
@@ -83,6 +143,28 @@ describe("workbook analysis", () => {
         .nodes.map((n) => `${n.sheet}!${n.address}@${n.depth}`),
     ).toEqual(["Out!A1@1", "In!A1@2", "In!B1@2"]);
     expect(model.trace("Out", at(2, 1), "precedents", { depth: 5, limit: 1 }).truncated).toBe(true);
+    expect(model.trace("Out", at(2, 1), "precedents", { depth: 1, limit: 50 }).deeper).toBe(true);
+    expect(model.trace("Out", at(2, 1), "precedents", { depth: 2, limit: 50 }).deeper).toBe(false);
+  });
+
+  it("names the number typed into a range that a total reads, and nests what it finds", () => {
+    const model = new WorkbookModel([
+      sheet("S", [
+        [1, "=A1*2"],
+        [2, 999],
+        [3, "=A3*2"],
+        [null, "=SUM(B1:B3)"],
+      ]),
+    ]);
+    const { nodes } = model.trace("S", { row1: 4, row2: 4, column1: 2, column2: 2 }, "precedents", {
+      depth: 3,
+      limit: 50,
+    });
+    expect(nodes.map((node) => [node.address, node.depth, node.typed])).toEqual([
+      ["B1:B3", 1, "B2 999"],
+      ["A1", 2, undefined],
+      ["A3", 2, undefined],
+    ]);
   });
 
   it("separates assumptions from settings and flags text in a numeric column", () => {

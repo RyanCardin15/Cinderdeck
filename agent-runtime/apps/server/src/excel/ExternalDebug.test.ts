@@ -1,9 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off
-// @effect-diagnostics globalDate:off
-// @effect-diagnostics globalDateInEffect:off
-// @effect-diagnostics globalTimers:off
-// @effect-diagnostics globalTimersInEffect:off
-// @effect-diagnostics preferSchemaOverJson:off
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-timers-in-effect -- Tests exercise native transport lifetimes and probe HTTP requests with real timeouts.
 import * as NodeEvents from "node:events";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
@@ -12,9 +7,12 @@ import * as NodePath from "node:path";
 import * as NodeStream from "node:stream";
 import { describe, expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Scope from "effect/Scope";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
@@ -165,14 +163,53 @@ function makeTestLayer(transport: DebugTransport) {
 }
 
 describe("ExternalDebug service", () => {
+  const liveService = (transport: DebugTransport) =>
+    Layer.build(makeTestLayer(transport)).pipe(
+      Effect.map((context) => Context.get(context, ExternalDebug.ExternalDebug)),
+    );
+  it.live("closes a peer that arrives after shutdown instead of publishing its session", () =>
+    Effect.gen(function* () {
+      const pending = Promise.withResolvers<void>(),
+        finish = Promise.withResolvers<void>();
+      let closed = 0;
+      const scope = yield* Scope.make();
+      const service = yield* Scope.provide(
+        liveService({
+          ...makeMockTransport().transport,
+          connect: async () => {
+            pending.resolve();
+            await finish.promise;
+            return {
+              call: async () => ({}),
+              close: () => {
+                closed++;
+              },
+            };
+          },
+        }),
+        scope,
+      );
+      const attaching = yield* service
+        .attach("owner", { endpoint: "mac://local", targetId: "mac:101:202" })
+        .pipe(Effect.result, Effect.forkChild);
+      yield* Effect.promise(() => pending.promise);
+      yield* Scope.close(scope, Exit.void);
+      finish.resolve();
+      expect(yield* Fiber.join(attaching)).toMatchObject({
+        _tag: "Failure",
+        failure: { reason: "disconnected" },
+      });
+      expect(closed).toBe(1);
+      expect(yield* service.sessions("owner")).toEqual([]);
+    }),
+  );
+
   it.live(
     "opens, attaches, reads frameStats, runs native commands, and streams session changes",
     () =>
       Effect.gen(function* () {
         const mock = makeMockTransport();
-        const service = yield* ExternalDebug.ExternalDebug.pipe(
-          Effect.provide(makeTestLayer(mock.transport)),
-        );
+        const service = yield* liveService(mock.transport);
         const actor = ExternalDebug.externalDebugThreadOwner("thread-1");
 
         // Subscribe to session stream (replaces polling) and wait for initial snapshot
@@ -242,15 +279,13 @@ describe("ExternalDebug service", () => {
 
         yield* service.detach(actor, { sessionId: session.sessionId });
         expect(yield* service.sessions(actor)).toHaveLength(0);
-      }),
+      }).pipe(Effect.scoped),
   );
 
   it.live("supports CDP commands, probe subscribe, and benchmark start/list/delete", () =>
     Effect.gen(function* () {
       const mock = makeMockTransport();
-      const service = yield* ExternalDebug.ExternalDebug.pipe(
-        Effect.provide(makeTestLayer(mock.transport)),
-      );
+      const service = yield* liveService(mock.transport);
       const actor = ExternalDebug.externalDebugThreadOwner("thread-2");
 
       const cdpSession = yield* service.attach(actor, {
@@ -302,15 +337,13 @@ describe("ExternalDebug service", () => {
 
       const deleted = yield* service.benchmark(actor, { action: "delete", runId });
       expect(deleted.reports.some((r) => r.id === runId)).toBe(false);
-    }),
+    }).pipe(Effect.scoped),
   );
 
   it.live("enforces duplicate target lock and reports conflicts", () =>
     Effect.gen(function* () {
       const mock = makeMockTransport();
-      const service = yield* ExternalDebug.ExternalDebug.pipe(
-        Effect.provide(makeTestLayer(mock.transport)),
-      );
+      const service = yield* liveService(mock.transport);
       const actorA = ExternalDebug.externalDebugThreadOwner("thread-a");
       const actorB = ExternalDebug.externalDebugThreadOwner("thread-b");
 
@@ -327,7 +360,7 @@ describe("ExternalDebug service", () => {
       });
       expect(conflicts).toHaveLength(1);
       expect(conflicts[0]?.threadId).toBe("thread-a");
-    }),
+    }).pipe(Effect.scoped),
   );
 });
 
@@ -1107,11 +1140,18 @@ describe("ExternalDebug workbook, doctor, probe and benchmark services", () => {
             ...extra,
           });
         // Two starts at once: only one may claim the window.
-        const [running, refused] = yield* Effect.all(
-          [start({ tag: "main" }).pipe(Effect.result), start({}).pipe(Effect.result)],
-          { concurrency: 2 },
+        const [running, refused, blocked] = yield* Effect.all(
+          [
+            start({ tag: "main" }).pipe(Effect.result),
+            start({}).pipe(Effect.result),
+            service
+              .command("owner", { sessionId: session.sessionId, action: "key", key: "F9" })
+              .pipe(Effect.result),
+          ],
+          { concurrency: 3 },
         );
         expect(refused).toMatchObject({ _tag: "Failure", failure: { reason: "busy" } });
+        expect(blocked).toMatchObject({ _tag: "Failure", failure: { reason: "busy" } });
         if (running._tag !== "Success") return expect(running._tag).toBe("Success");
         const baselineId = running.success.report!.id;
         // A report still being written is not relabelled.

@@ -15,6 +15,10 @@ import {
   DebugTarget,
   DoctorRequest,
   DoctorResult,
+  ExcelLiveRequest,
+  ExcelLiveResult,
+  ExcelLiveStatus,
+  ExcelLiveSubscribeInput,
   ExcelProbeStreamEvent,
   ExcelProbeSubscribeInput,
   ExcelSessionsQuery,
@@ -874,8 +878,10 @@ export const WS_METHODS = {
   excelPermissions: "excel.permissions",
   excelWorkbook: "excel.workbook",
   excelDoctor: "excel.doctor",
+  excelLive: "excel.live",
   subscribeExcelSessions: "subscribeExcelSessions",
   subscribeExcelProbe: "subscribeExcelProbe",
+  subscribeExcelLive: "subscribeExcelLive",
 } as const;
 
 const WsServerUpsertKeybindingRpc = Rpc.make(WS_METHODS.serverUpsertKeybinding, {
@@ -2946,6 +2952,19 @@ const WsExcelDoctorRpc = Rpc.make(WS_METHODS.excelDoctor, {
   error: Schema.Union([ExternalDebugError, EnvironmentAuthorizationError]),
 });
 
+const WsExcelLiveRpc = Rpc.make(WS_METHODS.excelLive, {
+  payload: ExcelLiveRequest,
+  success: ExcelLiveResult,
+  error: Schema.Union([ExternalDebugError, EnvironmentAuthorizationError]),
+});
+
+const WsSubscribeExcelLiveRpc = Rpc.make(WS_METHODS.subscribeExcelLive, {
+  payload: ExcelLiveSubscribeInput,
+  success: ExcelLiveStatus,
+  error: EnvironmentAuthorizationError,
+  stream: true,
+});
+
 const WsSubscribeExcelSessionsRpc = Rpc.make(WS_METHODS.subscribeExcelSessions, {
   payload: ExcelSessionsQuery,
   success: ExcelSessionStreamEvent,
@@ -3260,6 +3279,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsExcelPermissionsRpc,
   WsExcelWorkbookRpc,
   WsExcelDoctorRpc,
+  WsExcelLiveRpc,
+  WsSubscribeExcelLiveRpc,
   WsSubscribeExcelSessionsRpc,
   WsSubscribeExcelProbeRpc,
 ).middleware(RpcScopeAuthorization);

@@ -1,5 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off
-// @effect-diagnostics preferSchemaOverJson:off
+// oxlint-disable effecttsgo/node-builtin-import -- Setup tests load actual temporary project configurations and verify JSON patches.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
@@ -152,6 +151,9 @@ describe("Excel probe project setup", () => {
     ]);
     expect(setup).toMatchObject({ proxyConfigured: true, loaderInstalled: true });
     expect(isSetup(setup)).toBe(true);
+    const stale = await detectProbeSetup(root, PORT + 1);
+    expect(stale.proxyConfigured).toBe(false);
+    expect(stale.warnings?.join(" ")).toContain("47824");
     // Installed edits are listed so they can be removed.
     expect(setup.patches?.map((patch) => [patch.id, patch.applied])).toEqual([
       ["proxy:webpack.config.js", true],
@@ -166,6 +168,7 @@ describe("Excel probe project setup", () => {
           context: ["/__cinderdeck"],
           target: "http://127.0.0.1:47823",
           changeOrigin: true,
+          xfwd: true,
           logLevel: "silent",
         },
       ],
@@ -258,6 +261,7 @@ describe("Excel probe project setup", () => {
       "/__cinderdeck": {
         target: "http://127.0.0.1:47823",
         changeOrigin: true,
+        xfwd: true,
         logLevel: "silent",
       },
       "/api": "http://localhost:5000",
@@ -322,7 +326,7 @@ describe("Excel probe project setup", () => {
       expect(await contents(root)).toEqual(before);
       return config.server as { proxy: Record<string, unknown>; port?: number };
     };
-    const rule = { target: "http://127.0.0.1:47823", changeOrigin: true };
+    const rule = { target: "http://127.0.0.1:47823", changeOrigin: true, xfwd: true };
     const header =
       'import { defineConfig } from "vite";\nimport react from "@vitejs/plugin-react";\n';
     expect(
@@ -406,7 +410,7 @@ describe("Excel probe project setup", () => {
     expect(preview.patches![0]!.diff).toContain("--- /dev/null\n+++ b/.proxyrc.json");
     await applySetup(root, PORT);
     expect(JSON.parse(await read(root, ".proxyrc.json"))).toEqual({
-      "/__cinderdeck": { target: "http://127.0.0.1:47823", changeOrigin: true },
+      "/__cinderdeck": { target: "http://127.0.0.1:47823", changeOrigin: true, xfwd: true },
     });
     expect(await detectProbeSetup(root, PORT)).toMatchObject({
       bundler: "parcel",
@@ -416,6 +420,18 @@ describe("Excel probe project setup", () => {
       loaderInstalled: true,
     });
     await removeSetup(root, PORT);
+    expect(await contents(root)).toEqual(before);
+
+    // Old installers did not write xfwd. Recognize their exact file even after a port change.
+    const legacy = { "/__cinderdeck": { target: "http://127.0.0.1:47823", changeOrigin: true } };
+    await NodeFSP.writeFile(
+      NodePath.join(root, ".proxyrc.json"),
+      JSON.stringify(legacy, null, 2) + "\n",
+    );
+    const stale = await detectProbeSetup(root, PORT + 1);
+    expect(stale.proxyConfigured).toBe(false);
+    expect(stale.warnings?.join(" ")).toContain("xfwd");
+    await removeSetup(root, PORT + 1);
     expect(await contents(root)).toEqual(before);
 
     // Once the developer adds their own rules, the file is theirs and stays.

@@ -1,17 +1,10 @@
-// @effect-diagnostics nodeBuiltinImport:off
-// @effect-diagnostics globalFetch:off
-// @effect-diagnostics globalTimers:off
-// @effect-diagnostics globalDate:off
-// @effect-diagnostics preferSchemaOverJson:off
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-fetch, effecttsgo/global-timers -- The VM runs browser code against a real loopback channel with native fetch and timers.
 // Runs the probe script as an add-in page would: in its own global scope with a document,
 // Office.js and a dev server that forwards /__cinderdeck/ to the listener on this Mac.
 import * as NodeCrypto from "node:crypto";
 import * as NodeVM from "node:vm";
 import { afterEach, describe, expect, it } from "vite-plus/test";
-import {
-  EXCEL_PROBE_CHANNEL_PATH,
-  EXCEL_PROBE_EVENTS_PATH,
-} from "@t3tools/contracts/excel";
+import { EXCEL_PROBE_CHANNEL_PATH, EXCEL_PROBE_EVENTS_PATH } from "@t3tools/contracts/excel";
 import type { WorkbookRequest } from "@t3tools/contracts/excel";
 import { ProbeHub } from "./ExcelProbe.ts";
 import { EXCEL_PROBE_SCRIPT } from "./ExcelProbeScript.ts";
@@ -212,7 +205,7 @@ function block(
     },
   };
 }
-function officeHost() {
+function officeHost(customize?: (workbook: any) => void) {
   const richError = (code: string, message: string, location: string, statement: string) =>
     Object.assign(new Error(message), {
       name: "RichApi.Error",
@@ -329,6 +322,7 @@ function officeHost() {
         },
         getSelectedRange: () => used,
       };
+      customize?.(this.workbook);
     }
     queue(...actions: unknown[]) {
       (this.m_pendingRequest ??= { m_actions: [] }).m_actions.push(...actions);
@@ -394,6 +388,9 @@ function open(options: {
   href?: string;
   allow?: boolean;
   office?: boolean;
+  customize?: (workbook: any) => void;
+  xhr?: typeof EventTarget;
+  failFetch?: boolean;
 }) {
   const href = options.href ?? "https://localhost:3000/taskpane.html?user=jane#/home";
   const timeouts = new Set<ReturnType<typeof setTimeout>>();
@@ -409,7 +406,7 @@ function open(options: {
     reload: () => void location.reloads++,
   };
   let closed = false;
-  const office = options.office === false ? null : officeHost();
+  const office = options.office === false ? null : officeHost(options.customize);
   const body = taskpane();
   // The page's own fetch, before the probe wraps it.
   const pageFetch = async (input: unknown, init: any = {}) => {
@@ -478,7 +475,13 @@ function open(options: {
         (...values: unknown[]) => void logged.push([level, ...values]),
       ]),
     ),
-    fetch: pageFetch,
+    fetch: options.failFetch
+      ? (input: unknown, init: any) => {
+          if (input === "/sync-failure") throw new Error("synchronous fetch failure");
+          return pageFetch(input, init);
+        }
+      : pageFetch,
+    XMLHttpRequest: options.xhr,
     addEventListener: () => undefined,
     getComputedStyle: () => ({ visibility: "visible", display: "block" }),
     innerWidth: 320,
@@ -694,6 +697,103 @@ describe("Excel add-in probe script", () => {
     expect(page.posts.slice(sent).every((post) => (post.body.events ?? []).length === 0)).toBe(
       true,
     );
+  });
+
+  it("retains the active sheet and local names, and isolates a broken named collection", async () => {
+    const hub = await listen();
+    let broken = false;
+    open({
+      server: hub.listeningPort,
+      customize: (book) => {
+        const sheets = book.worksheets;
+        const summary = sheets.items[0];
+        sheets.items = Array.from({ length: 100 }, (_, index) => ({
+          ...sheets.items[1],
+          name: "Empty" + index,
+          position: index,
+        }));
+        summary.position = 100;
+        sheets.items.push(summary);
+        summary.names = {
+          load() {},
+          items: [{ name: "LocalRate", type: "Double", value: 11, formula: "=11" }],
+        };
+        if (broken)
+          book.names.load = () => {
+            throw new Error("Cannot load a defined name");
+          };
+      },
+    });
+    await commandable(hub);
+    const first = await hub.command({ name: "workbookSnapshot" });
+    expect(first).toMatchObject({
+      ok: true,
+      value: {
+        activeSheet: "Summary",
+        truncated: true,
+        sheets: expect.arrayContaining([expect.objectContaining({ name: "Summary" })]),
+        namedItems: expect.arrayContaining([
+          expect.objectContaining({ sheetName: "Summary", scope: "Worksheet", name: "LocalRate" }),
+        ]),
+      },
+    });
+    broken = true;
+    expect(await hub.command({ name: "workbookSnapshot" })).toMatchObject({
+      ok: true,
+      value: {
+        warnings: expect.arrayContaining(["Defined names could not be loaded."]),
+        truncated: true,
+        selection: expect.objectContaining({ rowCount: 6 }),
+      },
+    });
+  });
+
+  it("does not touch logged getters and cleans up reused and failed XHR requests", async () => {
+    class Xhr extends EventTarget {
+      status = 200;
+      open() {}
+      send(fail = false) {
+        if (fail) throw new Error("synchronous");
+        this.dispatchEvent(new Event("loadend"));
+      }
+    }
+    const hub = await listen();
+    hub.arm("network");
+    const page = open({ server: hub.listeningPort, xhr: Xhr, failFetch: true });
+    await commandable(hub);
+    let reads = 0;
+    page.window.console.log({
+      get message() {
+        reads++;
+        return "bad";
+      },
+      accessToken: "never-send",
+    });
+    expect(reads).toBe(0);
+    expect(() => page.window.fetch("/sync-failure")).toThrow("synchronous fetch failure");
+    const xhr = new page.window.XMLHttpRequest();
+    for (let i = 0; i < 3; i++) {
+      xhr.open("GET", "/test");
+      xhr.send();
+    }
+    xhr.open("GET", "/fail");
+    expect(() => xhr.send(true)).toThrow("synchronous");
+    await hub.flush(1000);
+    expect(hub.activity().pending).toBe(0);
+    const events = hub.read("network", 0, 500).events;
+    expect(
+      events.filter((event) => event.kind === "xhr" && event.name?.endsWith("/test")),
+    ).toHaveLength(3);
+    expect(JSON.stringify(page.events())).not.toContain("never-send");
+    const result = await hub.command({
+      name: "eval",
+      args: { code: '({accessToken:"never-send",password:"two words"})' },
+    });
+    expect(result).toMatchObject({
+      ok: true,
+      value: { value: { accessToken: "[redacted]", password: "[redacted]" } },
+    });
+    expect(JSON.stringify(result)).not.toContain("never-send");
   });
 
   it("answers workbook, page and evaluation commands", async () => {
@@ -970,6 +1070,20 @@ describe("Excel add-in probe script", () => {
       });
     expect(audit.every((text) => /^workbook \w+ (completed|failed: \w+)$/.test(text))).toBe(true);
 
+    let unblock = () => {};
+    const waiting = page.window.Excel.run(
+      () =>
+        new Promise<void>((resolve) => {
+          unblock = resolve;
+        }),
+    );
+    expect(await hub.command({ name: "reload" })).toMatchObject({
+      ok: false,
+      error: { code: "busy" },
+    });
+    unblock();
+    await waiting;
+
     // A reload waits for Office.js work in flight, and is acknowledged before it happens.
     let release = () => {};
     const running = page.window.Excel.run((context: any) => {
@@ -1103,6 +1217,23 @@ describe("Excel add-in probe script", () => {
     expect(delivered()[1999]).toMatchObject({ x: "message 2099" });
   });
 
+  it("waits for a late evaluation to settle before restarting the command channel", async () => {
+    const hub = await listen();
+    const page = open({ server: hub.listeningPort });
+    await commandable(hub);
+    const evalResult = await hub.command({
+      name: "eval",
+      timeoutMs: 250,
+      args: { code: "new Promise(function(resolve){globalThis.settleLater = resolve;})" },
+    });
+    expect(evalResult).toMatchObject({ ok: false, error: { code: "outcome_unknown" } });
+    expect(await hub.command({ name: "reload" })).toMatchObject({ error: { code: "busy" } });
+    const ack = hub.waitForIngest(1000);
+    page.window.settleLater(42);
+    await ack;
+    expect(await hub.command({ name: "ping", timeoutMs: 1000 })).toMatchObject({ ok: true });
+  });
+
   it("reconnects its command channel after Cinderdeck restarts", async () => {
     const first = await listen();
     const page = open({ server: first.listeningPort });
@@ -1142,13 +1273,16 @@ describe("Excel add-in probe script", () => {
       [],
     );
 
-    // Log 350 large ~1.8 KB console messages (~630 KB total) -> must split into <512 KB HTTP posts.
-    const bigLine = "X".repeat(1700);
+    // A single flush must acknowledge the entire multibyte burst, across several posts.
+    const bigLine = "漢".repeat(1700);
     for (let i = 0; i < 350; i++) page.window.console.log(`burst-${i}-${bigLine}`);
-    await until(() => {
-      const read = hub.read("self-check", before, 1000);
-      return read.events.filter((e) => e.kind === "console").length >= 350;
-    }, 5000);
+    expect(await hub.command({ name: "flush", timeoutMs: 4000 })).toMatchObject({
+      ok: true,
+      value: { flushed: true },
+    });
+    expect(
+      page.events().every((post) => Buffer.byteLength(JSON.stringify(post.body)) <= 512000),
+    ).toBe(true);
     const consoleEvents = hub
       .read("self-check", before, 1000)
       .events.filter((e) => e.kind === "console");

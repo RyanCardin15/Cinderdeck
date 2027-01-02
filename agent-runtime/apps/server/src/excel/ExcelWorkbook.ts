@@ -1,5 +1,4 @@
-// @effect-diagnostics globalDate:off
-// @effect-diagnostics preferSchemaOverJson:off
+// oxlint-disable effecttsgo/global-date -- Workbook replies include wall-clock capture times and JSON values from an external page.
 // Live workbook inspection through the add-in probe's command channel. Requests are
 // validated before they reach the page; everything the page answers is untrusted and is
 // rebuilt field by field, redacted and bounded before it is returned.
@@ -19,17 +18,10 @@ import {
   type WorkbookSnapshotData,
   type WorkbookTableInfo,
 } from "@t3tools/contracts/excel";
-import {
-  array,
-  debugURL,
-  number,
-  record,
-  redactDebugText,
-  sanitizeDebugValue,
-  string,
-} from "./ExternalDebugCDP.ts";
+import { array, debugURL, number, record, string } from "./ExternalDebugCDP.ts";
 import {
   normalizeProbeDebug,
+  redactProbeText,
   type ProbeCommandOutcome,
   type ProbeCommandRequest,
 } from "./ExcelProbe.ts";
@@ -41,7 +33,7 @@ export type WorkbookDeps = {
   readonly audit: (text: string, level: "info" | "error") => void;
 };
 
-const MAX_RESULT_CHARS = 240_000;
+const MAX_RESULT_BYTES = 240_000;
 const MAX_CELLS = 5000;
 const CLIENT_ID = /^[a-zA-Z0-9-]{8,120}$/;
 const SHEET = String.raw`(?:'(?:[^'\\/?*\[\]:]|'')+'|[A-Za-z0-9_.À-￿]+)`;
@@ -69,13 +61,13 @@ const COMMANDS = {
 } as const;
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
-const clip = (value: unknown, limit = 500) => redactDebugText(string(value), limit);
+const clip = (value: unknown, limit = 500) => redactProbeText(string(value), limit);
 const count = (value: unknown, maximum = 2 ** 31) =>
   Math.max(0, Math.min(maximum, Math.round(number(value))));
 const present = (value: unknown) => value !== undefined && value !== null;
 const cell = (value: unknown): WorkbookCellValue =>
   typeof value === "string"
-    ? redactDebugText(value, 1000)
+    ? redactProbeText(value, 1000)
     : typeof value === "boolean"
       ? value
       : typeof value === "number" && Number.isFinite(value)
@@ -83,7 +75,7 @@ const cell = (value: unknown): WorkbookCellValue =>
         : null;
 const cellText = (value: unknown) =>
   typeof value === "string"
-    ? redactDebugText(value, 1000)
+    ? redactProbeText(value, 1000)
     : typeof value === "number" || typeof value === "boolean"
       ? String(value)
       : "";
@@ -109,7 +101,14 @@ function rangeOf(raw: unknown): WorkbookRangeData | null {
     const rows = Math.min(500, Math.max(1, Math.floor(MAX_CELLS / Math.max(1, columns))));
     if (input.length > rows || input.some((row) => array(row).length > columns))
       range.truncated = true;
-    return input.slice(0, rows).map((row) => array(row).slice(0, columns).map(convert));
+    return input.slice(0, rows).map((row) =>
+      array(row)
+        .slice(0, columns)
+        .map((item) => {
+          if (typeof item === "string" && item.length > 1000) range.truncated = true;
+          return convert(item);
+        }),
+    );
   };
   const values = grid(value.values, cell);
   if (values) range.values = values;
@@ -172,6 +171,16 @@ function snapshotOf(raw: unknown): WorkbookSnapshotData {
       }),
     capturedAt: number(value.capturedAt) || Date.now(),
   };
+  if (
+    value.truncated === true ||
+    array(value.sheets).length > 100 ||
+    array(value.tables).length > 100 ||
+    array(value.namedItems).length > 200 ||
+    array(value.tables).some((table) => array(record(table).columns).length > 64)
+  )
+    snapshot.truncated = true;
+  if (Array.isArray(value.warnings))
+    snapshot.warnings = value.warnings.slice(0, 12).map((warning) => clip(warning));
   if (string(value.version)) snapshot.version = clip(value.version);
   if (string(value.excelApiVersion)) snapshot.excelApiVersion = clip(value.excelApiVersion);
   if (string(value.calculationMode)) snapshot.calculationMode = clip(value.calculationMode);
@@ -218,8 +227,30 @@ function domOf(raw: unknown): DomSummaryData {
     dom.viewport = { width: count(viewport.width), height: count(viewport.height) };
   }
   if (typeof value.html === "string")
-    dom.html = redactDebugText(stripMarkup(value.html.slice(0, 48_000)), 24_000);
+    dom.html = redactProbeText(stripMarkup(value.html.slice(0, 48_000)), 24_000);
   return dom;
+}
+
+function sanitizeEvaluation(value: unknown, depth = 0): unknown {
+  if (depth > 10) return "(nested value omitted)";
+  if (typeof value === "string") return redactProbeText(value, 140000);
+  if (Array.isArray(value))
+    return value.slice(0, 1000).map((item) => sanitizeEvaluation(item, depth + 1));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value)
+        .slice(0, 1000)
+        .map(([name, item]) => [
+          name,
+          /^(?:(?:access|refresh|id|auth)[_-]?token|api[_-]?key|authorization|client[_-]?secret|password|cookie|token|secret)$/i.test(
+            name,
+          )
+            ? "[redacted]"
+            : sanitizeEvaluation(item, depth + 1),
+        ]),
+    );
+  }
+  return value;
 }
 
 function evalOf(raw: unknown): EvalResultData {
@@ -229,7 +260,13 @@ function evalOf(raw: unknown): EvalResultData {
     preview: clip(value.preview, 8000),
     durationMs: Math.max(0, number(value.durationMs)),
   };
-  if (value.value !== undefined) result.value = sanitizeDebugValue(value.value);
+  if (value.value !== undefined) {
+    const sanitized = sanitizeEvaluation(value.value);
+    result.value = sanitized;
+    if (sanitized && typeof sanitized === "object")
+      result.preview = JSON.stringify(sanitized).slice(0, 8000);
+    else if (typeof sanitized === "string") result.preview = sanitized.slice(0, 8000);
+  }
   if (value.isError === true) result.isError = true;
   if (string(value.errorMessage)) result.errorMessage = clip(value.errorMessage, 4000);
   const debug = normalizeProbeDebug(value.debugInfo);
@@ -263,6 +300,14 @@ function prepare(input: WorkbookRequest): Prepared {
           "invalid_request",
           "address must be an A1 reference such as B2, A1:D20, Sheet1!A:C or 'My Sheet'!1:5.",
         );
+      if (input.address?.includes("!") && input.sheetName !== undefined) {
+        const qualifier = input.address
+          .slice(0, input.address.lastIndexOf("!"))
+          .replace(/^'|'$/g, "")
+          .replaceAll("''", "'");
+        if (qualifier.toLowerCase() !== input.sheetName.toLowerCase())
+          return refuse("invalid_request", "The sheet in address must match sheetName.");
+      }
       if (input.name !== undefined && !DEFINED_NAME.test(input.name))
         return refuse("invalid_request", "name is not a valid defined name.");
       return accept({
@@ -314,8 +359,8 @@ export async function runWorkbook(
       ok: false,
       ...base(clientId),
       error: {
-        code: redactDebugText(error.code, 80) || "failed",
-        message: redactDebugText(error.message, 4000),
+        code: redactProbeText(error.code, 80) || "failed",
+        message: redactProbeText(error.message, 4000),
       },
     };
   };
@@ -350,11 +395,11 @@ export async function runWorkbook(
   }
   let size: number;
   try {
-    size = JSON.stringify(result).length;
+    size = Buffer.byteLength(JSON.stringify(result));
   } catch {
     size = Infinity;
   }
-  if (size > MAX_RESULT_CHARS)
+  if (size > MAX_RESULT_BYTES)
     return failed(outcome.clientId, {
       code: "too_large",
       message: "The result exceeded the size limit. Narrow the range, selector or expression.",

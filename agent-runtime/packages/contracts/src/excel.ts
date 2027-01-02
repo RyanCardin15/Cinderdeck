@@ -188,7 +188,6 @@ export const EXCEL_PROBE_PATH = "/__cinderdeck";
 export const EXCEL_PROBE_SCRIPT_PATH = "/__cinderdeck/excel-probe.js";
 export const EXCEL_PROBE_EVENTS_PATH = "/__cinderdeck/excel-probe/events";
 export const EXCEL_PROBE_CHANNEL_PATH = "/__cinderdeck/excel-probe/channel";
-export const EXCEL_PROBE_STREAM_PATH = "/__cinderdeck/excel-probe/stream";
 export const EXCEL_PROBE_HEADER = "x-cinderdeck-probe";
 
 export const ProbeEventKind = Schema.Literals([
@@ -930,6 +929,9 @@ export const ExcelSessionStreamEvent = Schema.Struct({
 });
 export type ExcelSessionStreamEvent = typeof ExcelSessionStreamEvent.Type;
 
+// Excel as the computer-use list of allowed apps names it.
+export const EXCEL_APP_NAME = "Microsoft Excel";
+
 export const ExternalDebugErrorReason = Schema.Literals([
   "invalid_endpoint",
   "unavailable",
@@ -943,6 +945,9 @@ export const ExternalDebugErrorReason = Schema.Literals([
   "too_large",
   "screen_permission",
   "accessibility_permission",
+  "automation_permission",
+  // The user has not allowed agents to use the app.
+  "access_denied",
   "native_unavailable",
   "app_missing",
 ]);
@@ -1092,6 +1097,8 @@ export const WorkbookSnapshotData = Schema.Struct({
   selection: Schema.optionalKey(Schema.NullOr(WorkbookRangeData)),
   tables: Schema.Array(WorkbookTableInfo).check(Schema.isMaxLength(100)),
   namedItems: Schema.Array(WorkbookNamedItemInfo).check(Schema.isMaxLength(200)),
+  truncated: Schema.optionalKey(Schema.Boolean),
+  warnings: Schema.optionalKey(Schema.Array(wbShort).check(Schema.isMaxLength(12))),
   capturedAt: wbFinite,
 });
 export type WorkbookSnapshotData = typeof WorkbookSnapshotData.Type;
@@ -1157,9 +1164,9 @@ export type RangeIncludeField = typeof RangeIncludeField.Type;
 export const WorkbookReadRequest = Schema.Struct({
   action: Schema.Literals(["snapshot", "readRange", "domSummary", "clients"]),
   clientId: Schema.optionalKey(wbId),
-  previewRows: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 50 }))),
+  previewRows: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 500 }))),
   previewColumns: Schema.optionalKey(
-    Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 26 })),
+    Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 100 })),
   ),
   address: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(240))),
   name: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(240))),
@@ -1190,9 +1197,9 @@ export type WorkbookEvalRequest = typeof WorkbookEvalRequest.Type;
 export const WorkbookRequest = Schema.Struct({
   action: Schema.Literals(["snapshot", "readRange", "domSummary", "clients", "eval", "reload"]),
   clientId: Schema.optionalKey(wbId),
-  previewRows: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 50 }))),
+  previewRows: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 500 }))),
   previewColumns: Schema.optionalKey(
-    Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 26 })),
+    Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 100 })),
   ),
   address: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(240))),
   name: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(240))),
@@ -1314,3 +1321,347 @@ export const DoctorResult = Schema.Struct({
   fixResult: Schema.optionalKey(Schema.NullOr(DoctorFixResult)),
 });
 export type DoctorResult = typeof DoctorResult.Type;
+
+// Live workbooks: reading and editing what is open in Excel for Mac, with no add-in.
+const liveText = (maximum: number) => Schema.String.check(Schema.isMaxLength(maximum));
+
+// A formula starts with "=". Text that would read as one starts with an apostrophe.
+export const ExcelCell = Schema.NullOr(
+  Schema.Union([liveText(32_767), Schema.Finite, Schema.Boolean]),
+);
+export type ExcelCell = typeof ExcelCell.Type;
+
+export const ExcelLiveBook = Schema.Struct({
+  name: liveText(300),
+  path: Schema.NullOr(liveText(4096)),
+  saved: Schema.NullOr(Schema.Boolean),
+  readOnly: Schema.NullOr(Schema.Boolean),
+});
+export type ExcelLiveBook = typeof ExcelLiveBook.Type;
+
+export const ExcelLiveSheet = Schema.Struct({
+  name: liveText(300),
+  // Empty when nothing on the sheet has been used.
+  used: liveText(60),
+  visible: Schema.Boolean,
+  protected: Schema.Boolean,
+});
+export type ExcelLiveSheet = typeof ExcelLiveSheet.Type;
+
+const ExcelPlace = Schema.Struct({
+  book: liveText(300),
+  sheet: liveText(300),
+  address: liveText(60),
+});
+
+export const ExcelEditOp = Schema.Union([
+  Schema.Struct({
+    op: Schema.Literal("set"),
+    range: liveText(400).annotate({
+      description: "Sheet1!B2 or Sheet1!B2:D4. One cell anchors rows of any size.",
+    }),
+    rows: Schema.Array(Schema.Array(ExcelCell)).annotate({
+      description:
+        'Rows of cells. null leaves a cell as it is; "" clears it. 2026-01-31 becomes a date. Other text stays text: for 10% send 0.1 and set a numberFormat.',
+    }),
+  }),
+  Schema.Struct({
+    op: Schema.Literal("fill"),
+    range: liveText(400),
+    value: ExcelCell.annotate({
+      description: "One value, or the first cell's formula; it adjusts across the range.",
+    }),
+  }),
+  Schema.Struct({
+    op: Schema.Literal("copy"),
+    from: liveText(400),
+    to: liveText(400).annotate({ description: "The top-left cell, or a range to repeat into." }),
+  }),
+  Schema.Struct({ op: Schema.Literal("clear"), range: liveText(400) }),
+  Schema.Struct({
+    op: Schema.Literal("format"),
+    range: liveText(400),
+    numberFormat: Schema.optionalKey(
+      liveText(255).annotate({ description: 'An en-US Excel format, such as "#,##0.00".' }),
+    ),
+    bold: Schema.optionalKey(Schema.Boolean),
+    italic: Schema.optionalKey(Schema.Boolean),
+    wrap: Schema.optionalKey(Schema.Boolean),
+    color: Schema.optionalKey(liveText(7).annotate({ description: "#RRGGBB" })),
+    fill: Schema.optionalKey(liveText(7).annotate({ description: '#RRGGBB or "none"' })),
+    align: Schema.optionalKey(Schema.Literals(["left", "center", "right", "general"])),
+    columnWidth: Schema.optionalKey(
+      Schema.Union([Schema.Finite, Schema.Literal("auto")]).annotate({
+        description: "Characters, or auto to fit the contents.",
+      }),
+    ),
+  }),
+  Schema.Struct({
+    op: Schema.Literals(["insert", "delete"]),
+    range: liveText(400).annotate({
+      description: "Whole rows (Sheet1!5:7) or whole columns (Sheet1!C:D).",
+    }),
+  }),
+  Schema.Struct({ op: Schema.Literal("addSheet"), sheet: liveText(31) }),
+  Schema.Struct({
+    op: Schema.Literal("renameSheet"),
+    sheet: liveText(300),
+    to: liveText(31),
+  }),
+  Schema.Struct({
+    op: Schema.Literal("name"),
+    name: liveText(255),
+    refersTo: Schema.NullOr(liveText(1000)).annotate({
+      description: "Such as Sheet1!$B$2. null deletes the name.",
+    }),
+  }),
+  Schema.Struct({
+    op: Schema.Literal("chart"),
+    range: liveText(400).annotate({ description: "The data, including its header cells." }),
+    type: Schema.Literals([
+      "column",
+      "stackedColumn",
+      "bar",
+      "stackedBar",
+      "line",
+      "area",
+      "pie",
+      "scatter",
+    ]),
+    name: liveText(80),
+    title: Schema.optionalKey(liveText(200)),
+    at: Schema.optionalKey(
+      liveText(400).annotate({ description: "Its top-left cell. Defaults beside the data." }),
+    ),
+  }),
+]);
+export type ExcelEditOp = typeof ExcelEditOp.Type;
+
+const openBook = {
+  book: Schema.optionalKey(
+    liveText(300).annotate({
+      description: "Name of an open workbook. May be left out when only one is open.",
+    }),
+  ),
+};
+
+// What an agent asks of the workbooks open in Excel.
+export const ExcelCellsRequest = Schema.Struct({
+  action: Schema.Literals(["books", "map", "read", "find"]),
+  ...openBook,
+  ranges: Schema.optionalKey(
+    Schema.Array(liveText(400)).check(Schema.isMaxLength(40)).annotate({
+      description:
+        'For read: sheet-qualified ranges, whole sheets, names, or "selection" for what the user has selected.',
+    }),
+  ),
+  detail: Schema.optionalKey(
+    Schema.Literals(["all", "inputs", "none", "formats"]).annotate({
+      description:
+        "For read. all (default): formulas and every value. inputs: formulas and typed values, without results. none: formulas and a summary per column with counts, range, sum and samples, for large sheets. formats: number formats, fonts, fills and widths instead of contents.",
+    }),
+  ),
+  text: Schema.optionalKey(
+    liveText(500).annotate({ description: "For find: text in a value or formula, any case." }),
+  ),
+  maxChars: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 1_000, maximum: 80_000 })).annotate({
+      description: "For read: the size of the reply. Defaults to 24000.",
+    }),
+  ),
+});
+export type ExcelCellsRequest = typeof ExcelCellsRequest.Type;
+
+export const ExcelEditRequest = Schema.Struct({
+  action: Schema.Literals(["apply", "revert", "whatIf"]),
+  ...openBook,
+  label: Schema.optionalKey(
+    liveText(200).annotate({ description: "For apply: what the edit does, shown to the user." }),
+  ),
+  ops: Schema.optionalKey(
+    Schema.Array(ExcelEditOp).check(Schema.isMaxLength(200)).annotate({
+      description: "For apply: steps in order. After an insert or delete, use the new addresses.",
+    }),
+  ),
+  dryRun: Schema.optionalKey(
+    Schema.Boolean.annotate({ description: "For apply: report the effect, change nothing." }),
+  ),
+  change: Schema.optionalKey(liveText(40).annotate({ description: "For revert: the change id." })),
+  inputs: Schema.optionalKey(
+    Schema.Array(liveText(400))
+      .check(Schema.isMaxLength(20))
+      .annotate({ description: "For whatIf: the cells to vary." }),
+  ),
+  cases: Schema.optionalKey(
+    Schema.Array(Schema.Array(ExcelCell))
+      .check(Schema.isMaxLength(200))
+      .annotate({ description: "For whatIf: one list of input values per case." }),
+  ),
+  outputs: Schema.optionalKey(
+    Schema.Array(liveText(400))
+      .check(Schema.isMaxLength(50))
+      .annotate({ description: "For whatIf: the cells to report." }),
+  ),
+});
+export type ExcelEditRequest = typeof ExcelEditRequest.Type;
+
+export const ExcelAnalyzeRequest = Schema.Struct({
+  action: Schema.Literals(["issues", "precedents", "dependents", "checkpoint", "diff", "changes"]),
+  ...openBook,
+  range: Schema.optionalKey(
+    liveText(400).annotate({ description: "For precedents and dependents: the cell to trace." }),
+  ),
+  depth: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 12 })).annotate({
+      description: "For precedents and dependents. Defaults to 3.",
+    }),
+  ),
+  since: Schema.optionalKey(
+    liveText(40).annotate({ description: "For diff: a checkpoint id. Defaults to your latest." }),
+  ),
+});
+export type ExcelAnalyzeRequest = typeof ExcelAnalyzeRequest.Type;
+
+export const ExcelChange = Schema.Struct({
+  id: liveText(40),
+  at: Schema.Number,
+  threadId: Schema.NullOr(ThreadId),
+  book: liveText(300),
+  label: liveText(200),
+  state: Schema.Literals(["applied", "reverted"]),
+  // What it touched, as sheet-qualified addresses or short phrases.
+  places: Schema.Array(liveText(400)).check(Schema.isMaxLength(50)),
+  cells: NonNegativeInt,
+  formulas: NonNegativeInt,
+  // Formulas that became plain values, and cells that now show an error they did not before.
+  replacedFormulas: NonNegativeInt,
+  newErrors: NonNegativeInt,
+  notes: Schema.Array(liveText(1000)).check(Schema.isMaxLength(20)),
+});
+export type ExcelChange = typeof ExcelChange.Type;
+
+export const ExcelChangeBlock = Schema.Struct({
+  sheet: liveText(300),
+  row: PositiveInt,
+  column: PositiveInt,
+  before: Schema.Array(Schema.Array(ExcelCell)),
+  after: Schema.Array(Schema.Array(ExcelCell)),
+  // Whether the change was larger than the part carried here.
+  clipped: Schema.Boolean,
+});
+export type ExcelChangeBlock = typeof ExcelChangeBlock.Type;
+
+export const ExcelIssue = Schema.Struct({
+  kind: Schema.Literals([
+    "error",
+    "inconsistent-formula",
+    "overwritten-formula",
+    "hardcoded-number",
+    "number-as-text",
+    "circular",
+    "volatile",
+    "whole-column",
+    "external-link",
+  ]),
+  severity: Schema.Literals(["high", "medium", "low"]),
+  sheet: liveText(300),
+  address: liveText(60),
+  detail: liveText(1000),
+  count: NonNegativeInt,
+  affected: Schema.optionalKey(NonNegativeInt),
+});
+export type ExcelIssue = typeof ExcelIssue.Type;
+
+export const ExcelTraceNode = Schema.Struct({
+  sheet: liveText(300),
+  address: liveText(60),
+  depth: PositiveInt,
+  formula: Schema.optionalKey(Schema.String),
+  value: Schema.optionalKey(ExcelCell),
+  via: Schema.optionalKey(Schema.String),
+  typed: Schema.optionalKey(Schema.String),
+});
+export type ExcelTraceNode = typeof ExcelTraceNode.Type;
+
+export const ExcelLiveRange = Schema.Struct({
+  book: liveText(300),
+  sheet: liveText(300),
+  address: liveText(60),
+  row: PositiveInt,
+  column: PositiveInt,
+  // What is stored, what it evaluates to, and how Excel displays it.
+  cells: Schema.Array(Schema.Array(ExcelCell)),
+  values: Schema.Array(Schema.Array(ExcelCell)),
+  text: Schema.Array(Schema.Array(Schema.String)),
+});
+export type ExcelLiveRange = typeof ExcelLiveRange.Type;
+
+// Everything a panel shows about Excel without asking, sent when it changes.
+export const ExcelLiveStatus = Schema.Struct({
+  running: Schema.Boolean,
+  automation: Schema.Literals(["granted", "denied", "undetermined", "unknown"]),
+  books: Schema.Array(ExcelLiveBook).check(Schema.isMaxLength(50)),
+  selection: Schema.NullOr(ExcelPlace),
+  // Whether the user has stopped agents from editing.
+  paused: Schema.Boolean,
+  changes: Schema.Array(ExcelChange).check(Schema.isMaxLength(200)),
+  // Why the rest may be out of date, such as Excel showing a dialog.
+  problem: Schema.NullOr(liveText(1000)),
+});
+export type ExcelLiveStatus = typeof ExcelLiveStatus.Type;
+
+export const ExcelLiveSubscribeInput = Schema.Struct({
+  threadId: Schema.optionalKey(ThreadId),
+});
+
+const liveBook = { book: liveText(300) };
+const liveThread = { threadId: Schema.optionalKey(ThreadId) };
+export const ExcelLiveRequest = Schema.Union([
+  // Asks macOS for permission to control Excel, which shows the system prompt once.
+  Schema.Struct({ action: Schema.Literal("allow"), ...liveThread }),
+  Schema.Struct({ action: Schema.Literal("sheets"), ...liveBook, ...liveThread }),
+  Schema.Struct({
+    action: Schema.Literal("range"),
+    ...liveBook,
+    sheet: liveText(300),
+    row: PositiveInt,
+    column: PositiveInt,
+    rows: PositiveInt.check(Schema.isLessThanOrEqualTo(200)),
+    columns: PositiveInt.check(Schema.isLessThanOrEqualTo(60)),
+    ...liveThread,
+  }),
+  // Shows a range in Excel, without bringing Excel forward.
+  Schema.Struct({
+    action: Schema.Literal("show"),
+    ...liveBook,
+    sheet: liveText(300),
+    address: liveText(60),
+    ...liveThread,
+  }),
+  Schema.Struct({ action: Schema.Literal("issues"), ...liveBook, ...liveThread }),
+  Schema.Struct({
+    action: Schema.Literal("trace"),
+    ...liveBook,
+    sheet: liveText(300),
+    address: liveText(60),
+    direction: Schema.Literals(["precedents", "dependents"]),
+    ...liveThread,
+  }),
+  Schema.Struct({ action: Schema.Literal("change"), id: liveText(40), ...liveThread }),
+  Schema.Struct({ action: Schema.Literal("revert"), id: liveText(40), ...liveThread }),
+  Schema.Struct({ action: Schema.Literal("pause"), paused: Schema.Boolean, ...liveThread }),
+]);
+export type ExcelLiveRequest = typeof ExcelLiveRequest.Type;
+
+export const ExcelLiveResult = Schema.Struct({
+  sheets: Schema.optionalKey(Schema.Array(ExcelLiveSheet)),
+  range: Schema.optionalKey(ExcelLiveRange),
+  issues: Schema.optionalKey(Schema.Array(ExcelIssue)),
+  // What a scan could not check, such as sheets beyond its size limit.
+  unchecked: Schema.optionalKey(Schema.Array(Schema.String)),
+  trace: Schema.optionalKey(Schema.Array(ExcelTraceNode)),
+  truncated: Schema.optionalKey(Schema.Boolean),
+  change: Schema.optionalKey(ExcelChange),
+  blocks: Schema.optionalKey(Schema.Array(ExcelChangeBlock)),
+});
+export type ExcelLiveResult = typeof ExcelLiveResult.Type;

@@ -1,6 +1,6 @@
-// @effect-diagnostics nodeBuiltinImport:off
-// @effect-diagnostics preferSchemaOverJson:off
+// oxlint-disable effecttsgo/node-builtin-import -- spawns the real helper when it is built
 import * as NodeChildProcess from "node:child_process";
+import * as NodeEvents from "node:events";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
@@ -137,8 +137,11 @@ function helper() {
   let data: (chunk: Buffer) => void = () => undefined;
   const listeners: Partial<Record<"error" | "exit", () => void>> = {};
   let killed = 0;
+  // A real emitter, so an error nobody listens for throws as it does on a real pipe.
+  const pipe = new NodeEvents.EventEmitter();
   const process: MacHelperProcess = {
     stdin: {
+      on: (event, listener) => pipe.on(event, listener),
       write: (text, callback) => {
         sent.push(JSON.parse(text) as Sent);
         callback?.();
@@ -175,6 +178,7 @@ function helper() {
     killed: () => killed,
     closed: () => closed,
     exit: () => listeners.exit?.(),
+    breakPipe: () => pipe.emit("error", new Error("write EPIPE")),
   };
 }
 const reason = (promise: Promise<unknown>) =>
@@ -348,7 +352,12 @@ describe("Mac helper broker", () => {
     h.reply(h.sent[0]!.id, {});
     const peer = await connecting;
     const click = peer.call("Native.click", { x: 0.1, y: 0.2 });
-    expect(h.sent.at(-1)?.params).toEqual({ x: 0.1, y: 0.2, targetId: "mac:1:2" });
+    expect(h.sent.at(-1)?.params).toEqual({
+      x: 0.1,
+      y: 0.2,
+      targetId: "mac:1:2",
+      deadline: expect.any(Number),
+    });
     h.reply(h.sent.at(-1)!.id, { accepted: true });
     expect(await click).toEqual({ accepted: true });
     // The helper announces that the window went away.
@@ -386,6 +395,53 @@ describe("Mac helper broker", () => {
     expect(await pending).toBe("disconnected");
     expect(lost).toBe(1);
     expect(h.closed()).toBe(1);
+  });
+
+  it("survives writing to a helper that has already died", async () => {
+    const h = helper();
+    const pending = reason(h.broker.call("Native.list"));
+    // Each write in flight fails separately, and the exit may be reported after them.
+    h.breakPipe();
+    h.breakPipe();
+    h.exit();
+    expect(await pending).toBe("disconnected");
+    expect(h.closed()).toBe(1);
+  });
+
+  it("tells the helper when each caller stops waiting", async () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    const h = helper();
+    const click = reason(h.broker.call("Native.click", { targetId: "mac:1:2" }));
+    const frame = reason(h.broker.call("Native.frame", { targetId: "mac:1:2", waitMs: 1000 }));
+    const write = reason(h.broker.call("Excel.write", { book: "Book1", rows: [[1]] }));
+    // A write that starts after its caller gave up could be made twice.
+    expect(h.sent.map((entry) => entry.params.deadline)).toEqual([1_010_000, 1_005_000, 1_120_000]);
+    expect(h.sent[2]!.params).toMatchObject({ book: "Book1", rows: [[1]] });
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(await Promise.all([click, frame, write])).toEqual(["timeout", "timeout", "timeout"]);
+  });
+
+  it("lets go of a window whose attach timed out, so it can be attached again", async () => {
+    vi.useFakeTimers();
+    const h = helper();
+    const attach = () =>
+      connectMacWindow(
+        h.broker,
+        "mac:1:2",
+        () => undefined,
+        () => undefined,
+      );
+    const failed = reason(attach());
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await failed).toBe("timeout");
+    const again = attach();
+    expect(h.sent.map((entry) => entry.method)).toEqual([
+      "Native.attach",
+      "Native.detach",
+      "Native.attach",
+    ]);
+    h.reply(h.sent[2]!.id, { attached: true });
+    (await again).close();
   });
 
   it("speaks JSON-line protocol with the compiled Mac helper binary when present", async () => {

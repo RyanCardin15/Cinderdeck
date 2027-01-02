@@ -1,22 +1,56 @@
 import {
+  EXCEL_APP_NAME,
   EXCEL_EXTERNAL_APP,
+  ExternalDebugError,
   type DoctorRequest,
 } from "@t3tools/contracts/excel";
 import * as Effect from "effect/Effect";
 
+import * as ExcelLive from "../../../excel/ExcelLive.ts";
 import * as ExternalDebug from "../../../excel/ExternalDebug.ts";
+import * as ServerSettings from "../../../serverSettings.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { ExcelReadToolkit, ExcelStandardToolkit, ExcelToolkit } from "./tools.ts";
 
-const actorForCaller = Effect.gen(function* () {
+const callerThread = Effect.gen(function* () {
   const scope = yield* McpInvocationContext.McpInvocationContext;
   const threadScope = yield* McpInvocationContext.requireThreadScope(
     scope,
     "Cinderdeck Excel tools",
   );
-  return ExternalDebug.externalDebugThreadOwner(threadScope.thread.threadId);
+  return threadScope.thread.threadId;
 });
+const actorForCaller = Effect.map(callerThread, ExternalDebug.externalDebugThreadOwner);
+
+// Reading and editing any open workbook is operating a Mac app, so it takes the same permission
+// as computer use, and the user's list of allowed apps applies. Settings are read on every call:
+// turning access off stops the next one.
+const liveCaller = Effect.gen(function* () {
+  yield* McpInvocationContext.requireMcpCapability("computer").pipe(
+    Effect.mapError((cause) => denied("Computer use is off for this thread.", cause)),
+  );
+  const settings = yield* (yield* ServerSettings.ServerSettingsService).getSettings.pipe(
+    Effect.mapError((cause) => denied("The computer use settings could not be read.", cause)),
+  );
+  if (!settings.enableAgentComputerAccess)
+    return yield* denied("The user has turned computer use off.");
+  if (
+    !settings.computerUseAllowAllApps &&
+    !settings.computerUseAllowedApps.includes(EXCEL_APP_NAME)
+  )
+    return yield* denied(
+      `The user has not allowed agents to use ${EXCEL_APP_NAME}. They can in Settings > Excel.`,
+    );
+  return yield* callerThread;
+});
+const denied = (detail: string, cause?: unknown) =>
+  new ExternalDebugError({
+    reason: "access_denied",
+    detail,
+    ...(cause === undefined ? {} : { cause }),
+  });
+const liveActor = Effect.map(liveCaller, ExternalDebug.externalDebugThreadOwner);
 
 const doctor = Effect.fn("ExcelToolkit.doctor")(function* (input: DoctorRequest) {
   const actor = yield* actorForCaller;
@@ -101,6 +135,28 @@ const handlers = {
       const actor = yield* actorForCaller;
       const debug = yield* ExternalDebug.ExternalDebug;
       return yield* debug.benchmark(actor, input);
+    }),
+  ),
+
+  cinderdeck_excel_cells: McpToolAccess.readsAsCaller((input) =>
+    Effect.gen(function* () {
+      const live = yield* ExcelLive.ExcelLive;
+      return yield* live.cells(yield* liveActor, input);
+    }),
+  ),
+
+  cinderdeck_excel_edit: McpToolAccess.actsAsCaller((input) =>
+    Effect.gen(function* () {
+      const threadId = yield* liveCaller;
+      const live = yield* ExcelLive.ExcelLive;
+      return yield* live.edit(ExternalDebug.externalDebugThreadOwner(threadId), threadId, input);
+    }),
+  ),
+
+  cinderdeck_excel_analyze: McpToolAccess.readsAsCaller((input) =>
+    Effect.gen(function* () {
+      const live = yield* ExcelLive.ExcelLive;
+      return yield* live.analyze(yield* liveActor, input);
     }),
   ),
 

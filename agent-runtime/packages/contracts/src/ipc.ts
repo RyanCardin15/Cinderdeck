@@ -1124,6 +1124,7 @@ export const SystemSettingsPaneSchema = Schema.Literals([
   "screen-recording",
   "accessibility",
   "app-management",
+  "automation",
 ]);
 export type SystemSettingsPane = typeof SystemSettingsPaneSchema.Type;
 

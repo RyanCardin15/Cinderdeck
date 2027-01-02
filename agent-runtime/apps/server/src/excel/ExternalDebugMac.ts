@@ -1,17 +1,13 @@
-// @effect-diagnostics nodeBuiltinImport:off
-// @effect-diagnostics globalTimers:off
-// @effect-diagnostics globalTimersInEffect:off
-// @effect-diagnostics preferSchemaOverJson:off
+// oxlint-disable effecttsgo/node-builtin-import -- owns a helper process outside Effect
+// oxlint-disable effecttsgo/global-timers -- call timeouts run outside Effect
+// oxlint-disable effecttsgo/global-date -- deadlines are compared with the helper's own clock
 // Native macOS window boundary: bounded JSON lines, and binary frames, with the bundled
 // ScreenCaptureKit helper. A call that times out fails alone; other sessions keep running.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
-import type {
-  ExternalDebugError,
-  MacPermissionsStatus,
-} from "@t3tools/contracts/excel";
+import type { ExternalDebugError, MacPermissionsStatus } from "@t3tools/contracts/excel";
 import {
   array,
   externalDebugFailure,
@@ -28,6 +24,9 @@ function helperFailure(value: unknown, detail?: string): ExternalDebugError {
   switch (value) {
     case "screen_permission":
     case "accessibility_permission":
+    case "automation_permission":
+    case "disconnected":
+    case "timeout":
     case "target_missing":
     case "invalid_command":
     case "app_missing":
@@ -86,6 +85,7 @@ export interface MacHelperProcess {
   readonly stdin: {
     write(data: string, callback?: (error?: Error | null) => void): unknown;
     end(): unknown;
+    on?(event: "error", listener: () => void): unknown;
   };
   readonly stdout: { on(event: "data", listener: (chunk: Buffer) => void): unknown };
   once(event: "error" | "exit", listener: () => void): unknown;
@@ -127,6 +127,8 @@ const DEFAULT_CALL_TIMEOUTS: Readonly<Record<string, number>> = {
   "Native.appInfo": 3_000,
   "Native.permissions": 3_000,
 };
+// One workbook call is several Apple Events, each with its own limit in the helper.
+const EXCEL_TIMEOUT_MS = 120_000;
 const MAX_CONTROL_CALLS = 16;
 const FRAME_GRACE_MS = 4_000;
 const FRAME_TIMEOUTS_BEFORE_RESTART = 2;
@@ -217,7 +219,8 @@ export function createMacBroker(
       const timeoutMs =
         frame !== null
           ? Math.max(0, number(params.waitMs)) + FRAME_GRACE_MS
-          : (timeouts[method] ?? defaultTimeoutMs);
+          : (timeouts[method] ??
+            (method.startsWith("Excel.") ? EXCEL_TIMEOUT_MS : defaultTimeoutMs));
       const timer = setTimeout(() => {
         const timeout = externalDebugFailure("timeout", `Native helper call ${method} timed out.`);
         settle(id)?.reject(timeout);
@@ -229,7 +232,11 @@ export function createMacBroker(
       timer.unref();
       pending.set(id, { resolve, reject, timer, frame });
       if (frame !== null) frames.set(frame, id);
-      child.stdin.write(JSON.stringify({ id, method, params }) + "\n", (error) => {
+      // The helper starts nothing after this moment: by then the caller has been told that
+      // it failed and may have tried again.
+      const deadline = Date.now() + timeoutMs;
+      const request = { id, method, params: { ...params, deadline } };
+      child.stdin.write(JSON.stringify(request) + "\n", (error) => {
         if (error) stop(externalDebugFailure("disconnected"));
       });
     });
@@ -260,6 +267,9 @@ export function createMacBroker(
       stop(helperFailure(message.error, string(message.detail) || undefined));
   };
 
+  // A write that lands after the helper died fails on the pipe itself; unheard, that would
+  // end the whole server.
+  child.stdin.on?.("error", () => stop(externalDebugFailure("disconnected")));
   child.once("error", () => stop(externalDebugFailure("native_unavailable")));
   child.once("exit", () => stop(externalDebugFailure("disconnected")));
   child.stdout.on("data", (chunk: Buffer | string) => {
@@ -340,12 +350,19 @@ export async function connectMacWindow(
       disconnected();
     }
   };
+  const release = () =>
+    void connection
+      .call("Native.detach", { targetId })
+      .catch(() => {})
+      .finally(connection.idle);
   connection.links.set(targetId, { event, disconnected: notify });
   try {
     await connection.call("Native.attach", { targetId });
   } catch (cause) {
     connection.links.delete(targetId);
-    connection.idle();
+    // The helper may still finish an attach that timed out here, and would then refuse the
+    // next one for a window it already has.
+    release();
     throw cause;
   }
   return {
@@ -357,13 +374,20 @@ export async function connectMacWindow(
       if (closed) return;
       notify();
       connection.links.delete(targetId);
-      void connection
-        .call("Native.detach", { targetId })
-        .catch(() => {})
-        .finally(connection.idle);
+      release();
     },
   };
 }
+
+// Workbook calls need no attached window: they address Excel itself. They wait their turn here,
+// because the helper serves one at a time and the broker refuses what piles up. A refusal in the
+// middle of an edit would also keep the edit from being taken back.
+let excelTail: Promise<unknown> = Promise.resolve();
+export const callExcel: DebugPeer["call"] = (method, params) => {
+  const next = excelTail.then(async () => (await getBroker()).call(method, params));
+  excelTail = next.catch(() => undefined);
+  return next;
+};
 
 export const macWindowTransport: DebugTransport = {
   open: async (bundleId) => {

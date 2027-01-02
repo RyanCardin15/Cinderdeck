@@ -1,8 +1,4 @@
-// @effect-diagnostics globalTimers:off
-// @effect-diagnostics globalTimersInEffect:off
-// @effect-diagnostics globalFetch:off
-// @effect-diagnostics globalFetchInEffect:off
-// @effect-diagnostics preferSchemaOverJson:off
+// oxlint-disable effecttsgo/global-timers, effecttsgo/global-fetch -- a callback-based WebSocket adapter that owns its deadlines outside the Effect runtime
 // Loopback-only CDP WebSocket adapter with URL stripping and credential redaction.
 import {
   ExternalDebugError,
@@ -36,6 +32,9 @@ const DEFAULT_ERROR_DETAILS: Record<ExternalDebugErrorReason, string> = {
   too_large: "The debug response exceeded the safety size limit.",
   screen_permission: "macOS Screen Recording permission is required to capture windows.",
   accessibility_permission: "macOS Accessibility permission is required to send native input.",
+  automation_permission:
+    "Allow control of Microsoft Excel in System Settings > Privacy & Security > Automation.",
+  access_denied: "The user has not allowed agents to use this app.",
   native_unavailable: "The macOS native window helper binary is unavailable on this host.",
   app_missing: "The requested macOS application could not be found.",
 };

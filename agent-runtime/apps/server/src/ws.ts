@@ -291,6 +291,7 @@ import { batchRpcFrames } from "./rpcFrameSocket.ts";
 import { withSocketHeartbeat } from "./socketHeartbeat.ts";
 import * as ServerBrowser from "./preview/ServerBrowser.ts";
 import * as DeviceService from "./device/DeviceService.ts";
+import * as ExcelLive from "./excel/ExcelLive.ts";
 import * as ExternalDebug from "./excel/ExternalDebug.ts";
 import { remoteSshDeviceHosts } from "./device/localSshDeviceHost.ts";
 import * as PreviewManager from "./preview/Manager.ts";
@@ -3527,15 +3528,19 @@ const layerWsRpc = (
         const pullRequestSync = yield* PullRequestSyncReactor.PullRequestSyncReactor;
         const deviceService = yield* DeviceService.DeviceService;
         const externalDebugOption = yield* Effect.serviceOption(ExternalDebug.ExternalDebug);
-        const requireExternalDebug = Effect.fromOption(externalDebugOption).pipe(
-          Effect.mapError(
-            () =>
-              new ExternalDebugError({
-                reason: "unavailable",
-                detail: "Excel integration service is not available.",
-              }),
-          ),
-        );
+        const requireExcelService = <A>(service: Option.Option<A>) =>
+          Effect.fromOption(service).pipe(
+            Effect.mapError(
+              (cause) =>
+                new ExternalDebugError({
+                  reason: "unavailable",
+                  detail: "Excel integration service is not available.",
+                  cause,
+                }),
+            ),
+          );
+        const requireExternalDebug = requireExcelService(externalDebugOption);
+        const excelLiveOption = yield* Effect.serviceOption(ExcelLive.ExcelLive);
         const excelActor = (threadId?: string) =>
           threadId ? ExternalDebug.externalDebugThreadOwner(threadId) : "external-debug:workspace";
         const orchestrationEngine = yield* Orchestrator.OrchestratorV2;
@@ -5257,6 +5262,15 @@ const layerWsRpc = (
             ),
           [WS_METHODS.excelPermissions]: (_input) =>
             Effect.flatMap(requireExternalDebug, (service) => service.permissions()),
+          [WS_METHODS.excelLive]: (input) =>
+            Effect.flatMap(requireExcelService(excelLiveOption), (service) =>
+              service.request(excelActor(input.threadId), input),
+            ),
+          [WS_METHODS.subscribeExcelLive]: (input) =>
+            Option.match(excelLiveOption, {
+              onNone: () => Stream.empty,
+              onSome: (service) => service.subscribe(excelActor(input.threadId)),
+            }),
           [WS_METHODS.subscribeExcelSessions]: (input) =>
             Option.match(externalDebugOption, {
               onNone: () => Stream.empty,

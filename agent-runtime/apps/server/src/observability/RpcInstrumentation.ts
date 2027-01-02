@@ -315,6 +315,8 @@ const RPC_AGGREGATES = {
   [WS_METHODS.excelDoctor]: "excel",
   [WS_METHODS.subscribeExcelSessions]: "excel",
   [WS_METHODS.subscribeExcelProbe]: "excel",
+  [WS_METHODS.excelLive]: "excel",
+  [WS_METHODS.subscribeExcelLive]: "excel",
 } as const satisfies Readonly<Record<WsRpcMethod, string>>;
 
 /** Every RPC method name. A method tag outside this set is not a name from the code. */

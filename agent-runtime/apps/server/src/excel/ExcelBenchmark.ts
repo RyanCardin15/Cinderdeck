@@ -1,9 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off
-// @effect-diagnostics globalDate:off
-// @effect-diagnostics globalDateInEffect:off
-// @effect-diagnostics globalTimers:off
-// @effect-diagnostics globalTimersInEffect:off
-// @effect-diagnostics preferSchemaOverJson:off
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-date -- Benchmark plans use native timers and timestamped JSON reports stored on the local filesystem.
 // Scripted, repeated Excel interactions measured across three clocks that share wall time:
 // native input dispatch, ScreenCaptureKit repaints, and the add-in probe's Office.js/network events.
 // Learns the 24x24 background noise mask ONCE per run to avoid sleeping settleMs before every step.
@@ -183,6 +178,7 @@ export async function calibrateNoiseMask(
 ): Promise<NoiseMask> {
   const observed = deps.now();
   await deps.sleep(plan.settleMs);
+  if (deps.cancelled()) throw new Error("cancelled");
   const timeline = await deps.timeline(observed);
   return noiseMask(significantChanges(timeline.changes, plan.region));
 }
@@ -199,11 +195,16 @@ export async function measureStep(
   step: BenchmarkStep,
   cachedMask?: NoiseMask | null,
 ): Promise<StepOutcome> {
+  const checkCancelled = () => {
+    if (deps.cancelled()) throw new Error("cancelled");
+  };
+  checkCancelled();
   const settle = step.settleMs ?? plan.settleMs;
   const timeout = step.timeoutMs ?? plan.timeoutMs;
   if (step.action === "wait") {
     const start = deps.now();
     await deps.sleep(step.waitMs ?? 0);
+    checkCancelled();
     return {
       start,
       end: deps.now(),
@@ -218,9 +219,11 @@ export async function measureStep(
   if (plan.paint && (mask === null || mask.coverage > UNUSABLE_COVERAGE)) {
     const observed = deps.now();
     await deps.sleep(settle);
+    checkCancelled();
     mask = noiseMask(significantChanges((await deps.timeline(observed)).changes, plan.region));
   }
   const paintIgnored = (mask?.coverage ?? 0) > UNUSABLE_COVERAGE;
+  checkCancelled();
   const start = await deps.act(step);
   const paints: RepaintChange[] = [];
   const outcome = (end: number, timedOut: boolean): StepOutcome => ({
@@ -242,9 +245,11 @@ export async function measureStep(
       const short = MIN_POLL_MS - (deps.now() - waited);
       if (short > 0) await deps.sleep(short);
     } else await deps.sleep(POLL_MS);
+    checkCancelled();
     const now = deps.now();
     if (plan.paint && !paintIgnored) {
       const timeline = await deps.timeline(since);
+      checkCancelled();
       for (const change of significantChanges(timeline.changes, plan.region)) {
         if (change.t >= start && (!mask || relevantChange(change, mask))) {
           paints.push(change);
@@ -274,7 +279,9 @@ export async function measureStep(
           .map((event) => event.end ?? event.start),
       );
       const quiet = activity.pending === 0 && now - last >= settle;
-      const delivered = activity.clients === 0 || (activity.deliveredThrough ?? 0) >= last;
+      const delivered =
+        activity.clients === 0 ||
+        (activity.deliveredThrough ?? 0) >= last + (deps.flush ? settle : 0);
       if (quiet && delivered) return outcome(last, false);
       // An idle page reports only every couple of seconds; ask instead of waiting for it.
       if (quiet && deps.flush && now - flushedAt >= FLUSH_INTERVAL_MS) {
@@ -467,6 +474,7 @@ export async function runBenchmark(
   };
 
   try {
+    if (deps.cancelled()) throw new Error("cancelled");
     // Learn the background repaint noise mask ONCE for the entire benchmark run.
     let cachedMask: NoiseMask | null = plan.paint ? await calibrateNoiseMask(deps, plan) : null;
 
@@ -475,6 +483,8 @@ export async function runBenchmark(
       for (const step of plan.setup) {
         deps.progress(iteration, `setup: ${step.label}`);
         const setupOutcome = await measureStep(deps, plan, step, cachedMask);
+        if (setupOutcome.timedOut)
+          throw new Error(`Setup step "${step.label}" did not settle in time.`);
         if (setupOutcome.calibratedMask) cachedMask = setupOutcome.calibratedMask;
       }
       for (const step of plan.steps) {
@@ -523,6 +533,7 @@ export async function runBenchmark(
         progress: { iteration: iteration + 1, iterations: plan.warmup + plan.iterations, step: "" },
       });
     }
+    if (deps.cancelled()) throw new Error("cancelled");
     return finish({ state: "completed", finishedAt: deps.now() });
   } catch (cause) {
     const cancelled = deps.cancelled();
@@ -738,7 +749,10 @@ const REPORT_ID = /^bench-[a-z0-9-]{1,100}$/;
  * Reports survive restarts for baseline comparison. Only Cinderdeck-generated files in
  * its own state directory are read, deleted or pruned (newest 100 kept).
  */
+// Legacy files predate thread ownership and are available only in the workspace UI.
+const WORKSPACE_OWNER = "external-debug:workspace";
 export class BenchmarkStore {
+  private readonly owners = new Map<string, string>();
   private readonly reports = new Map<string, BenchmarkReport>();
   private loaded: Promise<void> | null = null;
   private readonly directory: string | null;
@@ -756,16 +770,19 @@ export class BenchmarkStore {
           const value: unknown = JSON.parse(
             await NodeFSP.readFile(NodePath.join(this.directory, name), "utf8"),
           );
-          if (isReport(value) && !this.reports.has(value.id)) {
+          if (isReport(value) && name === `${value.id}.json` && !this.reports.has(value.id)) {
+            const { owner, ...report } = value as BenchmarkReport & { owner?: string };
+            if (owner !== undefined && typeof owner !== "string") continue;
+            this.owners.set(report.id, owner ?? WORKSPACE_OWNER);
             this.reports.set(
               value.id,
-              value.state === "running"
+              report.state === "running"
                 ? {
-                    ...value,
+                    ...report,
                     state: "failed",
                     error: "Cinderdeck restarted during this benchmark.",
                   }
-                : value,
+                : report,
             );
           }
         } catch {
@@ -776,36 +793,40 @@ export class BenchmarkStore {
     return this.loaded;
   }
 
-  async get(id: string): Promise<BenchmarkReport | null> {
+  async get(id: string, actor = WORKSPACE_OWNER): Promise<BenchmarkReport | null> {
     await this.load();
-    return this.reports.get(id) ?? null;
+    return this.owners.get(id) === actor ? (this.reports.get(id) ?? null) : null;
   }
 
-  async list(): Promise<BenchmarkReport[]> {
+  async list(actor = WORKSPACE_OWNER): Promise<BenchmarkReport[]> {
     await this.load();
-    return [...this.reports.values()].toSorted((a, b) => b.createdAt - a.createdAt).slice(0, 100);
+    return [...this.reports.values()]
+      .filter((report) => this.owners.get(report.id) === actor)
+      .toSorted((a, b) => b.createdAt - a.createdAt)
+      .slice(0, 100);
   }
 
   // The most recent finished report carrying the tag: what "compare with baseline" means.
-  async tagged(tag: string): Promise<BenchmarkReport | null> {
+  async tagged(tag: string, actor = WORKSPACE_OWNER): Promise<BenchmarkReport | null> {
     return (
-      (await this.list()).find(
+      (await this.list(actor)).find(
         (report) => report.state === "completed" && report.tags?.includes(tag),
       ) ?? null
     );
   }
 
-  put(report: BenchmarkReport): void {
+  put(report: BenchmarkReport, actor = WORKSPACE_OWNER): void {
+    this.owners.set(report.id, actor);
     this.reports.set(report.id, report);
   }
 
   // Removes a finished report and its file. A running report is left alone.
-  async delete(id: string): Promise<"deleted" | "missing" | "running"> {
-    await this.load();
-    const report = REPORT_ID.test(id) ? this.reports.get(id) : undefined;
+  async delete(id: string, actor = WORKSPACE_OWNER): Promise<"deleted" | "missing" | "running"> {
+    const report = REPORT_ID.test(id) ? await this.get(id, actor) : undefined;
     if (!report) return "missing";
     if (report.state === "running") return "running";
     this.reports.delete(id);
+    this.owners.delete(id);
     if (this.directory) {
       await NodeFSP.rm(NodePath.join(this.directory, `${id}.json`), { force: true }).catch(
         () => undefined,
@@ -815,34 +836,36 @@ export class BenchmarkStore {
   }
 
   // Adds a tag to a finished report; an empty tag clears its tags.
-  async tag(id: string, tag: string): Promise<BenchmarkReport | null> {
-    await this.load();
-    const report = this.reports.get(id);
+  async tag(id: string, tag: string, actor = WORKSPACE_OWNER): Promise<BenchmarkReport | null> {
+    const report = await this.get(id, actor);
     if (!report || report.state === "running") return null;
     const name = tag.trim().slice(0, 80);
     const tags = name ? [...new Set([...(report.tags ?? []), name])].slice(-16) : [];
     const next = { ...report, tags };
-    await this.save(next);
+    await this.save(next, actor);
     return next;
   }
 
-  async save(report: BenchmarkReport): Promise<void> {
+  async save(report: BenchmarkReport, actor = WORKSPACE_OWNER): Promise<void> {
     await this.load();
-    this.reports.set(report.id, report);
-    const sorted = [...this.reports.values()].toSorted((a, b) => b.createdAt - a.createdAt);
+    this.put(report, actor);
+    const sorted = [...this.reports.values()]
+      .filter((item) => item.state !== "running")
+      .toSorted((a, b) => b.createdAt - a.createdAt);
     for (const old of sorted.slice(100)) {
       this.reports.delete(old.id);
+      this.owners.delete(old.id);
       if (this.directory && REPORT_ID.test(old.id)) {
         await NodeFSP.rm(NodePath.join(this.directory, `${old.id}.json`), { force: true }).catch(
           () => undefined,
         );
       }
     }
-    if (!this.directory) return;
+    if (!this.directory || !this.reports.has(report.id)) return;
     await NodeFSP.mkdir(this.directory, { recursive: true });
     const filePath = NodePath.join(this.directory, `${report.id}.json`);
     const tmpPath = `${filePath}.${process.pid}.tmp`;
-    await NodeFSP.writeFile(tmpPath, JSON.stringify(report));
+    await NodeFSP.writeFile(tmpPath, JSON.stringify({ ...report, owner: actor }));
     await NodeFSP.rename(tmpPath, filePath);
   }
 }

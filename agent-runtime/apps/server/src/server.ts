@@ -142,6 +142,7 @@ import * as McpGatewayHttp from "./mcp/McpGatewayHttp.ts";
 import * as PreviewAutomationBroker from "./mcp/PreviewAutomationBroker.ts";
 import * as CinderdeckNativeBridge from "./cinderdeck/NativeBridge.ts";
 import * as DeviceService from "./device/DeviceService.ts";
+import * as ExcelLive from "./excel/ExcelLive.ts";
 import * as ExternalDebug from "./excel/ExternalDebug.ts";
 import * as DeviceHubProxy from "./device/DeviceHubProxy.ts";
 import * as PreviewManager from "./preview/Manager.ts";
@@ -930,6 +931,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
       layerPreview,
       layerDevice,
       ExternalDebug.layerLive,
+      ExcelLive.layerLive,
       layerCinderdeckNative,
     ),
   ),

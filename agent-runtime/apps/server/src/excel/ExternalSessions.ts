@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off
+// oxlint-disable effecttsgo/node-builtin-import -- session ids are hashed in synchronous helpers
 // Read-only external agent visibility registry for Cinderdeck sessions.
 import * as NodeCrypto from "node:crypto";
 import {
@@ -160,7 +160,10 @@ const make = Effect.gen(function* () {
             entry.providerName === input.providerName &&
             entry.providerSessionId === input.providerSessionId
           ) {
-            return yield* fail("stale", "Provider session is already registered in this workspace.");
+            return yield* fail(
+              "stale",
+              "Provider session is already registered in this workspace.",
+            );
           }
         }
       }
@@ -261,20 +264,20 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const list: ExternalSessions["Service"]["list"] = Effect.fn("ExternalSessions.list")(
-    function* (input = {}) {
-      const nowMs = yield* Clock.currentTimeMillis;
-      const limit = Math.max(1, Math.min(200, input.limit ?? 100));
-      const items: ExternalSessionView[] = [];
-      for (const entry of [...sessions.values()].toReversed()) {
-        if (input.workspaceId && entry.workspaceId !== input.workspaceId) continue;
-        if (!input.includeArchived && entry.archivedAt !== null) continue;
-        items.push(toView(entry, nowMs));
-        if (items.length >= limit) break;
-      }
-      return items;
-    },
-  );
+  const list: ExternalSessions["Service"]["list"] = Effect.fn("ExternalSessions.list")(function* (
+    input = {},
+  ) {
+    const nowMs = yield* Clock.currentTimeMillis;
+    const limit = Math.max(1, Math.min(200, input.limit ?? 100));
+    const items: ExternalSessionView[] = [];
+    for (const entry of [...sessions.values()].toReversed()) {
+      if (input.workspaceId && entry.workspaceId !== input.workspaceId) continue;
+      if (!input.includeArchived && entry.archivedAt !== null) continue;
+      items.push(toView(entry, nowMs));
+      if (items.length >= limit) break;
+    }
+    return items;
+  });
 
   return ExternalSessions.of({
     changes: Stream.fromPubSub(changes),

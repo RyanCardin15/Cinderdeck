@@ -1,21 +1,23 @@
-// @effect-diagnostics nodeBuiltinImport:off
+/* oxlint-disable effecttsgo/node-builtin-import -- paths of a folder that must not exist */
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { describe, expect, it } from "@effect/vitest";
-import {
-  EnvironmentId,
-  ThreadId,
-} from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
-import { McpSchema, McpServer } from "effect/ai";
+import * as McpSchema from "effect/ai/McpSchema";
+import * as McpServer from "effect/ai/McpServer";
 
+import * as ExcelLive from "../../../excel/ExcelLive.ts";
+import { fakeExcel } from "../../../excel/ExcelLive.testkit.ts";
 import * as ExternalDebug from "../../../excel/ExternalDebug.ts";
 import type { DebugPeer, DebugTransport } from "../../../excel/ExternalDebugCDP.ts";
+import * as ServerSettings from "../../../serverSettings.ts";
 import * as McpHttpServer from "../../McpHttpServer.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
+import * as McpToolExposure from "../../McpToolExposure.ts";
 import * as McpToolAccessTestkit from "../../McpToolAccess.testkit.ts";
 
 const environmentId = EnvironmentId.make("environment-excel-test");
@@ -33,7 +35,7 @@ const threadInvocation: McpInvocationContext.McpInvocationScope = {
     providerInstanceId: ProviderInstanceId.make("codex"),
   },
   client: undefined,
-  capabilities: new Set(["preview", "device", "orchestration"]),
+  capabilities: new Set(["preview", "device", "orchestration", "computer"]),
   issuedAt: 1,
 };
 
@@ -63,7 +65,7 @@ const client = McpSchema.McpServerClient.of({
   getClient: Effect.die("unused"),
 });
 
-function makeExcelTestLayer() {
+function makeExcelTestLayer(allowedApps: ReadonlyArray<string> = ["Microsoft Excel"]) {
   const transport: DebugTransport = {
     open: async () => undefined,
     permissions: async () => ({
@@ -144,23 +146,41 @@ function makeExcelTestLayer() {
   return McpHttpServer.layerExcelToolkit.pipe(
     Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
     Layer.provide(layerExternalDebug),
+    Layer.provide(
+      ExcelLive.layer.pipe(
+        Layer.provide(
+          Layer.succeed(ExcelLive.ExcelTransport, {
+            call: fakeExcel({ Sheet1: [["Price", 10]] }).call,
+          }),
+        ),
+      ),
+    ),
     Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
+    Layer.provide(
+      ServerSettings.layerTest({
+        enableAgentComputerAccess: true,
+        computerUseAllowedApps: allowedApps,
+      }),
+    ),
   );
 }
 
 describe("MCP Excel toolkit", () => {
   it.effect(
-    "registers all 11 cinderdeck_excel_* tools with valid non-empty schemas and executes them end-to-end",
+    "registers all 14 cinderdeck_excel_* tools with valid non-empty schemas and executes them end-to-end",
     () =>
       Effect.gen(function* () {
         const server = yield* McpServer.McpServer;
         const names = server.tools.map(({ tool }) => tool.name).toSorted();
         expect(names).toEqual([
+          "cinderdeck_excel_analyze",
           "cinderdeck_excel_attach",
           "cinderdeck_excel_benchmark",
+          "cinderdeck_excel_cells",
           "cinderdeck_excel_command",
           "cinderdeck_excel_detach",
           "cinderdeck_excel_doctor",
+          "cinderdeck_excel_edit",
           "cinderdeck_excel_eval",
           "cinderdeck_excel_open",
           "cinderdeck_excel_probe",
@@ -197,6 +217,23 @@ describe("MCP Excel toolkit", () => {
           const schema = tool.inputSchema as { properties?: Record<string, unknown> };
           expect(Object.keys(schema.properties ?? {}).length).toBeGreaterThan(0);
         }
+
+        // A client that finds tools by searching still gets the whole schema of an edit.
+        const exposure = McpToolExposure.make(
+          () =>
+            server.tools.map(({ tool }) => ({
+              name: tool.name,
+              description: tool.description ?? "",
+              inputSchema: tool.inputSchema,
+            })),
+          () => Effect.void,
+        );
+        const found = yield* exposure.search("session-1", "cinderdeck_excel_edit", {
+          mode: "deferred-proxy",
+        });
+        expect(
+          found.tools.find(({ name }) => name === "cinderdeck_excel_edit")?.inputSchema,
+        ).toBeDefined();
 
         const call = (name: string, args: Record<string, unknown>) =>
           server
@@ -319,6 +356,27 @@ describe("MCP Excel toolkit", () => {
         const fixRes = yield* call("cinderdeck_excel_doctor", { action: "fix" });
         expect(fixRes.isError).toBe(true);
 
+        // Live workbooks answer in plain text, not JSON, and remember what this thread has read.
+        const textOf = (result: typeof benchRes) =>
+          result.content[0]?.type === "text" ? result.content[0].text : "";
+        const edit = {
+          action: "apply",
+          ops: [{ op: "set", range: "Sheet1!B1", rows: [[12]] }],
+        };
+        const unread = yield* call("cinderdeck_excel_edit", edit);
+        expect(unread.isError).toBe(true);
+        expect(textOf(unread)).toContain("have not read");
+        const cellsRes = yield* call("cinderdeck_excel_cells", {
+          action: "read",
+          ranges: ["Sheet1"],
+        });
+        expect(cellsRes.structuredContent).toBeUndefined();
+        expect(textOf(cellsRes)).toMatch(/Price.*10/);
+        const editRes = yield* call("cinderdeck_excel_edit", edit);
+        expect(editRes.isError, textOf(editRes)).toBe(false);
+        const changesRes = yield* call("cinderdeck_excel_analyze", { action: "changes" });
+        expect(textOf(changesRes)).toContain("applied");
+
         // 12. Detach
         const detachRes = yield* call("cinderdeck_excel_detach", {
           sessionId: attached.sessionId,
@@ -338,5 +396,24 @@ describe("MCP Excel toolkit", () => {
           );
         expect(isInvalidParams(deniedErr)).toBe(true);
       }).pipe(Effect.provide(makeExcelTestLayer())),
+  );
+
+  it.effect("keeps open workbooks from agents the user has not allowed to use Excel", () =>
+    Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const books = (capabilities: McpInvocationContext.McpInvocationScope["capabilities"]) =>
+        server.callTool({ name: "cinderdeck_excel_cells", arguments: { action: "books" } }).pipe(
+          Effect.provideService(McpSchema.McpServerClient, client),
+          Effect.provideService(McpInvocationContext.McpInvocationContext, {
+            ...threadInvocation,
+            capabilities,
+          }),
+          Effect.result,
+        );
+      const off = yield* books(new Set(["orchestration"]));
+      expect(off._tag).toBe("Failure");
+      const otherApps = yield* books(threadInvocation.capabilities);
+      expect(JSON.stringify(otherApps)).toContain("not allowed agents to use Microsoft Excel");
+    }).pipe(Effect.provide(makeExcelTestLayer(["Calculator"]))),
   );
 });

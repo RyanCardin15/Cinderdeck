@@ -1,5 +1,4 @@
-// @effect-diagnostics preferSchemaOverJson:off
-// @effect-diagnostics globalDate:off
+// oxlint-disable effecttsgo/global-date -- stamps frames in plain synchronous code
 // Window frames from the Mac helper: the framing of its output stream, and the one
 // current picture a debugging session holds.
 import { externalDebugFailure, number, record, string } from "./ExternalDebugCDP.ts";
@@ -9,7 +8,8 @@ export const MAX_HELPER_BLOB = 600_000;
 // A JPEG this size still fits the snapshot contract once base64 encoded.
 export const MAX_FRAME_BYTES = 520_000;
 const MAX_FRAME_BASE64 = 800_000;
-// Beyond this an announced length is treated as a corrupt stream, not skipped.
+// Beyond this an announced length is treated as a corrupt stream, not skipped. A block of
+// workbook cells may use all of it.
 const MAX_SKIPPED_BLOB = 64_000_000;
 
 export type HelperOutput =
@@ -107,7 +107,7 @@ export class HelperStream {
         message,
         result,
         remaining: length,
-        parts: length > MAX_HELPER_BLOB ? null : [],
+        parts: length > MAX_HELPER_BLOB && result.encoding !== "json" ? null : [],
       };
     }
     return output;

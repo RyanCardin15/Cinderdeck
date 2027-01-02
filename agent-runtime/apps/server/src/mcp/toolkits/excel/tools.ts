@@ -12,6 +12,9 @@ import {
   DebugTarget,
   DoctorRequest,
   DoctorResult,
+  ExcelAnalyzeRequest,
+  ExcelCellsRequest,
+  ExcelEditRequest,
   ExternalDebugError,
   MacPermissionsStatus,
   ProbeRequest,
@@ -22,9 +25,13 @@ import {
 } from "@t3tools/contracts/excel";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import * as Schema from "effect/Schema";
-import { McpSchema, Tool, Toolkit } from "effect/ai";
+import * as McpSchema from "effect/ai/McpSchema";
+import * as Tool from "effect/ai/Tool";
+import * as Toolkit from "effect/ai/Toolkit";
 
+import * as ExcelLive from "../../../excel/ExcelLive.ts";
 import * as ExternalDebug from "../../../excel/ExternalDebug.ts";
+import * as ServerSettings from "../../../serverSettings.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 
@@ -32,6 +39,13 @@ const dependencies = [
   McpInvocationContext.McpInvocationContext,
   ThreadManagementService.ThreadManagementService,
   ExternalDebug.ExternalDebug,
+];
+
+const liveDependencies = [
+  McpInvocationContext.McpInvocationContext,
+  ThreadManagementService.ThreadManagementService,
+  ExcelLive.ExcelLive,
+  ServerSettings.ServerSettingsService,
 ];
 
 const ExcelToolFailure = Schema.Union([ExternalDebugError, OrchestratorMcpFailure]);
@@ -158,7 +172,7 @@ const ExcelDetachTool = Tool.make("cinderdeck_excel_detach", {
 
 const ExcelProbeTool = Tool.make("cinderdeck_excel_probe", {
   description:
-    "Structured telemetry from inside an Office add-in under development, alongside the Excel window tools. setup with an absolute projectRoot inspects the add-in project (webpack, Vite, Next.js, Parcel, esbuild or static HTML; entries; manifest validation) and returns previewed marker-delimited patches plus snippets; applySetup and removeSetup write or cleanly revert those patches (all, or the given patchIds) and refuse a file whose sha256 in expect no longer matches. The probe is served by Cinderdeck, inert without it and absent from production builds; after editing, restart the dev server and reload the add-in. arm starts collecting for this thread and waits up to waitForClientMs for the page to connect; status reports connected pages and a summary (Excel.run and context.sync round trips, fetch/XHR, resources, performance.measure timings, console errors, main-thread stalls); diagnose (or include: ['diagnostics'] on any action) reviews Office.js batching (sync-in-loop, empty-sync, slow-sync, unbatched-runs, per-cell-access, load-all, failed-sync) with a score and grade; read pages events after the returned cursor, filtered by kinds, and with waitMs holds an empty read open until an event arrives; reset clears; disarm stops. Times are epoch ms comparable with window input and repaints. URLs lose their queries and tokens are redacted; request bodies, headers and cookies are never read. Output may contain app data.",
+    "Structured telemetry from inside an Office add-in under development, alongside the Excel window tools. setup with an absolute projectRoot inspects the add-in project (webpack, Vite, Next.js, Parcel, esbuild or static HTML; entries; manifest validation) and returns previewed marker-delimited patches plus snippets; applySetup and removeSetup write or cleanly revert those patches (all, or the given patchIds) and refuse a file whose sha256 in expect no longer matches. The probe is served by Cinderdeck, inert without it and absent from production builds; after editing, restart the dev server and reload the add-in. arm starts collecting for this thread and waits up to waitForClientMs for the page to connect; status reports connected pages and a summary (Excel.run and context.sync round trips, fetch/XHR, resources, performance.measure timings, console errors, main-thread stalls); diagnose (or include: ['diagnostics'] on any action) reviews Office.js batching (sync-in-loop, empty-sync, slow-sync, unbatched-runs, per-cell-access, load-all, failed-sync) with a score and grade; read pages events after the returned cursor, filtered by kinds, and with waitMs holds an empty read open until an event arrives; reset clears; disarm stops. Times are epoch ms comparable with window input and repaints. URLs lose their queries and recognized credentials are redacted; request bodies, headers and cookies are not read. Output may contain app data.",
   parameters: ProbeRequest,
   success: ProbeResult,
   failure: ExcelToolFailure,
@@ -186,9 +200,54 @@ const ExcelBenchmarkTool = Tool.make("cinderdeck_excel_benchmark", {
   .annotate(Tool.OpenWorld, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+const ExcelCellsTool = Tool.make("cinderdeck_excel_cells", {
+  description:
+    "Read any workbook open in Excel on this Mac, live and including unsaved changes, without an add-in. books lists open workbooks and what the user has selected. map outlines every sheet: size, headers, formula patterns, charts, names and which sheets read which; start there in an unfamiliar workbook. read returns cells by address; a formula copied along a row or column is shown once, as its pattern. find searches values and formulas on every sheet.",
+  parameters: ExcelCellsRequest,
+  success: Schema.String,
+  failure: ExcelToolFailure,
+  dependencies: liveDependencies,
+})
+  .annotate(Tool.Title, "Read workbook cells")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWithoutComputerUse);
+
+const ExcelEditTool = Tool.make("cinderdeck_excel_edit", {
+  description:
+    "Edit any workbook open in Excel on this Mac, in place. apply runs ops in order, checks that Excel stored them, and reports results and new errors; if one fails, all are taken back. Put everything that belongs together in one apply. An apply that would overwrite filled cells you have not read is refused. Write calculations as formulas, not computed values. Excel's Undo does not cover these edits; revert takes back one change by its id. whatIf tries input values, reports the outputs Excel calculates, and restores the inputs. Saving is left to the user, though AutoSave may save a workbook stored online.",
+  parameters: ExcelEditRequest,
+  success: Schema.String,
+  failure: ExcelToolFailure,
+  dependencies: liveDependencies,
+})
+  .annotate(Tool.Title, "Edit workbook")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, true)
+  .annotate(Tool.Idempotent, false)
+  .annotate(Tool.OpenWorld, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWithoutComputerUse);
+
+const ExcelAnalyzeTool = Tool.make("cinderdeck_excel_analyze", {
+  description:
+    "Check a workbook open in Excel on this Mac. issues finds errors with their root cause, formulas that differ from matching neighbours, numbers typed over formulas, numbers stored as text, hard-coded constants and circular references. precedents and dependents trace what a cell reads and what reads it, across sheets. checkpoint remembers the workbook; diff lists cells and names changed since, by anyone. changes lists this thread's edits, for cinderdeck_excel_edit revert.",
+  parameters: ExcelAnalyzeRequest,
+  success: Schema.String,
+  failure: ExcelToolFailure,
+  dependencies: liveDependencies,
+})
+  .annotate(Tool.Title, "Analyze workbook")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWithoutComputerUse);
+
 const ExcelWorkbookTool = Tool.make("cinderdeck_excel_workbook", {
   description:
-    "Read live Excel workbook state and task pane DOM from the running add-in over the loopback Cinderdeck probe (Standalone and Mac App Store Excel alike, no Web Inspector, and the probe need not be armed). clients lists connected add-in pages that accept commands. snapshot reads the workbook name, sheets, active sheet, a preview of the selection's values and formulas, tables, named items, calculation mode and Office/ExcelApi version. readRange reads an A1 address (optionally with sheetName) or a named item: values, formulas, numberFormats, valueTypes or text per include, clipped to previewRows/previewColumns and at most 5,000 cells. domSummary describes the task pane's elements and text, optionally under a selector and with sanitized html. Pass clientId when more than one page is connected. Requires the probe hook in the add-in (cinderdeck_excel_probe setup). Output may contain workbook data.",
+    "For developing an Excel add-in; to read or edit an open workbook use cinderdeck_excel_cells and cinderdeck_excel_edit. Read live Excel workbook state and task pane DOM from the running add-in over the loopback Cinderdeck probe (Standalone and Mac App Store Excel alike, no Web Inspector, and the probe need not be armed). clients lists connected add-in pages that accept commands. snapshot reads the workbook name, sheets, active sheet, a preview of the selection's values and formulas, tables, named items, calculation mode and Office/ExcelApi version. readRange reads an A1 address (optionally with sheetName) or a named item: values, formulas, numberFormats, valueTypes or text per include, clipped to previewRows/previewColumns and at most 5,000 cells. domSummary describes the task pane's elements and text, optionally under a selector and with sanitized html. Pass clientId when more than one page is connected. Requires the probe hook in the add-in (cinderdeck_excel_probe setup). Output may contain workbook data.",
   parameters: WorkbookReadRequest,
   success: WorkbookResult,
   failure: ExcelToolFailure,
@@ -239,6 +298,9 @@ export const ExcelStandardToolkit = Toolkit.make(
   ExcelDetachTool,
   ExcelProbeTool,
   ExcelBenchmarkTool,
+  ExcelCellsTool,
+  ExcelEditTool,
+  ExcelAnalyzeTool,
   ExcelWorkbookTool,
   ExcelEvalTool,
   ExcelDoctorTool,
@@ -255,6 +317,9 @@ export const ExcelToolkit = Toolkit.make(
   ExcelDetachTool,
   ExcelProbeTool,
   ExcelBenchmarkTool,
+  ExcelCellsTool,
+  ExcelEditTool,
+  ExcelAnalyzeTool,
   ExcelWorkbookTool,
   ExcelEvalTool,
   ExcelDoctorTool,

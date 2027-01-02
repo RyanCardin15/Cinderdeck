@@ -1,5 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off
-// @effect-diagnostics preferSchemaOverJson:off
+// oxlint-disable effecttsgo/node-builtin-import -- Setup inspects and patches project files including arbitrary JSON dev-server configurations.
 // Inspects an add-in project and prepares the two development-only edits the probe needs:
 // a dev-server proxy and a loader in the page entry. Inspection is read-only. Applying is
 // explicit, confined to the project, checked against the previewed file contents, written
@@ -271,7 +270,7 @@ function proxyEdit(framework: Framework, text: string, port: number): Edit | str
     return close < 0 ? null : { open, close };
   };
   if (framework === "webpack" || framework === "rspack") {
-    const rule = `target: ${target(port)}, changeOrigin: true, logLevel: "silent"`;
+    const rule = `target: ${target(port)}, changeOrigin: true, xfwd: true, logLevel: "silent"`;
     const devServer = object(/\bdevServer\s*:\s*\{/);
     if (!devServer) return "has no devServer block";
     const proxy = directKey(mask, devServer.open, devServer.close, "proxy");
@@ -294,7 +293,7 @@ function proxyEdit(framework: Framework, text: string, port: number): Edit | str
     return "sets devServer.proxy from a value that cannot be extended automatically";
   }
   if (framework === "vite") {
-    const rule = `"${EXCEL_PROBE_PATH}": { target: ${target(port)}, changeOrigin: true },`;
+    const rule = `"${EXCEL_PROBE_PATH}": { target: ${target(port)}, changeOrigin: true, xfwd: true },`;
     const server = object(/\bserver\s*:\s*\{/);
     if (server) {
       const proxy = directKey(mask, server.open, server.close, "proxy");
@@ -442,8 +441,8 @@ function planned(
     },
   };
 }
-const parcelProxy = (port: number) =>
-  `${JSON.stringify({ [EXCEL_PROBE_PATH]: { target: `http://127.0.0.1:${port}`, changeOrigin: true } }, null, 2)}\n`;
+const parcelProxy = (port: number, legacy = false) =>
+  `${JSON.stringify({ [EXCEL_PROBE_PATH]: { target: `http://127.0.0.1:${port}`, changeOrigin: true, ...(legacy ? {} : { xfwd: true }) } }, null, 2)}\n`;
 const versionOf = (range: unknown) =>
   typeof range === "string"
     ? (/\d+(?:\.\d+){0,2}[\w.-]*/.exec(range)?.[0].slice(0, 64) ?? null)
@@ -557,7 +556,24 @@ async function inspect(projectRoot: string, port: number) {
       ? config.text
       : maskCode(config.text, true)
     : "";
-  const proxyConfigured = configCode.includes(EXCEL_PROBE_PATH);
+  const pathIndex = configCode.indexOf(EXCEL_PROBE_PATH);
+  const proxyRule = pathIndex < 0 ? "" : configCode.slice(pathIndex, pathIndex + 600);
+  // Inspect literal loopback targets and the generated environment fallback without
+  // evaluating project code. Never insert another rule when a stale one exists.
+  const fallback =
+    /http:\/\/(?:127\.0\.0\.1|localhost):(?:\$\{process\.env\.CINDERDECK_EXCEL_PROBE_PORT\s*\|\|\s*)?(\d+)/.exec(
+      proxyRule,
+    );
+  const configuredPort = fallback ? Number(fallback[1]) : null;
+  const proxyConfigured = pathIndex >= 0 && (configuredPort === null || configuredPort === port);
+  if (pathIndex >= 0 && !proxyConfigured)
+    warnings.push(
+      `The probe proxy targets port ${configuredPort}, but the listener is on ${port}. Update the target or set CINDERDECK_EXCEL_PROBE_PORT and restart the dev server.`,
+    );
+  if (pathIndex >= 0 && framework !== "next" && !/["']?xfwd["']?\s*:\s*true\b/.test(proxyRule))
+    warnings.push(
+      "The probe proxy does not specify xfwd: true. Enable forwarding so the listener can check the original client address.",
+    );
 
   const manifests = names.filter((name) => /^manifest.*\.(xml|json)$/i.test(name)).slice(0, 20);
   const manifestReports: ManifestReport[] = [];
@@ -611,7 +627,12 @@ async function inspect(projectRoot: string, port: number) {
   if (framework === "parcel") {
     if (!names.includes(PARCEL_PROXY))
       add(pending, planned("helper", PARCEL_PROXY, null, parcelProxy(port), false));
-    else if (config?.text === parcelProxy(port))
+    else if (
+      config &&
+      configuredPort !== null &&
+      (config.text === parcelProxy(configuredPort) ||
+        config.text === parcelProxy(configuredPort, true))
+    )
       add(installed, planned("helper", PARCEL_PROXY, config, null, true));
     else if (!proxyConfigured)
       warnings.push(`${PARCEL_PROXY} already exists; merge the proxy rule into it by hand.`);
@@ -620,7 +641,7 @@ async function inspect(projectRoot: string, port: number) {
       const without = stripMarked(config.text, "js");
       if (without !== config.text)
         add(installed, planned("proxy", configName, config, without, true));
-    } else if (!proxyConfigured && framework) {
+    } else if (pathIndex < 0 && framework) {
       const edit = proxyEdit(framework, config.text, port);
       if (typeof edit === "string")
         warnings.push(`${configName} ${edit}; add the proxy snippet by hand.`);
@@ -709,7 +730,7 @@ export async function detectProbeSetup(projectRoot: string, port: number): Promi
   return (await inspect(projectRoot, port)).setup;
 }
 
-// @effect-diagnostics-next-line extendsNativeError:off - a local throw sentinel caught in change(), never an Effect failure.
+// oxlint-disable-next-line effecttsgo/extends-native-error -- a local throw sentinel caught in change(), never an Effect failure.
 class Refused extends Error {}
 const inside = (root: string, path: string) =>
   path === root || path.startsWith(root.endsWith(NodePath.sep) ? root : root + NodePath.sep);

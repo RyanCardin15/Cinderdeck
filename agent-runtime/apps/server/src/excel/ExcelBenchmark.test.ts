@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off
+// oxlint-disable effecttsgo/node-builtin-import -- Tests exercise persisted reports and file retention in temporary directories.
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -313,6 +313,30 @@ describe("compareReports and BenchmarkStore", () => {
     }
   });
 
+  it("keeps reports private across restarts and confines legacy reports to the workspace", async () => {
+    const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "excel-owner-"));
+    try {
+      const store = new BenchmarkStore(dir);
+      await store.save(makeReport("bench-own", 2000, []), "owner");
+      await store.tag("bench-own", "main", "owner");
+      await NodeFSP.writeFile(
+        NodePath.join(dir, "bench-old.json"),
+        JSON.stringify(makeReport("bench-old", 1000, [])),
+      );
+      const reopened = new BenchmarkStore(dir);
+      expect((await reopened.list()).map((r) => r.id)).toEqual(["bench-old"]);
+      expect(await reopened.list("other")).toEqual([]);
+      expect(await reopened.get("bench-own", "other")).toBeNull();
+      expect(await reopened.tagged("main", "other")).toBeNull();
+      expect(await reopened.tag("bench-own", "other", "other")).toBeNull();
+      expect(await reopened.delete("bench-own", "other")).toBe("missing");
+      expect((await reopened.tagged("main", "owner"))?.id).toBe("bench-own");
+      expect(await reopened.get("bench-own", "owner")).not.toHaveProperty("owner");
+    } finally {
+      await NodeFSP.rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("tags finished reports as baselines and deletes only finished reports", async () => {
     const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "excel-bench-tags-"));
     try {
@@ -413,6 +437,45 @@ describe("benchmark review, spec and export", () => {
     });
   };
 
+  it("respects cancellation during calibration and wait-only runs and stops on setup timeout", async () => {
+    for (const paint of [true, false]) {
+      let acted = false;
+      const env = makeVirtualClockDeps({
+        onAct: () => {
+          acted = true;
+        },
+      });
+      const result = await runBenchmark(
+        { ...env.deps, cancelled: () => env.getClock() > 10000 },
+        plan(paint ? { paint } : { steps: [{ label: "Pause", action: "wait", waitMs: 1000 }] }),
+        running(),
+        () => undefined,
+      );
+      expect(result.state).toBe("cancelled");
+      expect(acted).toBe(false);
+    }
+    const actions: string[] = [];
+    const env = makeVirtualClockDeps({ onAct: (step) => actions.push(step.label) });
+    const result = await runBenchmark(
+      env.deps,
+      plan({
+        setup: [
+          {
+            label: "Prepare",
+            action: "key",
+            key: "Escape",
+            until: { mark: "missing" },
+            timeoutMs: 300,
+          },
+        ],
+      }),
+      running(),
+      () => undefined,
+    );
+    expect(result.state).toBe("failed");
+    expect(actions).toEqual(["Prepare"]);
+  });
+
   it("reviews the Office.js round trips of measured steps and keeps the plan for a re-run", async () => {
     const env = responding((step, at, run) =>
       step.label === "Fill rows"
@@ -448,6 +511,27 @@ describe("benchmark review, spec and export", () => {
     expect(result.diagnostics!.score).toBeLessThan(50);
     expect(result.spec).toEqual({ setup, steps, settleMs: 300, timeoutMs: 5000 });
     expect(isReport(result)).toBe(true);
+  });
+
+  it("requires delivery through the quiet window even after a recent heartbeat", async () => {
+    const env = makeVirtualClockDeps({});
+    let through = env.getClock() + 30;
+    let flushes = 0;
+    const result = await runBenchmark(
+      {
+        ...env.deps,
+        probeActivity: () => ({ clients: 1, pending: 0, deliveredThrough: through }),
+        flush: async () => {
+          flushes++;
+          through = env.getClock();
+        },
+      },
+      plan({ iterations: 1 }),
+      running(),
+      () => undefined,
+    );
+    expect(result.state).toBe("completed");
+    expect(flushes).toBe(1);
   });
 
   it("asks an idle page for its events instead of waiting out its reporting interval", async () => {
