@@ -227,3 +227,9 @@ it("reuses the click stack when a recent click inside the user app coincides wit
     guard.disarm();
   }
 });
+
+it("does not take another agent's app for the user's", () => {
+  const seen = { target: 2, previous: 1, front: 3, restores: 0, agentPids: [3] };
+  expect(focusMove({ ...seen, userSwitched: false })).toBe("keep");
+  expect(focusMove({ ...seen, userSwitched: true })).toBe("adopt");
+});

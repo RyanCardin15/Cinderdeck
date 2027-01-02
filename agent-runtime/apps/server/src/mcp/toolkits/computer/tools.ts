@@ -49,7 +49,7 @@ export const ComputerStatusTool = Tool.make("computer_status", {
 
 export const ComputerSnapshotTool = Tool.make("computer_snapshot", {
   description:
-    'Inspect a running macOS app by exact name (runs in background). Returns snapshotId, menus, and elements ([ref] role "name" = "value" (states) {actions} @x,y wxh). Narrow large apps with query, roles, root, offset, or includeOffscreen=true. Set includeImage=true for a window capture (imageFormat="jpeg" for faster/smaller shots, imageQuality, maxImageSide); its pixels are the x,y space for computer_action. Never operate password fields.',
+    'Inspect a running macOS app by exact name, in the background. Returns snapshotId, menus, and elements ([ref] role "name" = "value" (states) {actions} @x,y wxh in screen points). Narrow large apps with query, roles, root or offset; includeOffscreen=true adds what is scrolled away. A window image is attached when an app shows few controls; includeImage=true always attaches one, false never does (imageFormat="jpeg" is smaller; imageQuality, maxImageSide). Its pixels, not the @ points, are the x,y space for computer_action. seen_text is text read from the pixels of an unfiltered snapshot: click, hover, scroll or drag it by ref or by a name listed here; query, wait_for, scroll text and names that appear later do not search it. Never operate password fields.',
   parameters: Schema.Struct({
     app: AppName,
     includeImage: Schema.optionalKey(Schema.Boolean),
@@ -79,9 +79,10 @@ export const ComputerSnapshotTool = Tool.make("computer_snapshot", {
 
 export const ComputerActionTool = Tool.make("computer_action", {
   description:
-    'Run 1-20 steps against snapshotId in the background (user pointer untouched); stops at first failure. Target by ref, {name, role?} (re-resolved mid-batch if new), or capture x,y. Verbs: click (button, clickCount), hover, type (text, clear, typingDelayMs 0-120), press (key, modifiers, repeat), scroll (deltaX, deltaY, smooth), drag (target), perform, menu (path), wait (ms), wait_for (name/role/text, disappear, timeoutMs), stage (width/height/x/y/center). snapshot: "diff"|"full"|"none" ("none" skips closing AX walk; pair with includeImage/imageFormat="jpeg" for fast captures). cursorMode: natural|fast|cinematic|instant|hidden. Use foreground=true only if frontmost and background pointer failed. Ask user before destructive/external actions.',
+    'Run steps in the background (user pointer untouched); stops at the first failure and returns what changed, once the app has reacted, viewed with the query, roles and root of the snapshot you pass. Batch every step you can foresee: each target is looked up when its step runs, and waits up to timeoutMs (default 3000) to appear or become enabled, so steps can name controls that earlier steps reveal. A name means the one in an open sheet or menu first. Target by ref, {name, role?}, or image x,y. Pass snapshotId; or, for steps that use only names, menus or keys, just app. Verbs: click (button, clickCount), hover, type (text, clear, typingDelayMs), press (key, modifiers, repeat), scroll (deltaX, deltaY > 0 is down, smooth; text scrolls until it shows, at most repeat times), drag (target), perform (perform: an action the element lists), menu (path), wait (ms), wait_for (name/role/text, disappear, timeoutMs), stage (width/height/x/y/center). snapshot="none" returns no snapshot unless a step fails and does not wait for the app; with includeImage=true the image is taken at once. Set cursorMode only for recordings, where steps wait for the cursor. Use foreground=true only if frontmost and background pointer failed. Ask user before destructive/external actions.',
   parameters: Schema.Struct({
-    snapshotId: Schema.String,
+    snapshotId: Schema.optionalKey(Schema.String),
+    app: Schema.optionalKey(AppName),
     steps: Schema.Array(ComputerStep).check(
       Schema.isMinLength(1),
       Schema.isMaxLength(ComputerUse.MAX_BATCH_STEPS),

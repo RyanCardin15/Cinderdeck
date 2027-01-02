@@ -28,27 +28,22 @@ export function isAnonymousContainer(element: {
   );
 }
 
-const CUSTOM_ACTION = /^name:(.*?)\n_target:/su;
+const CUSTOM_ACTION = /^Name:(.*?)\nTarget:/su;
 const ACTION_LABEL_CACHE_MAX = 1024;
 const actionLabelCache = new Map<string, string>();
 
 /**
- * How an agent sees an action. xa11y lists an AppKit custom action as its snake-cased
- * description, `name:_mark as _unread\n_target:0x0\n_selector:(null)`; agents see its title in
- * quotes, "Mark as Unread", and perform takes that title.
+ * How an agent sees an action. AppKit lists a custom action as its description,
+ * `Name:Mark as Unread\nTarget:0x0\nSelector:(null)`; agents see its title in quotes,
+ * "Mark as Unread", and perform takes that title.
  */
 function actionLabel(action: string): string {
   // Fast path: standard accessibility actions never carry the AppKit custom-action prefix.
-  if (!action.startsWith("name:")) return action;
+  if (!action.startsWith("Name:")) return action;
   const cached = actionLabelCache.get(action);
   if (cached !== undefined) return cached;
   const title = CUSTOM_ACTION.exec(action)?.[1];
-  const label =
-    title === undefined
-      ? action
-      : JSON.stringify(
-          title.replace(/_(\p{Ll})/gu, (_match, letter: string) => letter.toUpperCase()),
-        );
+  const label = title === undefined ? action : JSON.stringify(title);
   if (actionLabelCache.size >= ACTION_LABEL_CACHE_MAX) actionLabelCache.clear();
   actionLabelCache.set(action, label);
   return label;
@@ -74,7 +69,7 @@ const hasArea = (rect: Rect | null | undefined): rect is Rect =>
   rect.height > 0;
 
 /** The visible part of `rect` within `clip`, or null when they do not overlap. */
-function intersect(rect: Rect, clip: Rect): Rect | null {
+export function intersect(rect: Rect, clip: Rect): Rect | null {
   const x = Math.max(rect.x, clip.x);
   const y = Math.max(rect.y, clip.y);
   const right = Math.min(rect.x + rect.width, clip.x + clip.width);
@@ -90,8 +85,13 @@ function intersect(rect: Rect, clip: Rect): Rect | null {
 export const isOffscreen = (bounds: Rect | null, clip: Rect | null) =>
   hasArea(bounds) && clip !== null && intersect(bounds, clip) === null;
 
+// Sheets, popovers and menus are windows of their own, free to reach past the one they belong to.
+const FLOATING_ROLES = new Set(["AXSheet", "AXDrawer", "AXPopover", "AXMenu"]);
+export const floats = (axRole: string) => FLOATING_ROLES.has(axRole);
+
 /** The clip for an element's children. Windows and scroll areas clip their content. */
 export function childClip(axRole: string, bounds: Rect | null, clip: Rect | null): Rect | null {
+  if (floats(axRole)) return hasArea(bounds) ? bounds : null;
   if ((axRole !== "AXWindow" && axRole !== "AXScrollArea") || !hasArea(bounds)) return clip;
   // A scroll area wholly outside its clip shows none of its content.
   return clip
@@ -116,9 +116,251 @@ export const matchesQuery = (
   return terms.every((term) => text.includes(term));
 };
 
+/** Names agents retype in other capitals or spacing, or without a menu's "…", mean the same control. */
+const looseName = (name: string) =>
+  name
+    .replace(/\s+/g, " ")
+    .replace(/\s?(?:…|\.\.\.)$/, "")
+    .trim()
+    .toLowerCase();
+export const sameName = (name: string | null, wanted: string) =>
+  name !== null && name !== "" && looseName(name) === looseName(wanted);
+
+/**
+ * The one candidate a name means: the only one, or the only one a person could operate, as when a
+ * button's label or a heading repeats its name.
+ */
+export function onlyControl<T>(
+  candidates: readonly T[],
+  element: (candidate: T) => { readonly editable: boolean; readonly actions: readonly string[] },
+): T | undefined {
+  if (candidates.length === 1) return candidates[0];
+  const controls = candidates.filter(
+    (candidate) => element(candidate).editable || element(candidate).actions.includes("press"),
+  );
+  return controls.length === 1 ? controls[0] : undefined;
+}
+
+/** The role of text read from the window's pixels. It can be pointed at, not operated. */
+export const SEEN_TEXT = "seen_text";
+
+/** What an element shows an agent, in a form two walks can compare. */
+export const elementMarks = (elements: readonly ElementTarget[]) =>
+  elements.map((element) => {
+    const { bounds } = element;
+    return [
+      element.role,
+      element.name,
+      element.value,
+      element.valueLength,
+      element.description,
+      element.enabled,
+      element.states.join(),
+      bounds && `${bounds.x},${bounds.y},${bounds.width},${bounds.height}`,
+    ].join("\u0001");
+  });
+
+/** A short mark of a whole view; equal marks mean nothing an agent would see changed. */
+export const viewMark = (elements: readonly ElementTarget[]) => hashMarks(elementMarks(elements));
+
+export function hashMarks(marks: readonly string[]): string {
+  // FNV-1a over two lanes: plenty to compare one view with the next.
+  let a = 0x811c9dc5;
+  let b = 0x01000193;
+  for (const mark of marks)
+    for (let at = 0; at <= mark.length; at++) {
+      const code = at < mark.length ? mark.charCodeAt(at) : 2;
+      a = Math.imul(a ^ code, 0x01000193);
+      b = Math.imul(b ^ (code + 7), 0x5bd1e995);
+    }
+  return `${(a >>> 0).toString(36)}-${(b >>> 0).toString(36)}`;
+}
+
+const MAX_MOVING = 3;
+/**
+ * Which elements differ between two walks: "" for none, their positions when only a few changed
+ * in place, undefined when the view itself changed.
+ */
+export function movingElements(
+  before: readonly string[],
+  after: readonly string[],
+): string | undefined {
+  if (before.length !== after.length) return undefined;
+  const moving: number[] = [];
+  for (let index = 0; index < after.length; index++)
+    if (before[index] !== after[index] && moving.push(index) > MAX_MOVING) return undefined;
+  return moving.join();
+}
+
+// A table row, outline row or web list entry stands for one record.
+const RECORD_ROLES = new Set(["table_row", "tree_item"]);
+const RECORD_TEXTS = 3;
+/** Where no text is a record's own, more of them together have to tell it apart. */
+const RECORD_TEXTS_TOGETHER = 8;
+const GROUP_TEXTS = 24;
+/** How far into a group its texts are read, which a step looking for them has to match. */
+const GROUP_REACH = 100;
+type TextSource = {
+  readonly role: string;
+  readonly name: string | null;
+  readonly value: string | null;
+  readonly editable: boolean;
+};
+/** The text that can tell one record from another, when `element` is that text. */
+export function recordText(element: TextSource): string | undefined {
+  if (element.editable) return element.value?.slice(0, 80) || undefined;
+  if (element.role !== "static_text") return undefined;
+  return (element.value || element.name)?.slice(0, 80) || undefined;
+}
+
+type RecordTexts = NonNullable<ElementTarget["record"]>;
+/** Counts, times and percentages move on while a record stays the same one. */
+const steady = (text: string) => text.replace(/\d+/g, "#");
+/**
+ * Takes the texts a row or group shows now, one by one, and says once they make it `record`.
+ * `typed` maps what a field said in the snapshot to what was typed there since.
+ */
+export function recordSeeker(
+  { key, text }: Pick<RecordTexts, "key" | "text">,
+  typed?: ReadonlyMap<string, string>,
+) {
+  const missing = new Set(text);
+  return (shown: string): boolean => {
+    for (const wanted of missing)
+      if (
+        shown === wanted ||
+        shown === typed?.get(wanted) ||
+        (key !== undefined && wanted !== key && steady(shown) === steady(wanted))
+      )
+        missing.delete(wanted);
+    return missing.size === 0;
+  };
+}
+
+/** How many leading steps two tree paths share. */
+function sharedDepth(a: readonly number[], b: readonly number[]) {
+  let depth = 0;
+  while (depth < a.length && a[depth] === b[depth]) depth++;
+  return depth;
+}
+
+/**
+ * Notes, on every control that looks like another one, the text of the record it belongs to. A list
+ * that changed puts a different record's identical Delete button at the same place.
+ */
+export function withRecords(elements: readonly ElementTarget[]): ElementTarget[] {
+  const last = new Map<string, number>();
+  const unlike = new Int32Array(elements.length);
+  const rows: number[] = [];
+  const rowDepth = new Int32Array(elements.length);
+  for (const [index, element] of elements.entries()) {
+    while (
+      rows.length &&
+      sharedDepth(elements[rows.at(-1)!]!.path, element.path) < elements[rows.at(-1)!]!.path.length
+    )
+      rows.pop();
+    if (RECORD_ROLES.has(element.role)) rows.push(index);
+    rowDepth[index] = rows.length ? elements[rows.at(-1)!]!.path.length : 0;
+    // Elements come in tree order, so the closest lookalikes are the neighbouring ones.
+    const key = identityKey(element);
+    const twin = last.get(key);
+    if (twin !== undefined) {
+      const shared = sharedDepth(elements[twin]!.path, element.path);
+      // A window is known by its number, so a lookalike in another one is no match.
+      if (shared > 0) {
+        unlike[twin] = Math.max(unlike[twin]!, shared + 1);
+        unlike[index] = Math.max(unlike[index]!, shared + 1);
+      }
+    }
+    last.set(key, index);
+  }
+  const textsOf = groupTexts(elements);
+  const groups = new Map<string, { readonly among: Map<string, number>; readonly texts: Texts }>();
+  const around = new Map<string, Map<string, number>>();
+  const groupOf = elements.map((element, index) => {
+    if (element.role === "static_text") return undefined;
+    const depth = rowDepth[index] || unlike[index]!;
+    if (!depth || depth > element.path.length) return undefined;
+    const key = element.path.slice(0, depth).join(".");
+    if (!groups.has(key)) {
+      const parent = element.path.slice(0, depth - 1).join(".");
+      const among = around.get(parent) ?? new Map<string, number>();
+      around.set(parent, among);
+      const texts = textsOf(index, depth);
+      for (const text of texts.keys()) among.set(text, (among.get(text) ?? 0) + 1);
+      groups.set(key, { among, texts });
+    }
+    return { key, depth };
+  });
+  const records = new Map<string, Omit<RecordTexts, "depth"> | undefined>();
+  return elements.map((element, index) => {
+    const group = groupOf[index];
+    if (!group) return element;
+    if (!records.has(group.key)) {
+      const { among, texts } = groups.get(group.key)!;
+      records.set(group.key, tellApart(texts, among));
+    }
+    const record = records.get(group.key);
+    return record ? { ...element, record: { depth: group.depth, ...record } } : element;
+  });
+}
+
+/** What identifies the record showing `texts`, given how many of its siblings show each text. */
+function tellApart(
+  texts: Texts,
+  among: ReadonlyMap<string, number>,
+): Omit<RecordTexts, "depth"> | undefined {
+  const all = [...texts];
+  const own = all.filter(([text]) => among.get(text) === 1);
+  const worded = own.filter(([text]) => /\p{L}/u.test(text));
+  // What a field says can be edited, so it names the record only when nothing else does.
+  const key = (worded.find(([, field]) => !field) ?? worded[0] ?? own[0])?.[0];
+  const fixed = all.flatMap(([text, field]) => (field || text === key ? [] : [text]));
+  if (key !== undefined) return { key, text: [key, ...fixed.slice(0, RECORD_TEXTS - 1)] };
+  return fixed.length ? { text: fixed.slice(0, RECORD_TEXTS_TOGETHER) } : undefined;
+}
+
+/** A group's texts in order, and whether each is what an editable field says. */
+type Texts = ReadonlyMap<string, boolean>;
+/** Reads the first texts of the group an element shares its first `depth` path steps with. */
+function groupTexts(
+  elements: readonly ElementTarget[],
+  max = GROUP_TEXTS,
+  reach: number = GROUP_REACH,
+) {
+  const known = new Map<string, Texts>();
+  return (index: number, depth: number): Texts => {
+    const { path } = elements[index]!;
+    const key = path.slice(0, depth).join(".");
+    const cached = known.get(key);
+    if (cached) return cached;
+    const inGroup = (at: number) =>
+      at >= 0 && at < elements.length && sharedDepth(elements[at]!.path, path) >= depth;
+    // Elements come in tree order, so a group is one run.
+    let at = index;
+    while (inGroup(at - 1)) at--;
+    const texts = new Map<string, boolean>();
+    for (const end = at + reach; at < end && texts.size < max && inGroup(at); at++) {
+      const element = elements[at]!;
+      // A field on its own is no record: nothing beside it stays the same.
+      if (element.editable && element.path.length === depth) continue;
+      const own = recordText(element);
+      if (own !== undefined) texts.set(own, element.editable && texts.get(own) !== false);
+    }
+    known.set(key, texts);
+    return texts;
+  };
+}
+
 const quote = (text: string, max: number) =>
   JSON.stringify(text.length > max ? `${text.slice(0, max)}…` : text);
 
+/** Which record a control belongs to. */
+export const recordNote = (text: readonly string[]) =>
+  `of ${text.map((own) => quote(own, 40)).join(", ")}`;
+
+/** How much of a long value one line of a larger snapshot shows. */
+export const SHOWN_VALUE = 300;
 const INDENTS = Array.from({ length: 13 }, (_, depth) => "  ".repeat(depth));
 
 function isVisibleAction(action: string, offscreen: boolean): boolean {
@@ -134,8 +376,16 @@ export function formatElement(element: ElementTarget, shared?: Map<string, numbe
   const indent = INDENTS[Math.min(Math.max(element.depth, 0), 12)] ?? "";
   const parts = [`${indent}[${element.ref}] ${element.role}`];
   if (element.name) parts.push(quote(element.name, 160));
-  if (element.value !== null && element.value !== "" && element.value !== element.name)
-    parts.push(`= ${quote(element.value, 300)}`);
+  const value = element.fullValue ?? element.value;
+  if (value !== null && value !== "" && value !== element.name) {
+    parts.push(`= ${quote(value, element.fullValue === undefined ? SHOWN_VALUE : value.length)}`);
+    if (element.valueLength !== undefined && element.valueLength > (element.fullValue?.length ?? 0))
+      parts.push(
+        element.fullValue === undefined
+          ? `(${element.valueLength} characters; root=${element.ref} shows more)`
+          : `(first ${element.fullValue.length} of ${element.valueLength} characters)`,
+      );
+  }
   if (element.description && element.description !== element.name)
     parts.push(`- ${quote(element.description, 120)}`);
   if (element.states.length || !element.enabled || element.editable) {
@@ -174,13 +424,20 @@ export function formatElement(element: ElementTarget, shared?: Map<string, numbe
     parts.push(
       `@${Math.round(bounds.x)},${Math.round(bounds.y)} ${Math.round(bounds.width)}x${Math.round(bounds.height)}`,
     );
-  if (element.context?.length)
+  if (element.context?.length) {
+    // Without the rows around it, a filtered list shows lookalikes that only this tells apart.
+    if (element.record) parts.push(recordNote(element.record.text));
     parts.push(`in ${element.context.map((name) => quote(name, 60)).join(" > ")}`);
+  }
   return parts.join(" ");
 }
 
 const identityKey = (element: ElementTarget) =>
   `${element.role.length}:${element.role}\0${element.stableId === null ? "n" : `${element.stableId.length}:${element.stableId}`}\0${element.name === null ? "n" : `s${element.name}`}`;
+
+/** Tells an element from its lookalikes in other records, wherever it moved. */
+const movedKey = (element: ElementTarget) =>
+  `${identityKey(element)}\0${element.record?.key ?? element.record?.text.join("\0") ?? ""}`;
 
 const sameIdentityFields = (a: ElementTarget, b: ElementTarget) =>
   a.role === b.role && a.stableId === b.stableId && a.name === b.name;
@@ -275,14 +532,26 @@ export function carryRefs(
     if (beforeUnique !== undefined) return;
     beforeUnique = new Map<string, number>();
     for (let i = 0; i < prevCount; i++) {
-      const id = identityKey(previous[i]!);
+      const id = movedKey(previous[i]!);
       beforeUnique.set(id, beforeUnique.has(id) ? -2 : i);
     }
     afterCounts = new Map<string, number>();
     for (let i = 0; i < nextCount; i++) {
-      const id = identityKey(next[i]!);
+      const id = movedKey(next[i]!);
       afterCounts.set(id, (afterCounts.get(id) ?? 0) + 1);
     }
+  };
+  // A row that took a removed row's place looks the same but is another record.
+  const textsNow = groupTexts(next, Infinity, Infinity);
+  const sameRecord = (old: ElementTarget, index: number) => {
+    if (!old.record) return true;
+    const { record, path } = next[index]!;
+    const shows = recordSeeker(old.record);
+    // A filtered view can leave out the text beside an element, but not what its record says.
+    return (
+      record?.text.some(shows) ||
+      [...textsNow(index, Math.min(old.record.depth, path.length)).keys()].some(shows)
+    );
   };
   const keptPrevIndex = new Int32Array(nextCount).fill(-1);
   const taken = new Uint8Array(prevCount);
@@ -310,17 +579,23 @@ export function carryRefs(
       if (
         candIdx !== undefined &&
         before.parentIndex[candIdx] === prevParentIdx &&
-        sameIdentityFields(previous[candIdx]!, element)
+        sameIdentityFields(previous[candIdx]!, element) &&
+        sameRecord(previous[candIdx]!, i)
       ) {
         matchIdx = candIdx;
       }
     }
-    if (matchIdx === -1 && (element.name || element.stableId)) {
+    if (matchIdx === -1 && (element.name || element.stableId || element.record)) {
       ensureIdentityMaps();
-      const id = identityKey(element);
+      const id = movedKey(element);
       if (afterCounts!.get(id) === 1) {
         const uniquePrevIdx = beforeUnique!.get(id);
-        if (uniquePrevIdx !== undefined && uniquePrevIdx >= 0) matchIdx = uniquePrevIdx;
+        if (
+          uniquePrevIdx !== undefined &&
+          uniquePrevIdx >= 0 &&
+          sameRecord(previous[uniquePrevIdx]!, i)
+        )
+          matchIdx = uniquePrevIdx;
       }
     }
     if (matchIdx !== -1 && taken[matchIdx] === 1) matchIdx = -1;
@@ -344,6 +619,11 @@ function header(snapshot: NativeSnapshot, snapshotId: string) {
       : []),
     ...(snapshot.nextOffset !== undefined ? [`more: pass offset=${snapshot.nextOffset}`] : []),
     ...(snapshot.truncated ? ["truncated: narrow with query, roles or root"] : []),
+    ...(snapshot.image
+      ? [
+          `image ${snapshot.image.width}x${snapshot.image.height} px: a step's x, y are its pixels, not the @ points`,
+        ]
+      : []),
   ];
   return `${snapshot.app} snapshotId=${snapshotId} (${notes.join("; ")})`;
 }
@@ -459,6 +739,8 @@ function compareElements(old: ElementTarget, element: ElementTarget): "same" | "
   if (
     old.name !== element.name ||
     old.value !== element.value ||
+    old.valueLength !== element.valueLength ||
+    old.fullValue !== element.fullValue ||
     old.description !== element.description ||
     old.role !== element.role ||
     Math.min(Math.max(old.depth, 0), 12) !== Math.min(Math.max(element.depth, 0), 12) ||

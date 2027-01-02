@@ -119,7 +119,18 @@ export const ComputerAction = Schema.Union([
     dx: ScrollDelta,
     dy: ScrollDelta,
     smooth: Schema.optionalKey(Schema.Boolean),
+    /** Repeats the scroll until this text shows, at most `repeat` times. */
+    until: Schema.optionalKey(BoundedText),
+    repeat: Schema.optionalKey(KeyRepeat),
     ...Foreground,
+  }),
+  // A scroll at a pixel of the latest window capture.
+  Schema.Struct({
+    kind: Schema.Literal("scroll_at"),
+    ...ImagePoint.fields,
+    dx: ScrollDelta,
+    dy: ScrollDelta,
+    smooth: Schema.optionalKey(Schema.Boolean),
   }),
   Schema.Struct({
     kind: Schema.Literal("type"),
@@ -217,6 +228,22 @@ const ElementTarget = Schema.Struct({
   ...ComputerElement.fields,
   path: Schema.Array(Schema.Int),
   stableId: Schema.NullOr(Schema.String),
+  /** The window server's number of the app window it is in. */
+  windowId: Schema.optionalKey(Schema.Int),
+  /**
+   * For a control with lookalikes: text shown by the row or group it belongs to, whose path is the
+   * first `depth` steps of its own. `key` is the one that no lookalike's record shows.
+   */
+  record: Schema.optionalKey(
+    Schema.Struct({
+      depth: Schema.Int,
+      text: Schema.Array(Schema.String),
+      key: Schema.optionalKey(Schema.String),
+    }),
+  ),
+  /** The whole length of a value too long for one line, and its text when there is room for it. */
+  valueLength: Schema.optionalKey(Schema.Int),
+  fullValue: Schema.optionalKey(Schema.String),
 });
 export type ElementTarget = typeof ElementTarget.Type;
 
@@ -236,12 +263,27 @@ export const WorkerRequest = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("snapshot"),
     app: Schema.String,
+    /** The process a batch acted on, so its closing snapshot never shows a namesake. */
+    pid: Schema.optionalKey(Schema.Int),
     includeImage: Schema.Boolean,
     imageFormat: Schema.optionalKey(ImageFormat),
     imageQuality: Schema.optionalKey(ImageQuality),
     maxImageSide: Schema.optionalKey(MaxImageSide),
     /** Skip AX tree walk and return window image only (used with snapshot: "none" + includeImage). */
     imageOnly: Schema.optionalKey(Schema.Boolean),
+    /** Add a window image when accessibility shows too few controls to work with. */
+    autoImage: Schema.optionalKey(Schema.Boolean),
+    /** Add a window image because the batch worked by what the last one showed. */
+    pointing: Schema.optionalKey(Schema.Boolean),
+    /** Read text the app draws itself, where accessibility shows nothing. */
+    seenText: Schema.optionalKey(Schema.Boolean),
+    /** Wait for the app to react to a batch and hold still, comparing with the view before it. */
+    settle: Schema.optionalKey(
+      Schema.Struct({
+        before: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(64))),
+        patienceMs: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 5_000 })),
+      }),
+    ),
     options: SnapshotOptions,
   }),
   Schema.Struct({
@@ -251,7 +293,15 @@ export const WorkerRequest = Schema.Union([
     target: Schema.NullOr(ElementTarget),
     /** Dynamic { name, role? } lookup against the live AX tree for intra-batch targets. */
     targetQuery: Schema.optionalKey(DynamicTargetQuery),
+    /** How long to wait for the target to appear or become enabled. */
+    waitMs: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 10_000 }))),
     action: ComputerAction,
+    /** The batch's closing view: what it shows right before this step tells whether the app reacted. */
+    markBefore: Schema.optionalKey(SnapshotOptions),
+    /** The step before clicked a control of the same name, which may open a sheet with its own. */
+    again: Schema.optionalKey(Schema.Boolean),
+    /** Other apps agents work in now, which coming forward does not make the user's. */
+    agentPids: Schema.optionalKey(Schema.Array(Schema.Int)),
     /** Where an element drag drops. */
     drop: Schema.optionalKey(ElementTarget),
     /** Dynamic { name, role? } drop lookup for intra-batch drags. */
@@ -265,6 +315,20 @@ export const WorkerRequest = Schema.Union([
       }),
     ),
   }),
+  // One worker captures for all the others; see camera.ts.
+  Schema.Struct({
+    kind: Schema.Literal("pixels"),
+    windowId: Schema.Int,
+    image: Schema.optionalKey(
+      Schema.Struct({
+        format: ImageFormat,
+        quality: ImageQuality,
+        maxSide: MaxImageSide,
+      }),
+    ),
+    /** Areas to read text in, in the unit square of the window from its top left. */
+    text: Schema.optionalKey(Schema.Array(Bounds)),
+  }),
   Schema.Struct({ kind: Schema.Literal("open"), app: Schema.String, activate: Schema.Boolean }),
   Schema.Struct({
     kind: Schema.Literal("permissions"),
@@ -273,6 +337,12 @@ export const WorkerRequest = Schema.Union([
 ]);
 export type WorkerRequest = typeof WorkerRequest.Type;
 
+const EncodedImage = {
+  data: Schema.String,
+  mimeType: Schema.Literals(["image/png", "image/jpeg"]),
+  width: Schema.Int,
+  height: Schema.Int,
+};
 const NativeSnapshot = Schema.Struct({
   app: Schema.String,
   pid: Schema.Int,
@@ -284,13 +354,16 @@ const NativeSnapshot = Schema.Struct({
   /** Top-level menu bar titles, for menu actions. */
   menus: Schema.optionalKey(Schema.Array(Schema.String)),
   frontmost: Schema.Boolean,
+  /** Equal marks mean two snapshots saw the same view, including what a filter left out. */
+  mark: Schema.optionalKey(Schema.String),
+  /** After a batch: whether the app reacted, or was still changing when time ran out. */
+  settled: Schema.optionalKey(Schema.Literals(["changed", "unchanged", "changing"])),
+  /** The image was added because accessibility shows few controls. */
+  autoImage: Schema.optionalKey(Schema.Literal(true)),
   elements: Schema.Array(ElementTarget),
   image: Schema.optionalKey(
     Schema.Struct({
-      data: Schema.String,
-      mimeType: Schema.Literals(["image/png", "image/jpeg"]),
-      width: Schema.Int,
-      height: Schema.Int,
+      ...EncodedImage,
       /** The captured window, so capture pixels can be mapped back to the screen. */
       window: CaptureWindow,
     }),
@@ -298,7 +371,7 @@ const NativeSnapshot = Schema.Struct({
 });
 export type NativeSnapshot = typeof NativeSnapshot.Type;
 
-const FailureStage = Schema.Literals([
+export const FailureStage = Schema.Literals([
   "request",
   "load",
   "app_lookup",
@@ -310,21 +383,54 @@ const FailureStage = Schema.Literals([
   "worker_response",
 ]);
 export type FailureStage = typeof FailureStage.Type;
+export const FailureReason = Schema.Literals([
+  "type_error",
+  "invalid_argument",
+  "timeout",
+  "native_error",
+  "unknown",
+  "accessibility_permission",
+  "screen_recording_permission",
+  "command_failed",
+  "target_missing",
+  "target_disabled",
+  "password_field",
+  "not_focused",
+  "not_visible",
+  "target_ambiguous",
+  "scroll_end",
+  "scroll_limit",
+]);
 const FailureDetail = Schema.Struct({
   stage: FailureStage,
-  reason: Schema.Literals([
-    "type_error",
-    "invalid_argument",
-    "timeout",
-    "native_error",
-    "unknown",
-    "accessibility_permission",
-    "screen_recording_permission",
-    "command_failed",
-  ]),
+  reason: FailureReason,
   /** What a failed helper command printed, on one line without paths. */
   output: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(160))),
 });
+
+/** How an action was delivered. */
+export const Via = Schema.Literals([
+  "accessibility",
+  "keyboard_event",
+  "menu",
+  "pointer_event",
+  "pointer",
+  "launch_services",
+  "wait_for",
+]);
+export const WorkerErrorCode = Schema.Literals([
+  "unavailable",
+  "permissions",
+  "app_not_running",
+  "screen_locked",
+  "target_changed",
+  "unsupported_action",
+  "capture_requires_foreground",
+  "input_requires_foreground",
+  "menu_not_found",
+  "menu_item_disabled",
+  "failed",
+]);
 
 /** Set when the target app came forward on its own and was sent back behind the user's app. */
 const SentBack = { sentBack: Schema.optionalKey(Schema.Literal(true)) };
@@ -336,38 +442,27 @@ export const WorkerResponse = Schema.Union([
     permissions: Schema.optionalKey(
       Schema.Struct({ accessibility: Schema.Boolean, screenRecording: Schema.Boolean }),
     ),
+    pixels: Schema.optionalKey(
+      Schema.Struct({
+        image: Schema.optionalKey(Schema.Struct(EncodedImage)),
+        lines: Schema.optionalKey(
+          Schema.Array(Schema.Struct({ text: Schema.String, box: Bounds })),
+        ),
+        /** The window server stopped answering this process, so captures take the slower way. */
+        stalled: Schema.optionalKey(Schema.Literal(true)),
+      }),
+    ),
     /** Visible on-screen windows, returned when permissions request asks for includeWindows. */
     windows: Schema.optionalKey(Schema.Array(ListedWindowInfo)),
     /** Bounds of dynamically resolved or staged element/window, for telemetry & cursor sync. */
     targetBounds: Schema.optionalKey(Bounds),
     /** How an action was delivered. */
-    via: Schema.optionalKey(
-      Schema.Literals([
-        "accessibility",
-        "keyboard_event",
-        "menu",
-        "pointer_event",
-        "pointer",
-        "launch_services",
-        "wait_for",
-      ]),
-    ),
+    via: Schema.optionalKey(Via),
   }),
   Schema.Struct({
     ok: Schema.Literal(false),
     ...SentBack,
-    code: Schema.Literals([
-      "unavailable",
-      "permissions",
-      "app_not_running",
-      "target_changed",
-      "unsupported_action",
-      "capture_requires_foreground",
-      "input_requires_foreground",
-      "menu_not_found",
-      "menu_item_disabled",
-      "failed",
-    ]),
+    code: WorkerErrorCode,
     detail: Schema.optionalKey(FailureDetail),
     /** Menu titles available where a menu path stopped matching. */
     available: Schema.optionalKey(Schema.Array(Schema.String)),
@@ -375,9 +470,6 @@ export const WorkerResponse = Schema.Union([
 ]);
 export type WorkerResponse = typeof WorkerResponse.Type;
 
-/** A window capture the worker writes in the temp directory and deletes once read. */
-export const captureFileName = (workerPid: number, windowId: number, ext: "png" | "jpg" = "png") =>
-  `t3-computer-${workerPid}-${windowId}.${ext}`;
 /** Every capture name of one worker, so the driver can delete what a killed worker left. */
 export const captureFilePrefix = (workerPid: number) => `t3-computer-${workerPid}-`;
 
@@ -392,6 +484,7 @@ export class ComputerUseError extends Schema.TaggedError<ComputerUseError>()("Co
     "unavailable",
     "permissions",
     "app_not_running",
+    "screen_locked",
     "target_changed",
     "unsupported_action",
     "capture_requires_foreground",
@@ -405,8 +498,11 @@ export class ComputerUseError extends Schema.TaggedError<ComputerUseError>()("Co
   cause: Schema.optional(Schema.Defect()),
   detail: Schema.optionalKey(FailureDetail),
   available: Schema.optionalKey(Schema.Array(Schema.String)),
+  /** What went wrong in terms of the agent's own request, where that is known. */
+  explanation: Schema.optionalKey(Schema.String),
 }) {
   override get message(): string {
+    if (this.explanation) return this.explanation;
     switch (this.code) {
       case "disabled":
         return "Computer use is off. Enable it in Settings → Devices → Computer use on the environment you want to control.";
@@ -429,12 +525,20 @@ export class ComputerUseError extends Schema.TaggedError<ComputerUseError>()("Co
       case "target_changed":
         return "The app, element or captured window changed. Take a fresh computer_snapshot before acting (with includeImage=true for steps at x, y).";
       case "app_not_running":
-        return "That app is not running on the environment machine. Open it with computer_open.";
+        return "No running app has exactly this name. computer_status with includeWindows=true lists the apps that have windows; computer_open launches one by its exact name.";
+      case "screen_locked":
+        return "This Mac is locked, and macOS hides every app's windows until someone unlocks it. Nothing was done. Ask the user to unlock it, then take a fresh snapshot.";
       case "unsupported_action":
+        if (this.detail?.reason === "password_field")
+          return "Typing stopped because the focus is in a password field, which computer use never fills. Anything before it was typed. Ask the user to enter the password.";
+        if (this.detail?.reason === "not_focused")
+          return "This element did not take the keyboard focus, so nothing was typed. Click it, then type or press without a target.";
         return "This element does not support that accessibility action. Use an action listed in a fresh snapshot.";
       case "capture_requires_foreground":
         return "The app has no visible window to capture. Open or unminimize one, or use includeImage=false.";
       case "input_requires_foreground":
+        if (this.detail?.reason === "not_visible")
+          return "No part of this element shows in its window, so nothing was clicked. Scroll it into view first, for example with a scroll step on its list and the text to reach.";
         return "This step needs the user's real pointer (foreground: true), and the target was not reachable: the app is not frontmost, has no window there, or another window covers the target. Prefer an accessibility step (click on an element listing press, type, press, menu, perform) or the same pointer step without foreground; those run in the background. Otherwise ask the user to bring the app forward, then take a fresh snapshot.";
       case "invalid_point":
         return "A step's x, y and a drag target's x, y are pixels of the app's latest window image and must lie inside it. Take computer_snapshot with includeImage=true and read coordinates from that image.";

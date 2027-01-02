@@ -4,38 +4,42 @@ import * as NodeURL from "node:url";
 import * as NodeUtil from "node:util";
 import { expect, it } from "@effect/vitest";
 import { makeFocusGuard } from "./focusGuard.ts";
-import type { DirectAxElement, MenuItem } from "./macNative.ts";
+import type { MenuItem } from "./macNative.ts";
 import {
   agentMenuBar,
   agentMenuBarTitles,
   backgroundAction,
   clickNeedsPointer,
-  directTargetMatches,
   expansionState,
   findShortcut,
   identityMatches,
-  jpegSize,
   launchServicesApp,
   launchServicesPids,
   makeActivationLease,
-  makeSessionCache,
   menuPathItem,
   nativeFailure,
   parseWorkerRequest,
+  passwordFocused,
   postText,
+  postTransitions,
   relocationMatches,
   resolveAppByName,
   resolveByQuery,
   smoothScrollFrames,
   systemMenus,
   transitionDelayMs,
-  tryDirectAction,
   typeTookEffect,
+  keysReach,
+  settledValue,
+  settledWalk,
   waitForElement,
   walkElementTree,
+  windowAtRest,
 } from "./nativeWorker.ts";
 import { dragTransitions } from "./pointerEvents.ts";
+import { menuModifierMask, parseKeyChord } from "./keys.ts";
 import { ComputerUseError, type ElementTarget } from "./protocol.ts";
+import { viewMark } from "./snapshotTree.ts";
 
 it.each([
   ["left click", { kind: "click", button: "left", count: 1 }, ["press", "focus"], "press"],
@@ -72,7 +76,7 @@ it.each([
 
 it.each([
   ["a web tree item", "tree_item", true, { kind: "click", button: "left", count: 1 }, true],
-  ["a web row", "row", true, { kind: "click", button: "left", count: 1 }, true],
+  ["a web row", "table_row", true, { kind: "click", button: "left", count: 1 }, true],
   ["a native tree item", "tree_item", false, { kind: "click", button: "left", count: 1 }, false],
   ["a web button", "button", true, { kind: "click", button: "left", count: 1 }, false],
   ["a right click", "tree_item", true, { kind: "click", button: "right", count: 1 }, false],
@@ -321,9 +325,9 @@ it("keeps the Apple menu and Services out of an agent's menu bar and shortcuts",
   const bar = agentMenuBar(menuBar);
   expect(bar.map((item) => item.title)).toEqual(["TextEdit", "File"]);
   expect(bar[0]?.children().map((item) => item.title)).toEqual(["Settings…", "Quit TextEdit"]);
-  expect(findShortcut(bar, "q", 0)?.title).toBe("Quit TextEdit");
-  expect(findShortcut(bar, "q", 1)).toBeUndefined();
-  expect(findShortcut(systemMenus(menuBar), "q", 1)?.title).toBe("Log Out Max…");
+  expect(findShortcut(bar, parseKeyChord("q")!, 0)?.title).toBe("Quit TextEdit");
+  expect(findShortcut(bar, parseKeyChord("q")!, 1)).toBeUndefined();
+  expect(findShortcut(systemMenus(menuBar), parseKeyChord("q")!, 1)?.title).toBe("Log Out Max…");
   expect(systemMenus(menuBar).map((item) => item.title)).toEqual(["Apple", "Services"]);
 });
 
@@ -376,259 +380,14 @@ it("filters top-level menu bar titles without the Apple menu", () => {
   expect(agentMenuBarTitles([])).toEqual([]);
 });
 
-const makeDirect = (overrides: Partial<DirectAxElement> = {}): DirectAxElement => ({
-  axRole: "AXButton",
-  axSubrole: null,
-  title: "Submit",
-  description: null,
-  value: null,
-  identifier: null,
-  enabled: true,
-  focused: false,
-  selected: false,
-  bounds: { x: 10, y: 10, width: 200, height: 20 },
-  actions: () => ["AXPress"],
-  readValue: () => null,
-  setValue: () => true,
-  focus: () => true,
-  select: () => true,
-  press: () => true,
-  performAction: () => true,
-  release: () => undefined,
-  ...overrides,
-});
-
-it("conservatively validates direct AX targets and falls back on any mismatch or secure field", () => {
-  const buttonTarget: ElementTarget = {
-    ...row,
-    role: "button",
-    name: "Submit",
-    value: null,
-    editable: false,
-    stableId: "submit-btn",
-  };
-  expect(directTargetMatches(makeDirect({ identifier: "submit-btn" }), buttonTarget)).toBe(true);
-  // Mismatched identifier, bounds, disabled, title, secure role/subrole all fail closed.
-  expect(directTargetMatches(makeDirect({ identifier: "other-btn" }), buttonTarget)).toBe(false);
-  expect(
-    directTargetMatches(
-      makeDirect({ identifier: "submit-btn", bounds: { x: 10, y: 50, width: 200, height: 20 } }),
-      buttonTarget,
-    ),
-  ).toBe(false);
-  expect(
-    directTargetMatches(makeDirect({ identifier: "submit-btn", enabled: false }), buttonTarget),
-  ).toBe(false);
-  expect(
-    directTargetMatches(makeDirect({ identifier: "submit-btn", title: "Delete" }), buttonTarget),
-  ).toBe(false);
-  expect(
-    directTargetMatches(
-      makeDirect({ axRole: "AXTextField", axSubrole: "AXSecureTextField", title: null }),
-      field,
-    ),
-  ).toBe(false);
-  // Editable field keeps matching after its value changes when positively identified (placeholder/description/title/stableId),
-  // rejects incompatible roles, and falls back when unverified (null title/description/placeholder/stableId).
-  expect(
-    directTargetMatches(
-      makeDirect({ axRole: "AXTextField", title: null, placeholder: "To", value: "a@b.com" }),
-      field,
-    ),
-  ).toBe(true);
-  expect(
-    directTargetMatches(
-      makeDirect({ axRole: "AXTextField", title: null, value: "a@b.com" }),
-      field,
-    ),
-  ).toBe(false);
-  expect(directTargetMatches(makeDirect({ axRole: "AXButton", title: null }), field)).toBe(false);
-  // Role mismatch fails closed even when title and bounds match.
-  expect(
-    directTargetMatches(
-      makeDirect({ axRole: "AXCheckBox", identifier: "submit-btn" }),
-      buttonTarget,
-    ),
-  ).toBe(false);
-  // Missing description on live handle when target had a description fails closed.
-  expect(
-    directTargetMatches(
-      makeDirect({ axRole: "AXButton", identifier: "submit-btn", description: null }),
-      { ...buttonTarget, description: "Send form" },
-    ),
-  ).toBe(false);
-  // Non-editable elements reject value changes.
-  expect(
-    directTargetMatches(makeDirect({ axRole: "AXRow", title: "Inbox", value: "4 unread" }), row),
-  ).toBe(false);
-  expect(
-    directTargetMatches(makeDirect({ axRole: "AXRow", title: "Inbox", value: "3 unread" }), row),
-  ).toBe(true);
-});
-
-it("executes direct press and replace-type fast paths and always releases the native handle", async () => {
-  let releases = 0;
-  let presses = 0;
-  let setValues: string[] = [];
-  let currentValue = "old";
-  const buttonTarget: ElementTarget = {
-    ...row,
-    role: "button",
-    name: "Submit",
-    value: null,
-    editable: false,
-  };
-  const lease = makeActivationLease(async () => undefined);
-  const session = {
-    keepLease: true,
-    cache: makeSessionCache(),
-    lease,
-    markSettled: () => undefined,
-  };
-  const nativeStub = {
-    frontmostPid: () => 999,
-    windows: () => [{ id: 1, pid: 100, layer: 0, bounds: { x: 0, y: 0, width: 800, height: 600 } }],
-    postActivation: () => undefined,
-    postKeyWindowClick: () => undefined,
-    postKey: () => undefined,
-    focusedText: () => null,
-    menuBar: () => [],
-    directPathElement: (_pid: number, path: readonly number[]) => {
-      if (path[1] === 2) {
-        return makeDirect({
-          axRole: "AXButton",
-          title: "Submit",
-          press: () => {
-            presses++;
-            return true;
-          },
-          release: () => {
-            releases++;
-          },
-        });
-      }
-      return makeDirect({
-        axRole: "AXTextField",
-        title: null,
-        placeholder: "To",
-        value: currentValue,
-        readValue: () => currentValue,
-        setValue: (next) => {
-          setValues.push(next);
-          currentValue = next;
-          return true;
-        },
-        release: () => {
-          releases++;
-        },
-      });
-    },
-  };
-
-  // Direct left-click on a button presses immediately without xa11y tree walk.
-  const clickResult = await tryDirectAction(nativeStub, session, 100, {
-    kind: "action",
-    app: "Notes",
-    pid: 100,
-    target: buttonTarget,
-    action: { kind: "click", button: "left", count: 1 },
-  });
-  expect(clickResult).toEqual({ kind: "done", response: { ok: true, via: "accessibility" } });
-  expect(presses).toBe(1);
-  expect(releases).toBe(1);
-
-  // SELECTED_BY_PRESS role falls back cleanly and still releases.
-  const rowClick = await tryDirectAction(nativeStub, session, 100, {
-    kind: "action",
-    app: "Notes",
-    pid: 100,
-    target: { ...row, role: "row", name: "Submit", value: null },
-    action: { kind: "click", button: "left", count: 1 },
-  });
-  expect(rowClick).toEqual({ kind: "fallback" });
-  expect(releases).toBe(2);
-
-  // Direct replace typing verifies on first readValue() without polling.
-  const typeResult = await tryDirectAction(nativeStub, session, 100, {
-    kind: "action",
-    app: "Notes",
-    pid: 100,
-    target: { ...field, path: [0, 3] },
-    action: { kind: "type", text: "hello@example.com", replace: true },
-  });
-  expect(typeResult).toEqual({ kind: "done", response: { ok: true, via: "accessibility" } });
-  expect(setValues).toEqual(["hello@example.com"]);
-  expect(releases).toBe(3);
-
-  // Non-unsupported AX error (-25204 kAXErrorCannotComplete) fails closed instead of replaying.
-  const timeoutNative = {
-    ...nativeStub,
-    directPathElement: () =>
-      makeDirect({
-        axRole: "AXButton",
-        title: "Submit",
-        performActionCode: () => -25204,
-        release: () => {
-          releases++;
-        },
-      }),
-  };
-  const timeoutResult = await tryDirectAction(timeoutNative, session, 100, {
-    kind: "action",
-    app: "Notes",
-    pid: 100,
-    target: buttonTarget,
-    action: { kind: "click", button: "left", count: 1 },
-  });
-  expect(timeoutResult).toEqual({
-    kind: "done",
-    response: {
-      ok: false,
-      code: "failed",
-      detail: { stage: "action", reason: "native_error" },
-    },
-  });
-  expect(releases).toBe(4);
-
-  // Action-unsupported (-25206) and raw AXOpen fall back safely.
-  const unsupportedNative = {
-    ...nativeStub,
-    directPathElement: () =>
-      makeDirect({
-        axRole: "AXButton",
-        title: "Submit",
-        performActionCode: () => -25206,
-        release: () => {
-          releases++;
-        },
-      }),
-  };
-  const unsupportedResult = await tryDirectAction(unsupportedNative, session, 100, {
-    kind: "action",
-    app: "Notes",
-    pid: 100,
-    target: buttonTarget,
-    action: { kind: "click", button: "left", count: 1 },
-  });
-  expect(unsupportedResult).toEqual({ kind: "fallback" });
-  expect(releases).toBe(5);
-
-  const rawOpenResult = await tryDirectAction(nativeStub, session, 100, {
-    kind: "action",
-    app: "Notes",
-    pid: 100,
-    target: buttonTarget,
-    action: { kind: "perform", action: "AXOpen" },
-  });
-  expect(rawOpenResult).toEqual({ kind: "fallback" });
-});
-
 it("reuses virtual activation lease across steps on the same window and cleans up cleanly", async () => {
   const events: string[] = [];
   const sleeps: number[] = [];
   let frontPid = 999;
+  let layers = [0];
   const native = {
     frontmostPid: () => frontPid,
+    windows: () => layers.map((layer) => ({ id: 1, pid: 42, layer, bounds: win1.bounds })),
     postActivation: (pid: number, win: { id: number }, active: boolean) => {
       events.push(`act:${pid}:${win.id}:${active}`);
     },
@@ -668,6 +427,26 @@ it("reuses virtual activation lease across steps on the same window and cleans u
   expect(lease.current()).toBeUndefined();
   expect(events.at(-1)).toBe("act:42:20:false");
   expect(sleeps).toEqual([45, 35, 45, 35]);
+
+  // Deactivating would close the context menu a step just opened.
+  await lease.acquire(native, 42, win1);
+  layers = [101, 0];
+  expect(await lease.release()).toBe(false);
+  expect(events.at(-1)).toBe("keyclick:42:10");
+
+  // Stopped while it waits to deactivate, the worker still tells the app.
+  layers = [0];
+  let stopped = false;
+  const stoppable = makeActivationLease(async (ms) => {
+    if (ms === 35 && !stopped) {
+      stopped = true;
+      stoppable.abandon();
+      expect(events.at(-1)).toBe("act:42:10:false");
+    }
+  });
+  await stoppable.acquire(native, 42, win1);
+  await stoppable.release();
+  expect(stopped).toBe(true);
 
   // Frontmost app is never told anything.
   frontPid = 42;
@@ -789,7 +568,7 @@ it("resolves apps via pidCache -> pidsByWindowName -> lsappinfo fallback with in
   expect(lsappinfoCalls).toBe(1);
 });
 
-it("walks AX trees concurrently in deterministic DFS order while bounding concurrency", async () => {
+it("walks in reading order, past a failed branch, and never into password fields or hidden areas", async () => {
   type MockNode = {
     pid: number | null;
     role: string;
@@ -809,8 +588,6 @@ it("walks AX trees concurrently in deterministic DFS order while bounding concur
     children: () => Promise<MockNode[]>;
   };
 
-  let inFlight = 0;
-  let maxInFlight = 0;
   let secureChildrenRead = false;
   let offscreenChildrenRead = false;
 
@@ -818,7 +595,6 @@ it("walks AX trees concurrently in deterministic DFS order while bounding concur
     name: string | null,
     role: string,
     opts: {
-      waitFor?: Promise<void>;
       bounds?: { x: number; y: number; width: number; height: number } | null;
       raw?: Record<string, unknown>;
       reject?: boolean;
@@ -843,35 +619,19 @@ it("walks AX trees concurrently in deterministic DFS order while bounding concur
     stableId: null,
     children: async () => {
       opts.onRead?.();
-      inFlight++;
-      maxInFlight = Math.max(maxInFlight, inFlight);
-      try {
-        if (opts.waitFor) await opts.waitFor;
-        if (opts.reject) throw new Error("vanished node");
-        return opts.kids ?? [];
-      } finally {
-        inFlight--;
-      }
+      if (opts.reject) throw new Error("vanished node");
+      return opts.kids ?? [];
     },
   });
 
-  // Deliberately block sibling A until sibling B starts so concurrency and DFS order are deterministic.
-  let releaseA!: () => void;
-  const waitForB = new Promise<void>((resolve) => {
-    releaseA = resolve;
-  });
   const win = node("Main", "window", {
     bounds: { x: 0, y: 0, width: 500, height: 400 },
     raw: { ax_role: "AXWindow" },
     kids: [
       node("A", "group", {
-        waitFor: waitForB,
         kids: [node("A1", "button"), node("A2", "button")],
       }),
       node("B", "group", {
-        onRead: () => {
-          releaseA();
-        },
         kids: [node("B1", "button")],
       }),
       node("Secret", "text_field", {
@@ -892,7 +652,9 @@ it("walks AX trees concurrently in deterministic DFS order while bounding concur
       node("C", "button"),
     ],
   });
-  const root = node("App", "application", { kids: [win] });
+  // macOS floats a small button window under a focused password field.
+  const floating = node("", "window", { bounds: { x: 0, y: 0, width: 121, height: 37 } });
+  const root = node("App", "application", { kids: [floating, win] });
 
   const result = await walkElementTree({
     start: root,
@@ -901,10 +663,10 @@ it("walks AX trees concurrently in deterministic DFS order while bounding concur
     startClip: null,
     options: { offset: 0, limit: 100, includeOffscreen: false },
     started: Number.MAX_SAFE_INTEGER,
-    concurrency: 3,
   });
 
   expect(result.elements.map((el) => el.name)).toEqual([
+    "",
     "Main",
     "A",
     "A1",
@@ -914,13 +676,12 @@ it("walks AX trees concurrently in deterministic DFS order while bounding concur
     "Flaky",
     "C",
   ]);
-  expect(result.truncated).toBe(true);
+  expect(result).toMatchObject({ truncated: false, unread: true });
   expect(result.offscreen).toBe(1);
-  expect(result.firstWindowBounds).toEqual({ x: 0, y: 0, width: 500, height: 400 });
+  expect(result.firstWindow?.bounds).toEqual({ x: 0, y: 0, width: 500, height: 400 });
+  expect(result.secureBounds).toHaveLength(1);
   expect(secureChildrenRead).toBe(false);
   expect(offscreenChildrenRead).toBe(false);
-  expect(maxInFlight).toBeGreaterThan(1);
-  expect(maxInFlight).toBeLessThanOrEqual(3);
 });
 
 it("strictly validates worker requests with zero Effect Schema dependency", () => {
@@ -1079,6 +840,7 @@ it("generates ease-out smooth scroll frames preserving exact pixel totals and hu
   const posted: string[] = [];
   const sleeps: number[] = [];
   const nativeStub = {
+    keyTarget: () => undefined,
     postKey: (_pid: number, _code: number, down: boolean, _flags: number, text?: string) => {
       if (down && text) posted.push(text);
     },
@@ -1224,35 +986,14 @@ it("polls waitForElement for appearance, disappearance, timeout, and resolves dy
     ],
   };
   const found = await resolveByQuery(mockApp, { name: "Save", role: "button" });
-  expect(found?.target.name).toBe("Save");
-  expect(found?.target.path).toEqual([0, 0]);
-  expect(await resolveByQuery(mockApp, { name: "Cancel" })).toBeUndefined();
+  expect(found).toMatchObject({ status: "found", target: { name: "Save", path: [0, 0] } });
+  expect(await resolveByQuery(mockApp, { name: "Cancel" })).toEqual({ status: "target_ambiguous" });
+  expect(await resolveByQuery(mockApp, { name: "Send" })).toEqual({ status: "target_missing" });
+  saveBtn.enabled = false;
+  expect(await resolveByQuery(mockApp, { name: "Save" })).toEqual({ status: "target_disabled" });
 });
 
-it("parses JPEG SOF dimensions and skips intermediate FocusGuard window-stack scans", () => {
-  // Minimal synthetic JPEG with SOI + SOF0 marker (width=1280, height=720).
-  const sof0 = Buffer.from([
-    0xff,
-    0xd8, // SOI
-    0xff,
-    0xc0, // SOF0
-    0x00,
-    0x0b, // length = 11
-    0x08, // precision
-    0x02,
-    0xd0, // height = 720
-    0x05,
-    0x00, // width = 1280
-    0x01,
-    0x01,
-    0x11,
-    0x00,
-    0xff,
-    0xd9, // EOI
-  ]);
-  expect(jpegSize(sof0)).toEqual({ width: 1280, height: 720 });
-  expect(jpegSize(Buffer.from("not-a-jpeg"))).toBeUndefined();
-
+it("skips intermediate FocusGuard window-stack scans", () => {
   // FocusGuard finish({ intermediate: true }) skips full stack scan when target did not activate.
   let stackCalls = 0;
   const guard = makeFocusGuard({
@@ -1280,4 +1021,243 @@ it("parses JPEG SOF dimensions and skips intermediate FocusGuard window-stack sc
   } finally {
     guard.disarm();
   }
+});
+
+it("blocks a system shortcut on a key without a character", () => {
+  const forceQuit: MenuItem = {
+    title: "Force Quit",
+    enabled: true,
+    shortcut: { character: null, keyCode: 53, mask: 2 },
+    press: () => true,
+    children: () => [],
+    hasSubmenu: () => false,
+  };
+  const chord = parseKeyChord("cmd+option+escape")!;
+  expect(findShortcut([forceQuit], chord, menuModifierMask(chord))?.title).toBe("Force Quit");
+  expect(findShortcut([forceQuit], parseKeyChord("cmd+option+tab")!, 2)).toBeUndefined();
+});
+
+const typed = (reads: readonly (string | null)[], text: string, before: string | null = "") => {
+  let index = 0;
+  return settledValue({
+    read: () => reads[Math.min(index++, reads.length - 1)]!,
+    before,
+    text,
+    replace: false,
+    selected: null,
+    pollMs: 15,
+    sleep: async () => undefined,
+  });
+};
+
+it("waits for all typed text instead of accepting a prefix that pauses", async () => {
+  const slow = ["", "Dear", ...Array.from({ length: 30 }, () => "Dear"), "Dear Ada, hello"];
+  expect(await typed(slow, "Dear Ada, hello")).toMatchObject({
+    value: "Dear Ada, hello",
+    complete: true,
+  });
+  // Text that never finishes arriving is reported, so nothing presses Send on half a message.
+  expect((await typed(["", "Dear"], "Dear Ada, hello")).complete).toBe(false);
+  // A field that reformats what was typed settles on another value.
+  expect(await typed(["", "(555) 123"], "555123")).toMatchObject({ complete: true });
+});
+
+it("posts keys only when focus is in the target and never into a password field", () => {
+  const target = { x: 10, y: 10, width: 200, height: 20 };
+  expect(keysReach({ bounds: target, secure: false }, target)).toBe(true);
+  expect(
+    keysReach({ bounds: { x: 30, y: 12, width: 100, height: 16 }, secure: false }, target),
+  ).toBe(true);
+  expect(keysReach({ bounds: { ...target, y: 300 }, secure: false }, target)).toBe(false);
+  expect(keysReach({ bounds: target, secure: true }, target)).toBe(false);
+  expect(keysReach(undefined, target)).toBe(true);
+});
+
+it("does not report an element gone when the app stopped answering", async () => {
+  let clock = 0;
+  const result = await waitForElement({
+    appPid: 42,
+    criteria: { kind: "wait_for", name: "Uploading", disappear: true, timeoutMs: 300 },
+    now: () => clock,
+    sleep: async (ms) => {
+      clock += ms;
+    },
+    root: () => ({
+      pid: 42,
+      role: "application",
+      raw: {},
+      bounds: null,
+      name: "App",
+      value: null,
+      description: null,
+      enabled: true,
+      editable: false,
+      actions: [],
+      focused: false,
+      selected: false,
+      checked: null,
+      expanded: null,
+      stableId: null,
+      children: async () => {
+        throw new Error("app is busy");
+      },
+    }),
+  });
+  expect(result).toMatchObject({ ok: false, detail: { reason: "timeout" } });
+});
+
+it("waits for a slow app to react, then for it to hold still", async () => {
+  const view = (value: string) => ({
+    elements: [{ ...field, value }],
+    // Enough controls that a change would show here.
+    all: [{ ...field, value }, field, field, field],
+    picked: [0],
+    truncated: false,
+    clipped: false,
+    unread: false,
+    more: false,
+    offscreen: 0,
+    sawWebContent: false,
+    sawWebPress: false,
+    firstWindow: null,
+    secureBounds: [],
+  });
+  const old = { hash: viewMark(view("old").all) };
+  const run = async (
+    at: (ms: number) => string,
+    before: Parameters<typeof settledWalk>[0]["before"] = old,
+  ) => {
+    let clock = 0;
+    const result = await settledWalk({
+      walk: async () => view(at(clock)),
+      before,
+      patienceMs: 1_200,
+      now: () => clock,
+      sleep: async (ms) => {
+        clock += ms;
+      },
+    });
+    return { outcome: result.outcome, value: result.walk.elements[0]!.value, clock };
+  };
+  // The effect lands 400 ms late; a snapshot taken at once would have shown "old".
+  const late = await run((ms) => (ms < 400 ? "old" : "new"));
+  expect(late).toMatchObject({ outcome: "changed", value: "new" });
+  expect(late.clock).toBeLessThan(700);
+  expect((await run(() => "new")).clock).toBeLessThan(100);
+  const nothing = await run(() => "old");
+  expect(nothing.outcome).toBe("unchanged");
+  expect(nothing.clock).toBeLessThan(1_400);
+  // Reading the view before ran out of time after one element, or before any: the late effect
+  // still shows, and nothing is claimed when there is none.
+  for (const first of [0, 1]) {
+    const part = { hash: viewMark(view("old").all.slice(0, first)), first };
+    expect(await run((ms) => (ms < 400 ? "old" : "new"), part)).toMatchObject({ value: "new" });
+    expect((await run(() => "old", part)).outcome).toBeUndefined();
+  }
+  // One clock that never stops must not hold up every snapshot of its app.
+  const ticking = await run((ms) => `new ${ms}`);
+  expect(ticking).toMatchObject({ outcome: "changed" });
+  expect(ticking.clock).toBeLessThan(300);
+});
+
+it("stops typing when a Tab moves the focus to a password field", async () => {
+  let typed = "";
+  let handled = 0;
+  // The app takes each posted Tab a few reads later, as a real one does.
+  const native = {
+    postKey: (_pid: number, _code: number, down: boolean, _flags: number, text?: string) => {
+      if (down) typed += text ?? "";
+    },
+    keyTarget: () => ({
+      bounds: null,
+      secure: typed.includes("\t") && ++handled > 3,
+    }),
+  };
+  const sleep = async () => undefined;
+  expect(await postText(native, 42, "ada\thunter2", 0, sleep)).toBe(false);
+  expect(typed).toBe("ada\t");
+  handled = 0;
+  expect(await passwordFocused(native, 42, { sinceMs: 10, before: undefined }, sleep)).toBe(true);
+  // Nothing was sent lately, so the focus is where the app says it is.
+  handled = 0;
+  expect(await passwordFocused(native, 42, { sinceMs: 5_000, before: undefined }, sleep)).toBe(
+    false,
+  );
+});
+
+it("keeps the walk it has when settling runs out of time", async () => {
+  const full = { all: [field], elements: [field], truncated: false };
+  const cut = { all: [], elements: [], truncated: true };
+  let walks = 0;
+  const result = await settledWalk({
+    walk: async () => (walks++ === 0 ? full : cut) as never,
+    patienceMs: 1_000,
+    now: () => 0,
+    sleep: async () => undefined,
+  });
+  expect(result).toEqual({ walk: full, outcome: "changing" });
+});
+
+it("waits for the focus only after separators that can move it", async () => {
+  let typed = 0;
+  let slept = 0;
+  const bounds = { x: 0, y: 0, width: 300, height: 200 };
+  const native = {
+    postKey: (_pid: number, _code: number, down: boolean) => {
+      if (down) typed++;
+    },
+    keyTarget: () => ({ bounds, secure: false }),
+  };
+  const sleep = async (ms: number) => {
+    slept += ms;
+  };
+  expect(await postText(native, 42, `${"a\n".repeat(160)}z`, 0, sleep)).toBe(true);
+  expect(typed).toBe(321);
+  expect(slept).toBeLessThan(500);
+  // The app is slow to move the focus, which still shows the field the Tab was typed in.
+  let looks = 0;
+  const late = { keyTarget: () => ({ bounds, secure: ++looks > 20 }) };
+  const input = { sinceMs: 0, before: { bounds, secure: false } };
+  expect(await passwordFocused(late, 42, input, sleep)).toBe(true);
+});
+
+it("lets go of the mouse button when it is stopped in the middle of a drag", async () => {
+  const kinds: string[] = [];
+  const lease = makeActivationLease(async () => undefined);
+  const point = (x: number) => ({ x, y: 5 });
+  const held = { button: "left", clickState: 1 } as const;
+  const native = {
+    frontmostPid: () => 1,
+    windows: () => [],
+    postActivation: (_pid: number, _window: unknown, active: boolean) =>
+      kinds.push(active ? "active" : "inactive"),
+    postKeyWindowClick: () => undefined,
+    postMouse: (_pid: number, _window: unknown, at: { x: number }, event: { kind: string }) =>
+      kinds.push(`${event.kind} ${at.x}`),
+  };
+  const window = { id: 9, bounds: { x: 0, y: 0, width: 50, height: 50 } };
+  const session = { keepLease: true, lease, markSettled: () => undefined };
+  await postTransitions(session, native, 42, window, [
+    { kind: "down", ...held, point: point(1) },
+    { kind: "drag", ...held, point: point(2) },
+  ]);
+  lease.abandon();
+  lease.abandon();
+  expect(kinds).toEqual(["active", "down 1", "drag 2", "up 2", "inactive"]);
+});
+
+it("clicks in a popover only once it is on screen and has stopped growing", async () => {
+  const frame = (width: number) => ({ x: 300 - width / 2, y: 100, width, height: width });
+  const at = async (widths: readonly (number | undefined)[]) => {
+    let read = -1;
+    const windows = () => {
+      const width = widths[Math.min(++read, widths.length - 1)];
+      return width === undefined ? [] : [{ id: 7, pid: 1, layer: 0, bounds: frame(width) }];
+    };
+    const found = await windowAtRest({ windows }, 1, 7, async () => undefined);
+    return { width: found?.bounds.width, read };
+  };
+  expect(await at([undefined, undefined, 76, 180, 266, 266])).toEqual({ width: 266, read: 5 });
+  expect(await at([266])).toEqual({ width: 266, read: 1 });
+  expect((await at([undefined])).width).toBeUndefined();
 });

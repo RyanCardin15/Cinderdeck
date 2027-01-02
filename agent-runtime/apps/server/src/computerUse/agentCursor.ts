@@ -46,6 +46,7 @@ export const cursorCue = (action: ComputerAction, role: string | null) => {
       if (action.button === "right") return "rightClick";
       return action.count === 2 ? "doubleClick" : "click";
     case "scroll":
+    case "scroll_at":
       if (Math.abs(action.dx) > Math.abs(action.dy))
         return action.dx < 0 ? "scrollLeft" : "scrollRight";
       return action.dy < 0 ? "scrollUp" : "scrollDown";
@@ -102,8 +103,7 @@ export const fallbackAgentName = (id: string) =>
 /**
  * Signals the desktop agent cursor for computer use: one cursor per caller
  * (environment, thread, provider instance and session), tagged with the
- * provider's name. Callers that use this must already hold the computer-use
- * lock, so glides never interleave.
+ * provider's name.
  */
 export const make = Effect.gen(function* () {
   const desktop = yield* DesktopTelemetryReceiver.DesktopTelemetryReceiver;
