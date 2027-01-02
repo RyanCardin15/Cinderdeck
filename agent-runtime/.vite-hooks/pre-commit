@@ -1,1 +1,2 @@
-vp staged
+# Cinderdeck keeps the runtime in a subdirectory, and hooks start at the repository root.
+vp staged --cwd "$(dirname "$0")/.."
