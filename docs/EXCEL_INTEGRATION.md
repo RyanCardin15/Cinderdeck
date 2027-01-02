@@ -2,10 +2,42 @@
 
 Cinderdeck includes **Excel Studio** — a native macOS Microsoft Excel debugger, live Workbook Explorer, Office.js & Network profiler, Setup Doctor, and repeatable benchmark suite for Office.js add-in development across both **Mac App Store** and standalone Microsoft 365 Excel.
 
+It also gives agents **live workbooks**: reading, checking and editing any workbook that is open in Excel for Mac, with no add-in, no attached window and nothing to install in the workbook.
+
+## Live workbooks
+
+Turn on **Settings -> Excel -> Let agents use open workbooks**, then ask an agent about a workbook that is open in Excel. The switch turns on Computer use and allows it for Microsoft Excel; while either is off, agents do not see these tools. macOS also asks once whether Cinderdeck may control Microsoft Excel; the panel's **Allow** button brings that prompt up.
+
+- **Reading** covers unsaved changes and hidden sheets, and does not move the user's selection. Formulas copied along a row or column are shown once, as a pattern, so a large model stays readable.
+- **Editing** happens in the open workbook. An edit is a list of steps that is kept or taken back as a whole: every cell is read back, and a formula that Excel silently refuses undoes the edit. An agent cannot overwrite filled cells that it has not read, or that changed since it read them.
+- **Undo.** Excel's own Undo does not cover these edits. Each one is recorded with its previous contents and can be reverted from the panel or by the agent, also after a restart. Cells, formats and names changed since then are left alone and reported. An edit that was running when Cinderdeck stopped appears as **Unfinished** and can be reverted too. Changes are kept for 30 days, and at most 200 of them, in `excel-changes/` in the server's state folder. They hold cell contents in plain text and are readable only by the user.
+- **Pausing** in the panel stops all agent edits until resumed, also after a restart.
+- **Saving** is left to the user. A workbook stored online with AutoSave on may save and share each edit by itself.
+
+Limits worth knowing:
+
+- Excel answers nothing while a cell is being edited or a dialog is open. Calls then fail within a few seconds and say so.
+- Reverting a deletion restores the cells, their number formats, and the formulas and names that read them. It does not restore fonts, fills, row heights, charts or comments.
+- Formats are restored exactly for uniform ranges and for up to 120 cells of mixed formatting; beyond that, the change says what it cannot restore.
+- `INDIRECT`, `OFFSET` and table references are not followed when tracing.
+- Excel for Mac only. On other machines the tools report that the native helper is unavailable.
+
+### Constraints for maintainers
+
+The bridge is `agent-runtime/native/mac-external-debug/Workbook.swift`; the engine is `agent-runtime/apps/server/src/excel/ExcelLive.ts`. Excel's Apple Event interface fails in ways the code cannot show. Each of these was seen in Excel 16.107:
+
+- A workbook or sheet that does not exist resolves to the **active** one without an error. Every call therefore checks the external address of its range first.
+- `every cell of range` reads the sheet on screen, whichever sheet was asked for. Do not use it.
+- Reading `value` of a block that holds an error can crash Excel. Values come from evaluating a guarded expression instead.
+- A refused formula is dropped without an error, together with the rest of that write, and the cell keeps what it held. Only reading back shows it.
+- A date or formula written to an unformatted cell changes its number format, also when it is put back.
+- A cell inside a spilled result has a value and no formula. So does text of more than 8,192 characters, and it makes a read of several cells return a block of the wrong size.
+- Range-level reads of mixed bold, italic, wrap, color or fill return a wrong value instead of "mixed".
+
 ## Architecture
 
 1. **Native Mac Capture & Streaming Helper (`mac://local`)**:
-   - Modular Swift helper (`agent-runtime/native/mac-external-debug/`) built universal (`arm64` + `x86_64`) via `node agent-runtime/scripts/cinderdeck/build-mac-external-debug.mjs` and verified via `node agent-runtime/scripts/cinderdeck/test-mac-external-debug.mjs` (22 unit tests in both private and public Accessibility modes).
+   - Modular Swift helper (`agent-runtime/native/mac-external-debug/`) built universal (`arm64` + `x86_64`) via `node agent-runtime/scripts/cinderdeck/build-mac-external-debug.mjs` and verified via `node agent-runtime/scripts/cinderdeck/test-mac-external-debug.mjs` (in both private and public Accessibility modes).
    - Prewarmed **Core Image** JPEG encoding (`~3.0 ms` full / `~1.3 ms` half-scale motion at 2048×1400 on Apple Silicon), binary length-prefixed stdout frame pipe (eliminating base64 overhead), adaptive capture tiers (`parked` / `idle` / `watch` / `follow` / `burst` / `benchmark`), hard 520 KB frame cap with learned quality controller, `AXObserver`-backed focus caching, scoped accessibility snapshots (`window` / `taskpane` / `focused` + `diff`), `Native.appInfo` (Excel version & Mac App Store receipt detection), and opt-in input dispatch (`click`, `drag`, `scroll`, `type`, `key`, `focus`).
 2. **Embedded Runtime, Push Streams & Loopback Probe v2**:
    - `subscribeExcelSessions`: Push stream of active attached sessions and macOS permission status.
@@ -23,6 +55,7 @@ Cinderdeck includes **Excel Studio** — a native macOS Microsoft Excel debugger
 
 Cinderdeck uses macOS Privacy & Security permissions for local Excel capture and control, opened via the Desktop System Settings IPC bridge:
 
+- **Automation** of Microsoft Excel (`automation`): Required for live workbooks. Denying it leaves everything else working.
 - **Screen Recording** (`screen-recording`): Required to mirror Excel workbook and Web Inspector windows.
 - **Accessibility** (`accessibility`): Required for opt-in window control (clicks, drags, scroll, typing, keyboard shortcuts) and automated benchmark steps.
 - **App Management** (`app-management`) / **Full Disk Access** (`full-disk-access`): Optional for inspecting restricted Excel container caches when running Setup Doctor.
@@ -56,6 +89,12 @@ Switch to the **Performance** tab to monitor your add-in in real time while wind
 ## Agent MCP Tools
 
 Cinderdeck exposes the Excel integration to coding agents through `cinderdeck_excel_*` MCP tools:
+
+- `cinderdeck_excel_cells` — Read any open workbook (`books`, `map`, `read`, `find`).
+- `cinderdeck_excel_edit` — Edit it (`apply`, `revert`), or try inputs and restore them (`whatIf`).
+- `cinderdeck_excel_analyze` — Find problems and trace formulas (`issues`, `precedents`, `dependents`), compare with an earlier state (`checkpoint`, `diff`), and list this thread's `changes`.
+
+The remaining tools are for developing Office.js add-ins and for driving the Excel window itself:
 
 - `cinderdeck_excel_window` — List active Excel sessions, discoverable `mac://local` windows, and macOS permission status.
 - `cinderdeck_excel_open` — Launch Microsoft Excel (or another configured bundle ID) and wait for its window.

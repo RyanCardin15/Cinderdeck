@@ -13,7 +13,7 @@ Cinderdeck combines upstream [T3 Code](https://github.com/pingdotgg/t3code) with
 - **Ask Agent on Captures & Editors** — One-click **Ask agent…** directly from Quick Access thumbnails, Annotate editor, Video Editor, History, and recordings, with customizable prompt presets and harness-specific model selection.
 - **Screen Recording with Synchronized Logs** — Record screens, windows, or CDP browser sessions alongside timestamped live logs streamed from T3 Code's running terminals and preview browser tabs. Jump straight to any error frame in the Video Editor.
 - **Capture & Clipboard History** — Local searchable capture history and text clipboard history with **Favorites**, custom **Groups**, and quick actions.
-- **Excel Integration** — Connect to live Mac Excel workbooks and their Web Inspector beside your agent thread, run Office.js / network / main-thread stall performance probes, and execute p50/p95/p99 benchmarks with baseline regression checks and MCP agent tools.
+- **Excel Integration** — Let agents read, check and edit any workbook open in Excel for Mac, with every edit verified and reversible and no add-in needed. For add-in development, connect to live Mac Excel workbooks and their Web Inspector beside your agent thread, run Office.js / network / main-thread stall performance probes, and execute p50/p95/p99 benchmarks with baseline regression checks and MCP agent tools.
 - **Automated Upstream T3 Code Sync** — Internal `@t3tools/*` package structure is preserved so `./scripts/sync-upstream-t3.sh` merges upstream `pingdotgg/t3code` updates cleanly and reapplies Cinderdeck user-facing branding automatically (`docs/UPSTREAM_SYNC.md`).
 
 ## Build
