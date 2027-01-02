@@ -38,6 +38,8 @@ export type FocusObservation = {
   readonly front: number | undefined;
   readonly userSwitched: boolean;
   readonly restores: number;
+  /** Apps other agents work in now; one that comes forward by itself is not the user's. */
+  readonly agentPids?: readonly number[];
 };
 
 type FocusMove = "keep" | "adopt" | "restore";
@@ -53,6 +55,8 @@ export function focusMove(observed: FocusObservation): FocusMove {
   // Before a launching app has a pid, a front change may be that app; only the user's own
   // switch is known not to be.
   if (target === undefined) return observed.userSwitched ? "adopt" : "keep";
+  if (front !== target && !observed.userSwitched && observed.agentPids?.includes(front))
+    return "keep";
   if (front !== target || previous === undefined || observed.userSwitched) return "adopt";
   return observed.restores < MAX_RESTORES ? "restore" : "adopt";
 }
@@ -120,6 +124,7 @@ export function focusGuardFor(request: WorkerRequest): "arm" | "disarm" | "keep"
 export function makeFocusGuard(desktop: FocusDesktop) {
   let previous: FrontProcess | undefined;
   let target: number | undefined;
+  let agentPids: readonly number[] = [];
   let timer: ReturnType<typeof setInterval> | undefined;
   let restores = 0;
   let sentBack = false;
@@ -186,6 +191,7 @@ export function makeFocusGuard(desktop: FocusDesktop) {
       front: front?.pid,
       userSwitched: userSwitched(),
       restores,
+      agentPids,
     });
     if (move === "adopt") {
       // The click or Command-Tab that just switched apps is spent.
@@ -232,8 +238,9 @@ export function makeFocusGuard(desktop: FocusDesktop) {
       timer.unref();
     },
     disarm,
-    watch(pid: number) {
+    watch(pid: number, others: readonly number[] = []) {
       target = pid;
+      agentPids = others;
       check();
     },
     /**

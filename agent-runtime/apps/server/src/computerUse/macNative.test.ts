@@ -6,7 +6,6 @@ import * as NodeProcess from "node:process";
 import { beforeAll, describe, expect, it } from "@effect/vitest";
 import {
   loadMacNative,
-  type DirectAxElement,
   type FrontProcess,
   type MacNative,
   type MenuItem,
@@ -67,7 +66,8 @@ describe.skipIf(NodeProcess.platform !== "darwin")("macNative (koffi)", () => {
       "menuBarTitles",
       "focusedWindowBounds",
       "stageWindow",
-      "directPathElement",
+      "appName",
+      "windowImage",
     ];
     for (const method of expectedMethods) {
       expect(typeof native[method]).toBe("function");
@@ -187,7 +187,8 @@ describe.skipIf(NodeProcess.platform !== "darwin")("macNative (koffi)", () => {
     if (!native.isAccessibilityTrusted()) return;
 
     const fp = native.frontProcess();
-    if (!fp) return;
+    // The login window, in front while the screen is locked, has no menus.
+    if (!fp || native.screenLocked()) return;
 
     const titles = native.menuBarTitles(fp.pid);
     const items: MenuItem[] = native.menuBar(fp.pid);
@@ -205,8 +206,9 @@ describe.skipIf(NodeProcess.platform !== "darwin")("macNative (koffi)", () => {
       for (const sub of subItems) {
         expect(typeof sub.enabled).toBe("boolean");
         if (sub.shortcut !== null) {
-          expect(typeof sub.shortcut.character).toBe("string");
-          expect(sub.shortcut.character).toBe(sub.shortcut.character.toLowerCase());
+          const { character, keyCode } = sub.shortcut;
+          expect(character?.toLowerCase() ?? null).toBe(character);
+          expect(character ?? keyCode).toBeDefined();
           expect(typeof sub.shortcut.mask).toBe("number");
         }
       }
@@ -226,65 +228,18 @@ describe.skipIf(NodeProcess.platform !== "darwin")("macNative (koffi)", () => {
     }
   });
 
-  it("walks elements via directPathElement with batched attributes and idempotent release", () => {
-    expect(native.directPathElement(INVALID_PID, [])).toBeUndefined();
-    expect(native.directPathElement(INVALID_PID, [0])).toBeUndefined();
-
-    if (!native.isAccessibilityTrusted()) return;
-
-    const fp = native.frontProcess();
-    if (!fp) return;
-
-    // Invalid paths must return undefined cleanly.
-    expect(native.directPathElement(fp.pid, [-1])).toBeUndefined();
-    expect(native.directPathElement(fp.pid, [1.5])).toBeUndefined();
-    expect(native.directPathElement(fp.pid, [999_999])).toBeUndefined();
-
-    // Empty path targets the application root (independently retained from LRU cache).
-    const root: DirectAxElement | undefined = native.directPathElement(fp.pid, []);
-    expect(root).toBeDefined();
-    if (root) {
-      try {
-        expect(root.axRole).toBe("AXApplication");
-        expect(root.title === null || typeof root.title === "string").toBe(true);
-        expect(Array.isArray(root.actions())).toBe(true);
-      } finally {
-        root.release();
-        // Idempotent second release and safe post-release behavior.
-        root.release();
-      }
-      expect(root.actions()).toEqual([]);
-      expect(root.readValue()).toBeNull();
-      expect(root.press()).toBe(false);
-      expect(root.focus()).toBe(false);
-      expect(root.select()).toBe(false);
-      expect(root.setValue("noop")).toBe(false);
-      expect(root.performAction("AXPress")).toBe(false);
+  it("reads an app's windows, names and roles, and frees them on sweep", async () => {
+    expect(native.appName(INVALID_PID)).toBeUndefined();
+    const front = native.frontProcess();
+    if (!front || !native.isAccessibilityTrusted()) return;
+    const app = native.tree.app(front.pid, native.appName(front.pid) ?? "");
+    const windows = (await app?.children()) ?? [];
+    for (const window of windows) {
+      expect(window.role.length).toBeGreaterThan(0);
+      expect(window.actions.every((action) => typeof action === "string")).toBe(true);
     }
-
-    // First child (typically an AXWindow or AXMenuBar) should decode role/bounds cleanly.
-    const child = native.directPathElement(fp.pid, [0]);
-    if (child) {
-      try {
-        expect(typeof child.axRole).toBe("string");
-        expect(child.axRole!.length).toBeGreaterThan(0);
-        if (child.bounds !== null) {
-          expect(Number.isFinite(child.bounds.x)).toBe(true);
-          expect(Number.isFinite(child.bounds.y)).toBe(true);
-          expect(child.bounds.width).toBeGreaterThanOrEqual(0);
-          expect(child.bounds.height).toBeGreaterThanOrEqual(0);
-        }
-        const actions = child.actions();
-        expect(Array.isArray(actions)).toBe(true);
-        for (const action of actions) {
-          expect(typeof action).toBe("string");
-        }
-        const val = child.readValue();
-        expect(val === null || typeof val === "string").toBe(true);
-      } finally {
-        child.release();
-      }
-    }
+    native.tree.sweep();
+    for (const window of windows) await expect(window.children()).rejects.toThrow();
   });
 
   it("captures windows in-memory via windowPngBuffer and to disk via windowPng", async () => {
@@ -294,7 +249,13 @@ describe.skipIf(NodeProcess.platform !== "darwin")("macNative (koffi)", () => {
     if (!native.canCaptureScreen()) return;
 
     const stack = native.stack();
-    const target = stack.find((w) => w.bounds.width >= 100 && w.bounds.height >= 100) ?? stack[0];
+    // The window server gives no image of some windows, such as another app's protected one.
+    let target: (typeof stack)[number] | undefined;
+    for (const window of stack.filter((w) => w.bounds.width >= 100 && w.bounds.height >= 100)) {
+      if (!(await native.windowPngBuffer(window.id, 320, 2_000))) continue;
+      target = window;
+      break;
+    }
     if (!target) return;
 
     // In-memory capture with downscale.
@@ -374,8 +335,8 @@ describe.skipIf(NodeProcess.platform !== "darwin")("macNative (koffi)", () => {
         native.windows(fp.pid);
         if (trusted) {
           native.menuBarTitles(fp.pid);
-          const el = native.directPathElement(fp.pid, [0]);
-          el?.release();
+          native.tree.app(fp.pid, "")?.asElement().readValue();
+          native.tree.sweep();
         }
       }
       iterations += 1;

@@ -11,6 +11,7 @@ import {
   isOffscreen,
   matchesQuery,
   queryTerms,
+  withRecords,
 } from "./snapshotTree.ts";
 
 const element = (
@@ -406,14 +407,14 @@ it("renders one compact line per element", () => {
   );
 });
 
-// Messages lists AppKit custom actions on every message, as xa11y names them.
-const custom = (title: string) => `name:${title}\n_target:0x0\n_selector:(null)`;
+// Messages lists AppKit custom actions on every message.
+const custom = (title: string) => `Name:${title}\nTarget:0x0\nSelector:(null)`;
 const MESSAGE_ACTIONS = [
   "press",
-  custom("_heart"),
-  custom("_thumbs up"),
-  custom("_reply…"),
-  custom("_mark as _unread"),
+  custom("Heart"),
+  custom("Thumbs up"),
+  custom("Reply…"),
+  custom("Mark as Unread"),
   custom("🤣"),
 ];
 
@@ -678,7 +679,7 @@ it("matches reference formatElement diffing across diverse element mutations", (
     ["press", "scroll_to_visible"],
     MESSAGE_ACTIONS,
     ['"Heart"', "press"],
-    [custom("_heart"), "press"],
+    [custom("Heart"), "press"],
   ];
   const boundsPool = [
     null,
@@ -763,4 +764,54 @@ it("matches reference formatElement diffing across diverse element mutations", (
     };
     expect(changeLines(prevSnap, nextSnap)).toEqual(referenceChangeLines(prevSnap, nextSnap));
   }
+});
+
+it("gives a control a new ref when another record took its row", () => {
+  const rows = (...names: string[]) =>
+    withRecords(
+      names.flatMap((name, index) => [
+        element({ role: "table_row", path: [0, index], depth: 1 }),
+        element({ role: "static_text", name, value: name, path: [0, index, 0], depth: 2 }),
+        element({ role: "button", name: "Delete", path: [0, index, 1], depth: 2 }),
+      ]),
+    );
+  const before = numbered(rows("Alice", "Bob", "Carol"));
+  const after = carryRefs(before, rows("Bob", "Carol"), 10).elements;
+  const old = before.filter(({ role }) => role === "button");
+  for (const now of after.filter(({ role }) => role === "button"))
+    for (const was of old)
+      if (now.ref === was.ref) expect(now.record?.text).toEqual(was.record?.text);
+  // A filtered list has no rows around it, so each line says whose control it is.
+  expect(formatElement({ ...before[2]!, context: ["People"] })).toContain('of "Alice" in "People"');
+});
+
+it("keeps every ref when a row is inserted above them or a time moves on", () => {
+  const rows = (ago: number, ...names: string[]) =>
+    withRecords(
+      names.flatMap((name, index) => [
+        element({ role: "table_row", path: [0, index], depth: 1 }),
+        element({ role: "static_text", value: name, path: [0, index, 0], depth: 2 }),
+        element({ role: "static_text", value: `${ago} min ago`, path: [0, index, 1], depth: 2 }),
+        element({ role: "button", name: "Delete", path: [0, index, 2], depth: 2 }),
+      ]),
+    );
+  const before = numbered(rows(1, "Alice", "Bob"));
+  const after = carryRefs(before, rows(2, "New", "Alice", "Bob"), 20).elements;
+  const buttons = (all: readonly ElementTarget[]) =>
+    all.filter(({ role }) => role === "button").map(({ ref, record }) => [record?.key, ref]);
+  expect(buttons(after).slice(1)).toEqual(buttons(before));
+});
+
+it("notices an edit past what a line shows of a long value", () => {
+  const text = (end: string) =>
+    numbered([
+      element({
+        role: "text_area",
+        path: [0],
+        depth: 0,
+        value: "a".repeat(1_000),
+        valueLength: 1_000 + end.length,
+      }),
+    ]);
+  expect(changeLines(view("Notes", text("")), view("Notes", text("!")))).toHaveLength(1);
 });

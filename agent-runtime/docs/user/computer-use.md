@@ -10,7 +10,7 @@ Let agents read and operate native macOS apps on the machine running your T3 Cod
 
 ## What agents can do
 
-Agents can open an allowed app, read its controls and menu bar, and act on them: press buttons, type, choose menu commands, scroll, and press keys and shortcuts. An agent can send up to 20 steps in one call. Each step aimed at a control checks that it is still the one the agent saw, and the batch stops at the first change it cannot account for. Typing or a key press with no control named goes to whatever has focus in the app.
+Agents can open an allowed app, read its controls and menu bar, and act on them: press buttons, type, choose menu commands, scroll, and press keys and shortcuts. An agent can send up to 20 steps in one call. Each step aimed at a control checks that it is still the one the agent saw, and the batch stops at the first change it cannot account for. A step waits a few seconds for its control to appear or become enabled, so one call can open a dialog and answer it. Afterwards the agent sees the app once it has reacted and stopped changing. Typing or a key press with no control named goes to whatever has focus in the app.
 
 Almost everything runs in the background. The app stays behind your windows, your pointer does not move, keys go only to the target app, and if an app brings itself to the front while opening, T3 Code tries to put your app back in front. A few things need the app in front:
 
@@ -22,7 +22,7 @@ The Apple menu and each app's Services menu stay out of reach, shortcuts include
 
 ## Screen captures
 
-**Allow computer screen captures** is a separate switch and also needs macOS **Screen Recording** permission. With it, agents can see an allowed app's window, even when other windows cover it, and click positions in that image, for canvases, games and custom controls. Password fields are left out of text snapshots, but captures are not redacted, so complete logins yourself.
+**Allow computer screen captures** is a separate switch and also needs macOS **Screen Recording** permission. With it, agents can see an allowed app's window, even when other windows cover it, and click positions in that image, for canvases, games and custom controls. An agent gets the image without asking when an app offers too few controls to work with, and after it clicks a position in one. macOS reads any text the app draws there, on your Mac, so the agent can click it. Agents cannot type into password fields, and text snapshots leave out what those fields hold, but captures are not redacted, so complete logins yourself.
 
 ## Turning it off
 
@@ -31,7 +31,8 @@ Turning off **Agent computer access** stops further calls, including the remaini
 ## Limits
 
 - macOS only.
-- The machine must stay awake and unlocked: while the screen is locked, apps report no windows.
+- A minimized window is listed without its contents.
+- The machine must stay awake and unlocked: while the screen is locked, macOS hides app windows, and agents are told to ask you to unlock it.
 - Key names follow the US keyboard layout; typed text works with any layout.
 - These settings are not in the mobile apps yet; change them from the desktop app or the web.
 - For websites, agents should use the [built-in browser](./browser.md) instead.

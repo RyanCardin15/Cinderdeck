@@ -12,9 +12,13 @@ import * as Semaphore from "effect/Semaphore";
 import {
   captureFilePrefix,
   ComputerUseError,
+  FailureReason,
+  FailureStage,
   type ListedWindowInfo,
   MAX_REQUEST_BYTES,
   type NativeSnapshot,
+  Via,
+  WorkerErrorCode,
   type WorkerRequest,
   type WorkerResponse,
 } from "./protocol.ts";
@@ -34,48 +38,13 @@ const failure = (stage: "worker_start" | "worker_exit" | "worker_response") =>
   new ComputerUseError({ code: "failed", detail: { stage, reason: "unknown" } });
 
 const MAX_RESPONSE_BYTES = 12 * 1024 * 1024;
-const VALID_VIA = new Set([
-  "accessibility",
-  "keyboard_event",
-  "menu",
-  "pointer_event",
-  "pointer",
-  "launch_services",
-  "wait_for",
-]);
-const VALID_ERROR_CODES = new Set([
-  "unavailable",
-  "permissions",
-  "app_not_running",
-  "target_changed",
-  "unsupported_action",
-  "capture_requires_foreground",
-  "input_requires_foreground",
-  "menu_not_found",
-  "menu_item_disabled",
-  "failed",
-]);
-const VALID_FAILURE_STAGES = new Set([
-  "request",
-  "load",
-  "app_lookup",
-  "element_tree",
-  "action",
-  "capture",
-  "worker_start",
-  "worker_exit",
-  "worker_response",
-]);
-const VALID_FAILURE_REASONS = new Set([
-  "type_error",
-  "invalid_argument",
-  "timeout",
-  "native_error",
-  "unknown",
-  "accessibility_permission",
-  "screen_recording_permission",
-  "command_failed",
-]);
+const VALID_VIA = new Set<string>(Via.literals);
+const VALID_ERROR_CODES = new Set<string>(WorkerErrorCode.literals);
+const VALID_FAILURE_STAGES = new Set<string>(FailureStage.literals);
+const VALID_FAILURE_REASONS = new Set<string>(FailureReason.literals);
+const VALID_SETTLED = new Set(["changed", "unchanged", "changing"]);
+
+type OkResponse = Extract<WorkerResponse, { readonly ok: true }>;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -135,6 +104,19 @@ function isElementTarget(value: unknown): boolean {
     return false;
   }
   if ("context" in value && !isStringArray(value.context)) return false;
+  if ("windowId" in value && !isInt(value.windowId)) return false;
+  if ("valueLength" in value && !isInt(value.valueLength)) return false;
+  if ("fullValue" in value && typeof value.fullValue !== "string") return false;
+  if (
+    "record" in value &&
+    !(
+      isRecord(value.record) &&
+      isInt(value.record.depth) &&
+      isStringArray(value.record.text) &&
+      (value.record.key === undefined || typeof value.record.key === "string")
+    )
+  )
+    return false;
   return true;
 }
 
@@ -147,6 +129,23 @@ function isListedWindowInfo(value: unknown): boolean {
     isBounds(value.bounds)
   );
 }
+
+const isEncodedImage = (value: unknown): value is Record<string, unknown> =>
+  isRecord(value) &&
+  typeof value.data === "string" &&
+  (value.mimeType === "image/png" || value.mimeType === "image/jpeg") &&
+  isInt(value.width) &&
+  isInt(value.height);
+
+const isPixels = (value: unknown): value is NonNullable<OkResponse["pixels"]> =>
+  isRecord(value) &&
+  (!("image" in value) || isEncodedImage(value.image)) &&
+  (!("stalled" in value) || value.stalled === true) &&
+  (!("lines" in value) ||
+    (Array.isArray(value.lines) &&
+      value.lines.every(
+        (line) => isRecord(line) && typeof line.text === "string" && isBounds(line.box),
+      )));
 
 function isNativeSnapshot(value: unknown): boolean {
   if (!isRecord(value)) return false;
@@ -161,15 +160,14 @@ function isNativeSnapshot(value: unknown): boolean {
     return false;
   }
   if ("nextOffset" in value && !isInt(value.nextOffset)) return false;
+  if ("settled" in value && !VALID_SETTLED.has(value.settled as string)) return false;
+  if ("mark" in value && typeof value.mark !== "string") return false;
+  if ("autoImage" in value && value.autoImage !== true) return false;
   if ("menus" in value && !isStringArray(value.menus)) return false;
   if ("image" in value) {
     const image = value.image;
     if (
-      !isRecord(image) ||
-      typeof image.data !== "string" ||
-      (image.mimeType !== "image/png" && image.mimeType !== "image/jpeg") ||
-      !isInt(image.width) ||
-      !isInt(image.height) ||
+      !isEncodedImage(image) ||
       !isRecord(image.window) ||
       !isInt(image.window.id) ||
       !isBounds(image.window.bounds)
@@ -206,6 +204,7 @@ export function parseWorkerResponse(raw: string): WorkerResponse {
     if ("snapshot" in parsed && !isNativeSnapshot(parsed.snapshot)) {
       throw failure("worker_response");
     }
+    if ("pixels" in parsed && !isPixels(parsed.pixels)) throw failure("worker_response");
     if ("permissions" in parsed) {
       const permissions = parsed.permissions;
       if (
@@ -230,11 +229,11 @@ export function parseWorkerResponse(raw: string): WorkerResponse {
     if ("via" in parsed && (typeof parsed.via !== "string" || !VALID_VIA.has(parsed.via))) {
       throw failure("worker_response");
     }
-    type OkResponse = Extract<WorkerResponse, { readonly ok: true }>;
     return {
       ok: true,
       ...(parsed.sentBack === true ? { sentBack: true as const } : {}),
       ...("snapshot" in parsed ? { snapshot: parsed.snapshot as NativeSnapshot } : {}),
+      ...("pixels" in parsed ? { pixels: parsed.pixels as NonNullable<OkResponse["pixels"]> } : {}),
       ...("permissions" in parsed
         ? {
             permissions: {
@@ -302,11 +301,35 @@ const CurrentSession = Context.Reference<Session | undefined>("t3/computerUse/Cu
 /** How long a started worker waits for a call before it exits. */
 const SPARE_IDLE_MS = 120_000;
 /**
- * Reads one worker answers before it is replaced, staying comfortably below the
- * worker's 512-request session cap while reusing loaded native handles.
+ * Reads one worker answers before it is replaced, well below the worker's own limit on
+ * requests, while reusing loaded native handles.
  */
 const READER_REQUESTS = 400;
+/** Likewise for the capture worker, which more than one worker can keep busy. */
+const CAMERA_REQUESTS = 1_500;
 const READER_AGE_MS = 600_000;
+
+/** How long the capture worker lives; shorter once captures stall, which only a new one cures. */
+const CAMERA_AGE_MS = 600_000;
+const CAMERA_STALLED_MS = 30_000;
+/** A camera that fails later than this hung rather than died, so another try would be too late. */
+const CAMERA_HUNG_MS = 1_000;
+/** Typing waits this long after a Tab or Return that moves the focus. */
+const FOCUS_CHECK_MS = 250;
+/** After two cameras died on one capture. */
+const CAMERA_REST_MS = 2_000;
+
+/** Whether a long-lived worker that answered this can only repeat it. */
+const needsNewProcess = (response: Extract<WorkerResponse, { readonly ok: false }>) =>
+  response.code === "permissions" ||
+  response.detail?.stage === "load" ||
+  (response.detail?.stage === "capture" && response.detail.reason === "timeout");
+
+/** Runs one worker's request for window pixels in the process that captures for all of them. */
+type TakePixels = (request: WorkerRequest, signal: AbortSignal) => Promise<WorkerResponse>;
+
+/** How a worker's line that asks for pixels starts. */
+const ASK = '{"ask":';
 
 const removeCaptures = (workerPid: number) => {
   const directory = NodeOS.tmpdir();
@@ -322,7 +345,12 @@ const removeCaptures = (workerPid: number) => {
     .catch(() => undefined);
 };
 
-function start(execPath: string, args: string[], env: NodeJS.ProcessEnv): Session {
+function start(
+  execPath: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  takePixels: TakePixels,
+): Session {
   // No prompt or user text enters argv, nor inherited --watch/--inspect flags.
   const child = NodeChildProcess.spawn(execPath, [...args, "--session"], {
     stdio: ["pipe", "pipe", "pipe"],
@@ -338,9 +366,15 @@ function start(execPath: string, args: string[], env: NodeJS.ProcessEnv): Sessio
     stopped ??= error;
     chunks = [];
     totalBytes = 0;
-    child.kill("SIGKILL");
+    if (child.exitCode === null && child.signalCode === null) {
+      // A worker stopped mid-step first tells its app it is no longer active; a hung one is killed.
+      child.kill("SIGTERM");
+      gracefulKill ??= setTimeout(() => child.kill("SIGKILL"), 200);
+      gracefulKill.unref();
+    }
     pending?.reject(stopped);
   };
+  let gracefulKill: ReturnType<typeof setTimeout> | undefined;
   const closed = new Promise<void>((resolve) =>
     child.once("close", () => {
       stop(failure("worker_exit"));
@@ -348,7 +382,6 @@ function start(execPath: string, args: string[], env: NodeJS.ProcessEnv): Sessio
     }),
   );
   let lifetime: ReturnType<typeof setTimeout> | undefined;
-  let gracefulKill: ReturnType<typeof setTimeout> | undefined;
   void closed.then(() => {
     clearTimeout(lifetime);
     clearTimeout(gracefulKill);
@@ -359,30 +392,57 @@ function start(execPath: string, args: string[], env: NodeJS.ProcessEnv): Sessio
   child.stdin.on("error", () => stop(failure("worker_exit")));
   // Native error messages can contain app text; never relay or log stderr.
   child.stderr.resume();
-  child.stdout.on("data", (chunk: Buffer) => {
-    if (stopped || chunk.byteLength === 0) return;
-    totalBytes += chunk.byteLength;
-    if (totalBytes > MAX_RESPONSE_BYTES) return stop(failure("worker_response"));
-    const newline = chunk.indexOf(0x0a);
-    if (newline === -1) {
-      chunks.push(chunk);
+  // Images wait here and join the final response, rather than pass through the worker.
+  const held = new Map<string, string>();
+  let running = new AbortController();
+  const answer = async (id: number, wanted: WorkerRequest) => {
+    const { signal } = running;
+    const reply = await takePixels(wanted, signal);
+    if (stopped || signal.aborted) return;
+    let sent = reply;
+    if (reply.ok && reply.pixels?.image) {
+      const key = `held:${id}`;
+      held.set(key, reply.pixels.image.data);
+      sent = { ...reply, pixels: { ...reply.pixels, image: { ...reply.pixels.image, data: key } } };
+    }
+    child.stdin.write(`{"answer":${id},"reply":${JSON.stringify(sent)}}\n`);
+  };
+  const onLine = (raw: string) => {
+    if (raw.startsWith(ASK)) {
+      const { ask, pixels } = JSON.parse(raw) as { ask: number; pixels: WorkerRequest };
+      void answer(ask, pixels);
       return;
     }
-    if (!pending || newline !== chunk.byteLength - 1) return stop(failure("worker_response"));
-    let raw: string;
-    if (chunks.length === 0) {
-      raw = chunk.toString("utf8", 0, newline);
-    } else {
-      chunks.push(chunk);
-      raw = Buffer.concat(chunks, totalBytes).toString("utf8", 0, totalBytes - 1);
+    let response = parseWorkerResponse(raw);
+    const image = response.ok ? response.snapshot?.image : undefined;
+    if (response.ok && response.snapshot && image) {
+      const data = held.get(image.data) ?? image.data;
+      response = { ...response, snapshot: { ...response.snapshot, image: { ...image, data } } };
     }
-    chunks = [];
-    totalBytes = 0;
-    try {
-      const response = parseWorkerResponse(raw);
-      pending.resolve(response);
-    } catch {
-      stop(failure("worker_response"));
+    held.clear();
+    pending?.resolve(response);
+  };
+  child.stdout.on("data", (chunk: Buffer) => {
+    let rest = chunk;
+    while (!stopped && rest.byteLength > 0) {
+      if (!pending) return stop(failure("worker_response"));
+      const newline = rest.indexOf(0x0a);
+      const end = newline === -1 ? rest.byteLength : newline;
+      totalBytes += end;
+      if (totalBytes > MAX_RESPONSE_BYTES) return stop(failure("worker_response"));
+      chunks.push(rest.subarray(0, end));
+      if (newline === -1) return;
+      const raw = Buffer.concat(chunks, totalBytes).toString("utf8");
+      chunks = [];
+      totalBytes = 0;
+      rest = rest.subarray(newline + 1);
+      try {
+        // Nothing may follow a response until the next request.
+        if (rest.byteLength > 0 && !raw.startsWith(ASK)) throw failure("worker_response");
+        onLine(raw);
+      } catch {
+        return stop(failure("worker_response"));
+      }
     }
   });
   const mutex = Semaphore.makeUnsafe(1);
@@ -400,27 +460,24 @@ function start(execPath: string, args: string[], env: NodeJS.ProcessEnv): Sessio
               )
                 return reject(new ComputerUseError({ code: "invalid_input" }));
               const abort = () => stop(failure("worker_exit"));
-              let timeoutMs = request.kind === "open" ? 25_000 : 12_000;
+              let timeoutMs =
+                request.kind === "open" ? 25_000 : request.kind === "pixels" ? 7_000 : 12_000;
               if (request.kind === "action") {
                 if (request.action.kind === "wait_for") {
                   timeoutMs = Math.max(timeoutMs, request.action.timeoutMs + 5_000);
-                } else if (
-                  request.action.kind === "type" &&
-                  request.action.typingDelayMs &&
-                  request.action.typingDelayMs > 0
-                ) {
-                  timeoutMs = Math.min(
-                    60_000,
-                    Math.max(
-                      timeoutMs,
-                      Math.ceil(request.action.text.length * request.action.typingDelayMs * 1.3) +
-                        8_000,
-                    ),
-                  );
+                } else if (request.action.kind === "scroll" && request.action.until) {
+                  timeoutMs = 20_000;
+                } else if (request.action.kind === "type") {
+                  const { text, typingDelayMs = 0 } = request.action;
+                  const checks = text.match(/[\t\r\n]/g)?.length ?? 0;
+                  const typing = text.length * typingDelayMs * 1.3 + checks * FOCUS_CHECK_MS;
+                  timeoutMs = Math.min(120_000, Math.max(timeoutMs, Math.ceil(typing) + 8_000));
                 }
               }
               const timer = setTimeout(abort, timeoutMs);
+              running = new AbortController();
               const finish = () => {
+                running.abort();
                 clearTimeout(timer);
                 signal.removeEventListener("abort", abort);
                 pending = undefined;
@@ -481,8 +538,14 @@ const make = Effect.gen(function* () {
   const isExecutable = yield* HostProcess.IsExecutable;
   const spawn = () => {
     if (!isExecutable && !argv[1]) throw failure("worker_start");
-    return start(execPath, isExecutable ? ["__computer-use"] : [argv[1]!, "__computer-use"], env);
+    return start(
+      execPath,
+      isExecutable ? ["__computer-use"] : [argv[1]!, "__computer-use"],
+      env,
+      takePixels,
+    );
   };
+  const runPromise = Effect.runPromiseWith(yield* Effect.context());
   let disposed = false;
   // Starting a worker and loading its native libraries takes longer than most
   // calls, so each batch still gets a fresh process, started before it asked.
@@ -565,6 +628,82 @@ const make = Effect.gen(function* () {
     reader = current;
     return current;
   };
+  // macOS lets one worker capture at a time, and only once the one before it has exited.
+  type Camera = { readonly worker: Session; served: number; expires: number; idle?: Timer };
+  let camera: Camera | undefined;
+  let cameraRestsUntil = 0;
+  const retireCamera = async () => {
+    const current = camera;
+    camera = undefined;
+    clearTimeout(current?.idle);
+    await current?.worker.close();
+  };
+  const cameraFor = async (): Promise<Camera> => {
+    if (
+      camera &&
+      (!camera.worker.alive() ||
+        camera.served >= CAMERA_REQUESTS ||
+        performance.now() > camera.expires)
+    )
+      await retireCamera();
+    if (disposed) throw failure("worker_start");
+    if (!camera) {
+      camera = {
+        worker: takeSpare() ?? spawn(),
+        served: 0,
+        expires: performance.now() + CAMERA_AGE_MS,
+      };
+      refill();
+    }
+    clearTimeout(camera.idle);
+    return camera;
+  };
+  // One job at a time, so a camera is only ever replaced between two of them.
+  let lastJob: Promise<unknown> = Promise.resolve();
+  const inTurn = <A>(job: () => Promise<A>): Promise<A> => {
+    const next = lastJob.then(job).finally(() => {
+      const current = camera;
+      if (!current) return;
+      clearTimeout(current.idle);
+      current.idle = setTimeout(() => {
+        void inTurn(async () => {
+          if (camera === current) await retireCamera();
+        });
+      }, SPARE_IDLE_MS);
+      current.idle.unref();
+    });
+    lastJob = next.catch(() => undefined);
+    return next;
+  };
+  const noPixels: WorkerResponse = {
+    ok: false,
+    code: "failed",
+    detail: { stage: "capture", reason: "timeout" },
+  };
+  const takePixels: TakePixels = (request, signal) =>
+    inTurn(async () => {
+      // A capture can be taken again, so a camera that died gets one replacement.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (signal.aborted || disposed || performance.now() < cameraRestsUntil) return noPixels;
+        const started = performance.now();
+        try {
+          const current = await cameraFor();
+          current.served++;
+          const response = await runPromise(current.worker.execute(request), { signal });
+          if (response.ok && response.pixels?.stalled)
+            current.expires = Math.min(current.expires, performance.now() + CAMERA_STALLED_MS);
+          // macOS decides Screen Recording when a process starts, and neither a stalled capture
+          // nor native libraries that failed to load recover within one.
+          if (!response.ok && needsNewProcess(response)) await retireCamera();
+          return response;
+        } catch {
+          await retireCamera();
+          if (performance.now() - started > CAMERA_HUNG_MS) return noPixels;
+        }
+      }
+      cameraRestsUntil = performance.now() + CAMERA_REST_MS;
+      return noPixels;
+    });
   const once = (request: WorkerRequest) =>
     Effect.scoped(Effect.flatMap(session, (single) => single.execute(request)));
   const read = (request: WorkerRequest) =>
@@ -580,10 +719,9 @@ const make = Effect.gen(function* () {
       used.served++;
       used.busy = true;
       return used.worker.execute(request).pipe(
-        // macOS decides Screen Recording for a process when it starts.
         Effect.tap((response) =>
           Effect.sync(() => {
-            if (!response.ok && response.code === "permissions") retire(used);
+            if (!response.ok && needsNewProcess(response)) retire(used);
           }),
         ),
         Effect.tapError(() => Effect.sync(() => retire(used))),
@@ -600,7 +738,7 @@ const make = Effect.gen(function* () {
       disposed = true;
       const current = reader;
       retire(current);
-      await Promise.all([takeSpare()?.close(), current?.worker.close()]);
+      await Promise.all([takeSpare()?.close(), current?.worker.close(), retireCamera()]);
     }),
   );
   const session = Effect.acquireRelease(
@@ -618,6 +756,9 @@ const make = Effect.gen(function* () {
   const withSession: Driver["Service"]["withSession"] = (effect) =>
     Effect.scoped(Effect.provideServiceEffect(effect, CurrentSession, session));
   const execute = Effect.fn("ComputerUse.Driver.execute")(function* (request: WorkerRequest) {
+    // Starts the capture worker while the walk runs, so its start costs nothing extra.
+    if (!camera && request.kind === "snapshot" && (request.includeImage || request.seenText))
+      void inTurn(cameraFor).catch(() => undefined);
     const worker = yield* CurrentSession;
     if (worker) return yield* worker.execute(request);
     if (request.kind === "snapshot") return yield* read(request);

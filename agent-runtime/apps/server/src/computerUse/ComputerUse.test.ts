@@ -15,6 +15,7 @@ import {
   type ComputerAction,
   type ComputerStep,
   type WorkerRequest,
+  type WorkerResponse,
   ComputerUseError,
   type NativeSnapshot,
 } from "./protocol.ts";
@@ -53,11 +54,19 @@ it("targets steps by exact name only when the name picks one element", () => {
     { ...seven, ref: 11, name: "1", stableId: "one" },
     { ...seven, ref: 12, role: "static_text", name: "1", actions: [], stableId: null },
   ];
-  expect(ComputerUse.resolveStepTarget(elements, { name: "7" })?.ref).toBe(1);
-  expect(ComputerUse.resolveStepTarget(elements, { name: "1" })).toBeUndefined();
-  expect(ComputerUse.resolveStepTarget(elements, { name: "1", role: "button" })?.ref).toBe(11);
-  expect(ComputerUse.resolveStepTarget(elements, { name: "9" })).toBeUndefined();
-  expect(ComputerUse.resolveStepTarget(elements, { ref: 12, name: "7" })?.ref).toBe(12);
+  const pick = (...args: Parameters<typeof ComputerUse.lookupStepTarget>) => {
+    const found = ComputerUse.lookupStepTarget(...args);
+    return found.status === "found" ? found.element : undefined;
+  };
+  expect(pick(elements, { name: "7" })?.ref).toBe(1);
+  // Only one of the two could be operated; the other is its label.
+  expect(pick(elements, { name: "1" })?.ref).toBe(11);
+  const twins = [...elements, { ...seven, ref: 13, stableId: "other" }];
+  expect(pick(twins, { name: "7" })).toBeUndefined();
+  expect(pick([{ ...seven, name: "Save As…" }], { name: "save as" })?.ref).toBe(1);
+  expect(pick(elements, { name: "1", role: "button" })?.ref).toBe(11);
+  expect(pick(elements, { name: "9" })).toBeUndefined();
+  expect(pick(elements, { ref: 12, name: "7" })?.ref).toBe(12);
 });
 
 const nameField = {
@@ -112,7 +121,7 @@ it("rejects a scroll that moves nowhere rather than paging up", () => {
 });
 
 it("performs a custom action by the title the snapshot shows", () => {
-  const unread = "name:_mark as _unread\n_target:0x0\n_selector:(null)";
+  const unread = "Name:Mark as Unread\nTarget:0x0\nSelector:(null)";
   const row = { ...seven, ref: 4, role: "row", name: "lunch?", actions: ["press", unread] };
   const performed = (perform: string) => {
     const planned = ComputerUse.planStep([row], undefined, { action: "perform", ref: 4, perform });
@@ -813,6 +822,7 @@ it.effect("syncs the post-drag drop cursor without an extra blocking sleep", () 
     const fiber = yield* computer
       .act("a", {
         snapshotId: shot.snapshotId,
+        cursorMode: "natural",
         steps: [{ action: "drag", ref: 1, target: { name: "8" } }],
       })
       .pipe(Effect.forkChild);
@@ -873,6 +883,7 @@ it.effect("stops a step when computer access is revoked during the cursor glide"
     const fiber = yield* computer
       .act("a", {
         snapshotId: shot.snapshotId,
+        cursorMode: "natural",
         steps: [{ action: "click", ref: 1 }],
       })
       .pipe(Effect.forkChild);
@@ -920,12 +931,13 @@ it("plans wait_for, stage, smooth scroll, typingDelayMs, and dynamic intra-batch
   });
   // Strict ref validation still rejects unknown refs upfront.
   expect(plan({ action: "click", ref: 99 })).toBe("invalid_ref");
-  // Ambiguous name on step 0 still fails fast, while step > 0 allows dynamic re-resolution.
+  // An open sheet can decide which one a name means, but not which of two drawn texts.
   const dupElements = [seven, { ...seven, ref: 10, path: [0, 9] }];
-  expect(ComputerUse.planStep(dupElements, undefined, { action: "click", name: "7" }, 0)).toBe(
+  const drawn = dupElements.map((element) => ({ ...element, role: "seen_text" }));
+  expect(ComputerUse.planStep(drawn, undefined, { action: "click", name: "7" }, 0)).toBe(
     "invalid_ref",
   );
-  expect(ComputerUse.planStep(dupElements, undefined, { action: "click", name: "7" }, 1)).toEqual({
+  expect(ComputerUse.planStep(dupElements, undefined, { action: "click", name: "7" }, 0)).toEqual({
     action: { kind: "click", button: "left", count: 1 },
     target: null,
     targetQuery: { name: "7" },
@@ -1175,3 +1187,368 @@ it.effect(
     }).pipe(Effect.provide(layer));
   },
 );
+
+/** A driver that answers each request through `answer`, as the worker would. */
+const answering = (
+  answer: (request: WorkerRequest) => Effect.Effect<WorkerResponse> | WorkerResponse,
+  capture = false,
+) =>
+  ComputerUse.layer.pipe(
+    Layer.provide(
+      Layer.succeed(Driver.Driver, {
+        withSession: (effect) => effect,
+        execute: (request) =>
+          Effect.suspend(() => {
+            const answered = answer(request);
+            return Effect.isEffect(answered) ? answered : Effect.succeed(answered);
+          }),
+      }),
+    ),
+    Layer.provideMerge(
+      ServerSettings.layerTest({
+        enableAgentComputerAccess: true,
+        enableComputerScreenCapture: capture,
+        computerUseAllowedApps: ["Calculator", "Notes"],
+      }),
+    ),
+    Layer.provide(
+      Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, DesktopTelemetryReceiver.layerTest()),
+    ),
+  );
+const shown = (request: WorkerRequest): WorkerResponse => ({
+  ok: true,
+  snapshot: { ...snapshot, app: "app" in request ? request.app : snapshot.app },
+});
+const absent: WorkerResponse = {
+  ok: false,
+  code: "target_changed",
+  detail: { stage: "action", reason: "target_missing" },
+};
+
+it.effect("waits for a control an earlier step reveals, then says what is there instead", () => {
+  let looks = 0;
+  const layer = answering((request) =>
+    request.kind !== "action"
+      ? shown(request)
+      : request.targetQuery?.name === "Confirm" && ++looks === 3
+        ? { ok: true, via: "accessibility" }
+        : request.target
+          ? { ok: true, via: "accessibility" }
+          : absent,
+  );
+  return Effect.gen(function* () {
+    const computer = yield* ComputerUse.ComputerUse;
+    const { snapshotId } = yield* computer.snapshot("a", { app: "Calculator" });
+    const acting = yield* computer
+      .act("a", {
+        snapshotId,
+        steps: [
+          { action: "click", ref: 1 },
+          { action: "click", name: "Confirm" },
+          { action: "click", name: "7 more", timeoutMs: 1_000 },
+          { action: "click", ref: 1 },
+        ],
+      })
+      .pipe(Effect.forkChild);
+    yield* TestClock.adjust("5 seconds");
+    const result = yield* Fiber.join(acting);
+    expect(result.completed).toEqual(["accessibility", "accessibility"]);
+    expect(result.error?.message).toMatch(
+      /^No control named "7 more" appeared within 1 s\. Similar now: \[1\] button "7"/,
+    );
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("stops waiting for a control once computer use is turned off", () => {
+  const layer = answering((request) => (request.kind === "action" ? absent : shown(request)));
+  return Effect.gen(function* () {
+    const computer = yield* ComputerUse.ComputerUse;
+    const settings = yield* ServerSettings.ServerSettingsService;
+    const { snapshotId } = yield* computer.snapshot("a", { app: "Calculator" });
+    const acting = yield* computer
+      .act("a", { snapshotId, steps: [{ action: "click", name: "Confirm", timeoutMs: 10_000 }] })
+      .pipe(Effect.forkChild);
+    yield* TestClock.adjust("200 millis");
+    yield* settings.updateSettings({ enableAgentComputerAccess: false });
+    yield* TestClock.adjust("100 millis");
+    expect((yield* Fiber.join(acting)).error?.code).toBe("disabled");
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("names the step and the lookalikes when a name fits several", () => {
+  const twin = { ...seven, ref: 2, stableId: "other", bounds: null };
+  const layer = answering((request) =>
+    request.kind === "action"
+      ? {
+          ok: false,
+          code: "target_changed",
+          detail: { stage: "action", reason: "target_ambiguous" },
+        }
+      : { ok: true, snapshot: { ...snapshot, elements: [seven, twin] } },
+  );
+  return Effect.gen(function* () {
+    const computer = yield* ComputerUse.ComputerUse;
+    const { snapshotId } = yield* computer.snapshot("a", { app: "Calculator" });
+    const stopped = yield* computer.act("a", {
+      snapshotId,
+      steps: [{ action: "click", name: "7" }],
+    });
+    expect(stopped.error?.message).toMatch(
+      /^More than one control named "7" is there now: \[1\] button "7".*; \[2\] button "7"/,
+    );
+    const after = stopped.snapshot!.snapshotId;
+    const refusal = (steps: readonly ComputerStep[]) =>
+      computer.act("a", { snapshotId: after, steps }).pipe(
+        Effect.flip,
+        Effect.map((error) => error.message),
+      );
+    expect(
+      yield* refusal([
+        { action: "click", ref: 1 },
+        { action: "click", ref: 99 },
+      ]),
+    ).toContain("Step 2: ref 99 is not in this snapshot");
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("acts by name without a snapshot, but never by ref or pixel", () => {
+  const calls: WorkerRequest[] = [];
+  return Effect.gen(function* () {
+    const computer = yield* ComputerUse.ComputerUse;
+    const result = yield* computer.act("a", {
+      app: "Calculator",
+      steps: [
+        { action: "click", name: "7" },
+        { action: "press", key: "Return" },
+      ],
+    });
+    expect(calls.map((call) => call.kind)).toEqual(["snapshot", "action", "action", "snapshot"]);
+    // The agent has seen nothing yet, so there is no earlier view to show changes against.
+    expect(result.before).toBeUndefined();
+    expect(result.snapshot?.elements).toHaveLength(1);
+    for (const step of [
+      { action: "click", ref: 1 },
+      { action: "click", x: 1, y: 1 },
+    ] as const)
+      expect(yield* code(computer.act("a", { app: "Calculator", steps: [step] }))).toBe(
+        "snapshot_expired",
+      );
+    expect(
+      yield* code(computer.act("a", { app: "Terminal", steps: [{ action: "press", key: "a" }] })),
+    ).toBe("app_denied");
+    expect(calls).toHaveLength(4);
+  }).pipe(Effect.provide(setup(calls)));
+});
+
+it.effect("lets agents work in two apps at once, but keeps the real pointer to one batch", () => {
+  const running: string[] = [];
+  let most = 0;
+  const layer = answering((request) =>
+    request.kind !== "action"
+      ? shown(request)
+      : Effect.gen(function* () {
+          running.push(request.app);
+          most = Math.max(most, running.length);
+          yield* Effect.sleep("100 millis");
+          running.pop();
+          return { ok: true as const };
+        }),
+  );
+  return Effect.gen(function* () {
+    const computer = yield* ComputerUse.ComputerUse;
+    const both = Effect.fn(function* (foreground: boolean) {
+      most = 0;
+      const batches = yield* Effect.forEach(
+        ["Calculator", "Notes"],
+        (app) => computer.act(app, { app, steps: [{ action: "click", name: "7", foreground }] }),
+        { concurrency: "unbounded" },
+      ).pipe(Effect.forkChild);
+      yield* TestClock.adjust("1 second");
+      yield* Fiber.join(batches);
+      return most;
+    });
+    expect(yield* both(false)).toBe(2);
+    expect(yield* both(true)).toBe(1);
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("asks the closing snapshot to wait for a reaction only after a step that acts", () => {
+  const calls: WorkerRequest[] = [];
+  return Effect.gen(function* () {
+    const computer = yield* ComputerUse.ComputerUse;
+    const settles = Effect.fn(function* (steps: readonly ComputerStep[]) {
+      yield* computer.act("a", { app: "Calculator", steps });
+      const last = calls.at(-1);
+      return last?.kind === "snapshot" && last.settle !== undefined;
+    });
+    expect(yield* settles([{ action: "click", name: "7" }])).toBe(true);
+    expect(yield* settles([{ action: "hover", name: "7" }])).toBe(false);
+    expect(
+      yield* settles([
+        { action: "click", name: "7" },
+        { action: "wait_for", name: "7" },
+      ]),
+    ).toBe(false);
+  }).pipe(Effect.provide(setup(calls)));
+});
+
+it.effect("returns pixels and recognized text only while screen capture is allowed", () => {
+  const requests: WorkerRequest[] = [];
+  const pixels = (request: WorkerRequest): WorkerResponse => {
+    requests.push(request);
+    return {
+      ok: true,
+      snapshot: {
+        ...snapshot,
+        elements: [seven, { ...seven, ref: 2, role: "seen_text", name: "Canvas", actions: [] }],
+        autoImage: true,
+        image: { data: "", mimeType: "image/png", width: 1, height: 1, window: capture.window },
+      },
+    };
+  };
+  const look = Effect.gen(function* () {
+    const computer = yield* ComputerUse.ComputerUse;
+    const view = yield* computer.snapshot("a", { app: "Calculator" });
+    return { image: view.image !== undefined, roles: view.elements.map(({ role }) => role) };
+  });
+  return Effect.gen(function* () {
+    expect(yield* look.pipe(Effect.provide(answering(pixels, true)))).toEqual({
+      image: true,
+      roles: ["button", "seen_text"],
+    });
+    expect(requests.at(-1)).toMatchObject({ autoImage: true, seenText: true });
+    expect(yield* look.pipe(Effect.provide(answering(pixels)))).toEqual({
+      image: false,
+      roles: ["button"],
+    });
+    expect(requests.at(-1)).not.toHaveProperty("seenText");
+  });
+});
+
+it("aims a scroll at a pixel, scrolls to a text, and keeps slow typing inside its time limit", () => {
+  expect(plan({ action: "scroll", x: 400, y: 300, deltaY: 200 })).toMatchObject({
+    action: { kind: "scroll_at", dx: 0, dy: 200 },
+    screen: { to: { x: 300, y: 200 } },
+  });
+  expect(plan({ action: "scroll", ref: 1, text: "Privacy", repeat: 5 })).toMatchObject({
+    action: { kind: "scroll", dx: 0, dy: 600, until: "Privacy", repeat: 5 },
+  });
+  expect(plan({ action: "scroll", ref: 1, deltaY: 200, repeat: 5 })).toBe("invalid_input");
+  expect(
+    plan({ action: "type", ref: 3, text: "x".repeat(4_000), typingDelayMs: 120 }),
+  ).toMatchObject({ action: { typingDelayMs: 10 } });
+});
+
+it.effect("stops a step that is still running once computer use is turned off", () => {
+  let interrupted = false;
+  const layer = answering((request) =>
+    request.kind === "action"
+      ? Effect.never.pipe(
+          Effect.onInterrupt(() =>
+            Effect.sync(() => {
+              interrupted = true;
+            }),
+          ),
+        )
+      : shown(request),
+  );
+  return Effect.gen(function* () {
+    const computer = yield* ComputerUse.ComputerUse;
+    const settings = yield* ServerSettings.ServerSettingsService;
+    const acting = yield* computer
+      .act("a", { app: "Calculator", steps: [{ action: "type", text: "a long text" }] })
+      .pipe(Effect.forkChild);
+    yield* TestClock.adjust("1 second");
+    expect(interrupted).toBe(false);
+    yield* settings.updateSettings({ enableAgentComputerAccess: false });
+    yield* TestClock.adjust("1 second");
+    expect((yield* Fiber.join(acting)).error?.code).toBe("disabled");
+    expect(interrupted).toBe(true);
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("shows the app after a failed batch even when no snapshot was asked for", () => {
+  const layer = answering((request) => (request.kind === "action" ? absent : shown(request)));
+  return Effect.gen(function* () {
+    const computer = yield* ComputerUse.ComputerUse;
+    const { snapshotId } = yield* computer.snapshot("a", { app: "Calculator" });
+    const steps = [{ action: "click", ref: 1 }] as const;
+    const result = yield* computer.act("a", { snapshotId, snapshot: "none", steps });
+    expect(result.error?.message).toContain("is gone");
+    expect(result.snapshot?.snapshotId).toBeDefined();
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect(
+  "looks a later step's name up when it runs, and marks the view before the last one",
+  () => {
+    const calls: WorkerRequest[] = [];
+    const layer = answering((request) => {
+      calls.push(request);
+      return request.kind === "action" ? { ok: true, via: "accessibility" } : shown(request);
+    });
+    return Effect.gen(function* () {
+      const computer = yield* ComputerUse.ComputerUse;
+      const { snapshotId } = yield* computer.snapshot("a", { app: "Calculator" });
+      const twice = [
+        { action: "click", name: "7" },
+        { action: "click", name: "7" },
+      ] as const;
+      yield* computer.act("a", { snapshotId, steps: twice });
+      const actions = calls.flatMap((call) => (call.kind === "action" ? [call] : []));
+      expect(actions.map(({ target }) => target?.name)).toEqual(["7", undefined]);
+      expect(actions.map(({ markBefore }) => markBefore !== undefined)).toEqual([false, true]);
+      expect(actions.every((action) => !("shown" in action))).toBe(true);
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+it.effect("says what a step lacks instead of pointing at the parameters", () =>
+  Effect.gen(function* () {
+    const computer = yield* ComputerUse.ComputerUse;
+    const { snapshotId } = yield* computer.snapshot("a", { app: "Calculator" });
+    const error = yield* computer
+      .act("a", { snapshotId, steps: [{ action: "scroll", ref: 1 }] })
+      .pipe(Effect.flip);
+    expect(error.message).toMatch(/^Nothing ran\. Step 1: scroll needs .*deltaY/);
+  }).pipe(Effect.provide(answering(shown))),
+);
+
+it.effect("stops a wait, and a step on drawn text, once what they need is turned off", () => {
+  const drawn = (request: WorkerRequest): WorkerResponse => {
+    const base = shown(request);
+    return base.ok && base.snapshot
+      ? {
+          ...base,
+          snapshot: {
+            ...base.snapshot,
+            elements: base.snapshot.elements.map((element) => ({ ...element, role: "seen_text" })),
+          },
+        }
+      : base;
+  };
+  const layer = answering((request) =>
+    request.kind === "action" ? Effect.never : Effect.succeed(drawn(request)),
+  );
+  return Effect.gen(function* () {
+    const computer = yield* ComputerUse.ComputerUse;
+    const settings = yield* ServerSettings.ServerSettingsService;
+    yield* settings.updateSettings({ enableComputerScreenCapture: true });
+    const { snapshotId } = yield* computer.snapshot("a", { app: "Calculator" });
+    const clicking = yield* computer
+      .act("a", { snapshotId, steps: [{ action: "click", ref: 1 }] })
+      .pipe(Effect.forkChild);
+    yield* TestClock.adjust("1 second");
+    yield* settings.updateSettings({ enableComputerScreenCapture: false });
+    yield* TestClock.adjust("1 second");
+    expect((yield* Fiber.join(clicking)).error?.code).toBe("capture_denied");
+
+    const waiting = yield* computer
+      .act("a", { app: "Calculator", snapshot: "none", steps: [{ action: "wait", ms: 2_000 }] })
+      .pipe(Effect.forkChild);
+    yield* TestClock.adjust("1 second");
+    yield* settings.updateSettings({ enableAgentComputerAccess: false });
+    yield* TestClock.adjust("2 seconds");
+    expect((yield* Fiber.join(waiting)).error?.code).toBe("disabled");
+  }).pipe(Effect.provide(layer));
+});

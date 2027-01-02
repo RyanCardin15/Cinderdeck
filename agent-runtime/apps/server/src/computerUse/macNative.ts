@@ -8,6 +8,8 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeModule from "node:module";
 import * as NodeProcess from "node:process";
 import * as NodeTimersPromises from "node:timers/promises";
+import { type AxPrimitives, makeAxTree } from "./axTree.ts";
+import { sameWindowBounds } from "./pointerTarget.ts";
 
 // A single-executable server resolves packages on disk only through `require`.
 const requireNative = NodeModule.createRequire(import.meta.url);
@@ -16,6 +18,8 @@ type Rect = { x: number; y: number; width: number; height: number };
 type Point = { readonly x: number; readonly y: number };
 /** Opaque native pointer (CoreFoundation, CoreGraphics, Accessibility, or ImageIO handle). */
 type CfRef = object;
+/** A CGImage the holder releases. */
+type NativeImage = { readonly ref: CfRef; readonly release: () => void };
 
 type NativeWindow = {
   readonly id: number;
@@ -28,7 +32,12 @@ export type FrontProcess = { readonly pid: number; readonly psn: bigint };
 export type MenuItem = {
   readonly title: string | null;
   readonly enabled: boolean;
-  readonly shortcut: { readonly character: string; readonly mask: number } | null;
+  /** The key equivalent: its character, or only a virtual key code for keys such as Escape. */
+  readonly shortcut: {
+    readonly character: string | null;
+    readonly keyCode?: number;
+    readonly mask: number;
+  } | null;
   readonly press: () => boolean;
   readonly children: () => MenuItem[];
   /** Whether the item opens a submenu, even one AppKit fills only when it opens. */
@@ -48,28 +57,12 @@ export type WindowImageResult = {
   readonly width: number;
   readonly height: number;
 };
-export type DirectAxElement = {
-  readonly axRole: string | null;
-  readonly axSubrole: string | null;
-  readonly title: string | null;
-  readonly description: string | null;
-  readonly value: string | null;
-  readonly placeholder?: string | null;
-  readonly identifier: string | null;
-  readonly enabled: boolean | null;
-  readonly focused: boolean | null;
-  readonly selected: boolean | null;
-  readonly bounds: Rect | null;
-  readonly actions: () => string[];
-  readonly readValue: () => string | null;
-  readonly setValue: (value: string) => boolean;
-  readonly focus: () => boolean;
-  readonly select: () => boolean;
-  readonly press: () => boolean;
-  readonly performAction: (axAction: string) => boolean;
-  readonly performActionCode?: (axAction: string) => number;
-  readonly release: () => void;
-};
+
+const INK_WIDTH = 480;
+const INK_STEP = 36;
+const INK_EDGES = 12;
+/** The share of an image below which a region is always read. */
+const SMALL_REGION = 0.05;
 
 const LIBRARIES = {
   cf: "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
@@ -78,6 +71,7 @@ const LIBRARIES = {
   c: "/usr/lib/libSystem.B.dylib",
   sl: "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight",
   io: "/System/Library/Frameworks/ImageIO.framework/ImageIO",
+  hi: "/System/Library/Frameworks/Carbon.framework/Carbon",
 } as const;
 
 /** CGEventField values AppKit reads when it cannot ask the window server about an event. */
@@ -123,6 +117,7 @@ const AX_VALUE_CGSIZE = 2;
 const AX_SYSTEM_MESSAGING_TIMEOUT_SECONDS = 2.0;
 const AX_APP_MESSAGING_TIMEOUT_SECONDS = 1.0;
 const AX_ERROR_CANNOT_COMPLETE = -25204;
+const AX_ERROR_ACTION_UNSUPPORTED = -25206;
 const MAX_APP_CACHE_ENTRIES = 32;
 const STRING_SCRATCH_BYTES = 4096;
 const CG_RECT_NULL: Rect = { x: Infinity, y: Infinity, width: 0, height: 0 };
@@ -154,6 +149,7 @@ function createMacNative() {
   const c = koffi.load(LIBRARIES.c);
   const sl = koffi.load(LIBRARIES.sl);
   const io = koffi.load(LIBRARIES.io);
+  const hi = koffi.load(LIBRARIES.hi);
 
   // Anonymous structs avoid duplicate type-name errors across reloads.
   const CGPointType = koffi.struct({ x: "double", y: "double" });
@@ -268,6 +264,7 @@ function createMacNative() {
   ) => CfRef | null;
 
   const kCFBooleanTrue = koffi.decode(cf.symbol("kCFBooleanTrue"), "void *") as CfRef;
+  const kCFBooleanFalse = koffi.decode(cf.symbol("kCFBooleanFalse"), "void *") as CfRef;
   const kCFTypeArrayCallBacks = cf.symbol("kCFTypeArrayCallBacks") as CfRef;
   const kCFTypeDictionaryKeyCallBacks = cf.symbol("kCFTypeDictionaryKeyCallBacks") as CfRef;
   const kCFTypeDictionaryValueCallBacks = cf.symbol("kCFTypeDictionaryValueCallBacks") as CfRef;
@@ -309,12 +306,31 @@ function createMacNative() {
   ]) as Koffi.KoffiFunc<
     (screenBounds: Rect, listOption: number, windowId: number, imageOption: number) => CfRef | null
   >;
+  const CFDataCreate = cf.func("CFDataCreate", "void *", ["void *", "void *", "long"]) as (
+    allocator: null,
+    bytes: Buffer,
+    length: number,
+  ) => CfRef | null;
+  const CGDataProviderCreateWithCFData = cg.func("CGDataProviderCreateWithCFData", "void *", [
+    "void *",
+  ]) as (data: CfRef) => CfRef | null;
+  const CGImageCreateWithPNGDataProvider = cg.func("CGImageCreateWithPNGDataProvider", "void *", [
+    "void *",
+    "void *",
+    "bool",
+    "int32",
+  ]) as (source: CfRef, decode: null, interpolate: boolean, intent: number) => CfRef | null;
   const CGImageGetWidth = cg.func("CGImageGetWidth", "size_t", ["void *"]) as (
     image: CfRef,
   ) => number | bigint;
   const CGImageGetHeight = cg.func("CGImageGetHeight", "size_t", ["void *"]) as (
     image: CfRef,
   ) => number | bigint;
+  const CGColorSpaceCreateDeviceRGB = cg.func(
+    "CGColorSpaceCreateDeviceRGB",
+    "void *",
+    [],
+  ) as () => CfRef | null;
   const CGImageGetColorSpace = cg.func("CGImageGetColorSpace", "void *", ["void *"]) as (
     image: CfRef,
   ) => CfRef | null;
@@ -327,7 +343,7 @@ function createMacNative() {
     "void *",
     "uint32_t",
   ]) as (
-    data: null,
+    data: Buffer | null,
     width: number,
     height: number,
     bitsPerComponent: number,
@@ -347,6 +363,11 @@ function createMacNative() {
   const CGBitmapContextCreateImage = cg.func("CGBitmapContextCreateImage", "void *", [
     "void *",
   ]) as (context: CfRef) => CfRef | null;
+  const CGSessionCopyCurrentDictionary = cg.func(
+    "CGSessionCopyCurrentDictionary",
+    "void *",
+    [],
+  ) as () => CfRef | null;
   const CGPreflightScreenCaptureAccess = cg.func(
     "CGPreflightScreenCaptureAccess",
     "bool",
@@ -466,6 +487,19 @@ function createMacNative() {
     "void *",
     "void *",
   ]) as (element: CfRef, attribute: CfRef, value: CfRef) => number;
+  const AXUIElementIsAttributeSettable = ax.func("AXUIElementIsAttributeSettable", "int32_t", [
+    "void *",
+    "void *",
+    "uint8_t *",
+  ]) as (element: CfRef, attribute: CfRef, out: Uint8Array) => number;
+  // Private, and the only link from an accessibility window to its window-server number.
+  const _AXUIElementGetWindow = ax.func("_AXUIElementGetWindow", "int32_t", [
+    "void *",
+    "uint32_t *",
+  ]) as (element: CfRef, windowId: Uint32Array) => number;
+  const AXUIElementGetTypeID = ax.func("AXUIElementGetTypeID", "uint64_t", []) as () =>
+    | number
+    | bigint;
   const AXUIElementCopyActionNames = ax.func("AXUIElementCopyActionNames", "int32_t", [
     "void *",
     OutVoidPtr,
@@ -535,6 +569,45 @@ function createMacNative() {
     "void *",
   ]) as Koffi.KoffiFunc<(destination: CfRef) => boolean>;
 
+  // Keyboard layout (HIToolbox) bindings
+  const TISCopyCurrentASCIICapableKeyboardLayoutInputSource = hi.func(
+    "TISCopyCurrentASCIICapableKeyboardLayoutInputSource",
+    "void *",
+    [],
+  ) as () => CfRef | null;
+  const TISGetInputSourceProperty = hi.func("TISGetInputSourceProperty", "void *", [
+    "void *",
+    "void *",
+  ]) as (source: CfRef, key: CfRef) => CfRef | null;
+  const LMGetKbdType = hi.func("LMGetKbdType", "uint8_t", []) as () => number;
+  const UCKeyTranslate = hi.func("UCKeyTranslate", "int32_t", [
+    "void *",
+    "uint16_t",
+    "uint16_t",
+    "uint32_t",
+    "uint32_t",
+    "uint32_t",
+    "uint32_t *",
+    "uint64_t",
+    "uint64_t *",
+    "uint16_t *",
+  ]) as (
+    layout: CfRef,
+    keyCode: number,
+    action: number,
+    modifiers: number,
+    keyboardType: number,
+    options: number,
+    deadKeys: Uint32Array,
+    maxLength: number,
+    length: BigUint64Array,
+    out: Uint16Array,
+  ) => number;
+  const kTISPropertyUnicodeKeyLayoutData = koffi.decode(
+    hi.symbol("kTISPropertyUnicodeKeyLayoutData"),
+    "void *",
+  ) as CfRef;
+
   // libSystem bindings
   const clock_gettime_nsec_np = c.func("clock_gettime_nsec_np", "uint64_t", ["uint32_t"]) as (
     clockId: number,
@@ -544,7 +617,7 @@ function createMacNative() {
     if (ref) CFRelease(ref);
   };
 
-  // Safety-net finalizer for MenuItem closures and any un-released DirectAxElement.
+  // Safety-net finalizer for MenuItem closures.
   const cfFinalizer = new FinalizationRegistry<CfRef>((held) => {
     release(held);
   });
@@ -562,6 +635,7 @@ function createMacNative() {
     boolean: CFBooleanGetTypeID(),
     dictionary: CFDictionaryGetTypeID(),
     axValue: AXValueGetTypeID(),
+    element: AXUIElementGetTypeID(),
   } as const;
 
   // Interned constant CFStrings (bounded strictly to known static keys/names).
@@ -584,6 +658,7 @@ function createMacNative() {
   const kCGWindowNumber = cfString("kCGWindowNumber");
   const kCGWindowBounds = cfString("kCGWindowBounds");
   const kCGWindowLayer = cfString("kCGWindowLayer");
+  const kScreenIsLocked = cfString("CGSSessionScreenIsLocked");
   const kPublicPng = cfString("public.png");
   const kPublicJpeg = cfString("public.jpeg");
   const kAXChildren = cfString("AXChildren");
@@ -591,13 +666,8 @@ function createMacNative() {
   const kAXRole = cfString("AXRole");
   const kAXSubrole = cfString("AXSubrole");
   const kAXTitle = cfString("AXTitle");
-  const kAXDescription = cfString("AXDescription");
   const kAXValue = cfString("AXValue");
-  const kAXPlaceholderValue = cfString("AXPlaceholderValue");
-  const kAXIdentifier = cfString("AXIdentifier");
   const kAXEnabled = cfString("AXEnabled");
-  const kAXFocused = cfString("AXFocused");
-  const kAXSelected = cfString("AXSelected");
   const kAXPosition = cfString("AXPosition");
   const kAXSize = cfString("AXSize");
   const kAXSelectedText = cfString("AXSelectedText");
@@ -610,6 +680,8 @@ function createMacNative() {
   const kAXMenuBar = cfString("AXMenuBar");
   const kAXMenuItemCmdChar = cfString("AXMenuItemCmdChar");
   const kAXMenuItemCmdModifiers = cfString("AXMenuItemCmdModifiers");
+  const kAXMenuItemCmdVirtualKey = cfString("AXMenuItemCmdVirtualKey");
+  const kAXWindow = cfString("AXWindow");
   const kAXPress = cfString("AXPress");
 
   const createAttrArray = (attrs: readonly CfRef[]): CfRef => {
@@ -624,23 +696,9 @@ function createMacNative() {
     kAXEnabled,
     kAXMenuItemCmdChar,
     kAXMenuItemCmdModifiers,
+    kAXMenuItemCmdVirtualKey,
   ]);
-  const INTERMEDIATE_ROLE_ATTRS = createAttrArray([kAXRole, kAXSubrole]);
   const WINDOW_BOUNDS_ATTRS = createAttrArray([kAXPosition, kAXSize]);
-  const DIRECT_ELEMENT_ATTRS = createAttrArray([
-    kAXRole,
-    kAXSubrole,
-    kAXTitle,
-    kAXDescription,
-    kAXValue,
-    kAXIdentifier,
-    kAXEnabled,
-    kAXFocused,
-    kAXSelected,
-    kAXPosition,
-    kAXSize,
-    kAXPlaceholderValue,
-  ]);
 
   // Pre-allocated synchronous scratch buffers (never held across `await`).
   const outPtr: [CfRef | null] = [null];
@@ -821,6 +879,43 @@ function createMacNative() {
     }
   };
 
+  let layoutKeys: ReadonlyMap<string, number> | undefined;
+  const readLayoutKeys = (): ReadonlyMap<string, number> => {
+    const keys = new Map<string, number>();
+    const source = TISCopyCurrentASCIICapableKeyboardLayoutInputSource();
+    if (!source) return keys;
+    try {
+      const data = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData);
+      const layout = data ? CFDataGetBytePtr(data) : null;
+      if (!layout) return keys;
+      const keyboard = LMGetKbdType();
+      const length = new BigUint64Array(1);
+      const units = new Uint16Array(4);
+      // Virtual keys 0-50 are the typing keys; the first key for a character wins.
+      for (let keyCode = 0; keyCode <= 50; keyCode++) {
+        // kUCKeyActionDown, no modifiers, kUCKeyTranslateNoDeadKeysMask.
+        const error = UCKeyTranslate(
+          layout,
+          keyCode,
+          0,
+          0,
+          keyboard,
+          1,
+          new Uint32Array(1),
+          units.length,
+          length,
+          units,
+        );
+        if (error !== 0 || length[0] !== 1n) continue;
+        const produced = String.fromCharCode(units[0]!);
+        if (!keys.has(produced)) keys.set(produced, keyCode);
+      }
+      return keys;
+    } finally {
+      release(source);
+    }
+  };
+
   const createMenuItem = (borrowedElement: CfRef): MenuItem => {
     // Retain independently of the parent AXChildren CFArray so closures stay valid after CFRelease.
     const retained = CFRetain(borrowedElement);
@@ -838,9 +933,12 @@ function createMacNative() {
           title = toString(CFArrayGetValueAtIndex(values, 0));
           enabled = toBoolean(CFArrayGetValueAtIndex(values, 1)) === true;
           const character = toString(CFArrayGetValueAtIndex(values, 2));
-          if (character) {
+          // Keys without a character, such as Escape, are listed by virtual key code alone.
+          const keyCode = count >= 5 ? toNumber(CFArrayGetValueAtIndex(values, 4)) : null;
+          if (character || keyCode !== null) {
             shortcut = {
-              character: character.toLowerCase(),
+              character: character ? character.toLowerCase() : null,
+              ...(keyCode !== null ? { keyCode } : {}),
               mask: toNumber(CFArrayGetValueAtIndex(values, 3)) ?? 0,
             };
           }
@@ -1009,21 +1107,14 @@ function createMacNative() {
   };
 
   /**
-   * Captures one window, at most `maxSide` pixels on its long edge, directly into an in-memory PNG
-   * or JPEG Buffer with zero disk I/O. Undefined when the window server gives no image within
-   * `timeoutMs`, or none at all, such as for a window on another Space.
+   * One window's pixels, or undefined when the window server has none, such as for a window on
+   * another Space. "stalled" means it did not answer within `timeoutMs`; its thread may stay
+   * blocked for good. The caller releases the image.
    */
-  const windowImageBuffer = async (
+  const windowImage = async (
     windowId: number,
-    maxSide: number,
     timeoutMs: number,
-    options?: {
-      readonly format?: WindowImageFormat | undefined;
-      readonly quality?: number | undefined;
-    },
-  ): Promise<WindowImageResult | undefined> => {
-    const format: WindowImageFormat = options?.format === "jpeg" ? "jpeg" : "png";
-    const quality = Math.min(1, Math.max(0.1, options?.quality ?? 0.82));
+  ): Promise<NativeImage | "stalled" | undefined> => {
     // On macOS 26 the window server can route this through ScreenCaptureKit and wait up to
     // 30 seconds; run off the JS thread so the caller can give up within `timeoutMs`.
     const capture = new Promise<CfRef | null>((resolve, reject) => {
@@ -1052,9 +1143,88 @@ function createMacNative() {
     if (image === undefined) {
       // An image that arrives after the caller gave up is freed, not returned.
       capture.then((late) => release(late)).catch(() => undefined);
-      return undefined;
+      return "stalled";
     }
     if (!image) return undefined;
+    const ref = image;
+    return { ref, release: () => release(ref) };
+  };
+
+  /**
+   * The regions of an image, in its unit square from the top left, that show more than one flat
+   * color, each with a mark of its pixels. Looking at a small copy takes a few ms; recognizing
+   * text takes 60 or more, so an empty or unchanged area is worth telling apart.
+   */
+  const drawnRegions = (
+    image: CfRef,
+    regions: readonly Rect[],
+  ): { readonly region: Rect; readonly mark?: string }[] => {
+    const width = INK_WIDTH;
+    const height = Math.round(
+      (Number(CGImageGetHeight(image)) / Math.max(1, Number(CGImageGetWidth(image)))) * width,
+    );
+    const space = CGImageGetColorSpace(image);
+    if (!space || height < 1 || height > INK_WIDTH * 4)
+      return regions.map((region) => ({ region }));
+    const pixels = Buffer.alloc(width * height * 4);
+    const context = CGBitmapContextCreate(pixels, width, height, 8, width * 4, space, BGRA);
+    if (!context) return regions.map((region) => ({ region }));
+    try {
+      CGContextSetInterpolationQuality(context, MEDIUM_INTERPOLATION);
+      CGContextDrawImage(context, { x: 0, y: 0, width, height }, image);
+      return regions.flatMap((region) => {
+        // A single word is too few pixels here to tell from nothing.
+        if (region.width * region.height < SMALL_REGION) return [{ region }];
+        const left = Math.max(0, Math.ceil(region.x * width));
+        const top = Math.max(0, Math.ceil(region.y * height));
+        const right = Math.min(width, Math.floor((region.x + region.width) * width));
+        const bottom = Math.min(height, Math.floor((region.y + region.height) * height));
+        // Compared with the pixel beside it, so a gradient is not ink.
+        let edges = 0;
+        let a = 0x811c9dc5;
+        let b = 0x01000193;
+        for (let y = top; y < bottom; y++)
+          for (let x = left; x < right; x++) {
+            const at = (y * width + x) * 4;
+            const color = pixels.readUInt32LE(at);
+            a = Math.imul(a ^ color, 0x01000193);
+            b = Math.imul(b ^ (color + x), 0x5bd1e995);
+            if (x === left || edges >= INK_EDGES) continue;
+            const step =
+              Math.abs(pixels[at]! - pixels[at - 4]!) +
+              Math.abs(pixels[at + 1]! - pixels[at - 3]!) +
+              Math.abs(pixels[at + 2]! - pixels[at - 2]!);
+            if (step > INK_STEP) edges++;
+          }
+        return edges >= INK_EDGES ? [{ region, mark: `${a}:${b}` }] : [];
+      });
+    } finally {
+      release(context);
+    }
+  };
+
+  /** A PNG file's image, for a capture that another program wrote. */
+  const imageFromPng = (png: Buffer): NativeImage | undefined => {
+    const data = CFDataCreate(null, png, png.length);
+    const provider = data && CGDataProviderCreateWithCFData(data);
+    const ref = provider && CGImageCreateWithPNGDataProvider(provider, null, false, 0);
+    release(provider);
+    release(data);
+    return ref ? { ref, release: () => release(ref) } : undefined;
+  };
+
+  /** Encodes an image, at most `maxSide` pixels on its long edge, in memory. */
+  const encodeImage = async (
+    image: CfRef,
+    options: {
+      readonly maxSide: number;
+      readonly format?: WindowImageFormat | undefined;
+      readonly quality?: number | undefined;
+    },
+  ): Promise<WindowImageResult | undefined> => {
+    const { maxSide } = options;
+    const format: WindowImageFormat = options.format === "jpeg" ? "jpeg" : "png";
+    const quality = Math.min(1, Math.max(0.1, options.quality ?? 0.82));
 
     let shown: CfRef = image;
     let context: CfRef | null = null;
@@ -1073,6 +1243,12 @@ function createMacNative() {
         const space = CGImageGetColorSpace(image);
         if (!space) return undefined;
         context = CGBitmapContextCreate(null, width, height, 8, 0, space, BGRA);
+        if (!context) {
+          // A grayscale picture's colors do not fit this layout.
+          const rgb = CGColorSpaceCreateDeviceRGB();
+          context = rgb && CGBitmapContextCreate(null, width, height, 8, 0, rgb, BGRA);
+          release(rgb);
+        }
         if (!context) return undefined;
         CGContextSetInterpolationQuality(context, MEDIUM_INTERPOLATION);
         // Run software raster downscale off the JS thread so AX tree walks overlap truly in parallel.
@@ -1138,7 +1314,25 @@ function createMacNative() {
       release(cfData);
       if (shown !== image) release(shown);
       release(context);
-      release(image);
+    }
+  };
+
+  /** Captures and encodes one window; undefined when it has no image within `timeoutMs`. */
+  const windowImageBuffer = async (
+    windowId: number,
+    maxSide: number,
+    timeoutMs: number,
+    options?: {
+      readonly format?: WindowImageFormat | undefined;
+      readonly quality?: number | undefined;
+    },
+  ): Promise<WindowImageResult | undefined> => {
+    const captured = await windowImage(windowId, timeoutMs);
+    if (!captured || captured === "stalled") return undefined;
+    try {
+      return await encodeImage(captured.ref, { ...options, maxSide });
+    } finally {
+      captured.release();
     }
   };
 
@@ -1186,10 +1380,12 @@ function createMacNative() {
   const copyPrimaryAxWindow = (pid: number): CfRef | null => {
     const app = application(pid);
     if (!app) return null;
-    const focused = copyAttribute(app, kAXFocusedWindow);
-    if (focused) return focused;
-    const main = copyAttribute(app, kAXMainWindow);
-    if (main) return main;
+    // A sheet can have the focus; only the window under it has a place on the screen.
+    for (const attribute of [kAXFocusedWindow, kAXMainWindow]) {
+      const window = copyAttribute(app, attribute);
+      if (window && readStringAttribute(window, kAXRole) === "AXWindow") return window;
+      release(window);
+    }
     const children = copyAttribute(app, kAXChildren);
     if (!children) return null;
     try {
@@ -1208,11 +1404,85 @@ function createMacNative() {
     }
   };
 
+  const settableScratch = new Uint8Array(1);
+  const windowIdScratch = new Uint32Array(1);
+  const withCfString = (value: string, use: (ref: CfRef) => number): number => {
+    const interned = internedStrings.get(value);
+    if (interned) return use(interned);
+    const created = CFStringCreateWithCString(null, value, UTF8);
+    if (!created) return AX_ERROR_CANNOT_COMPLETE;
+    try {
+      return use(created);
+    } finally {
+      release(created);
+    }
+  };
+  const axPrimitives: AxPrimitives = {
+    application,
+    cfString,
+    attributeList: (names) => createAttrArray(names.map(cfString)),
+    copyMultiple: copyMultipleAttributes,
+    copyOne: (element, attribute) => {
+      outPtr[0] = null;
+      const error = AXUIElementCopyAttributeValue(element, attribute, outPtr);
+      return { ref: takeOutPtr(), error };
+    },
+    actionNames,
+    perform: (element, action) =>
+      withCfString(action, (ref) => AXUIElementPerformAction(element, ref)),
+    setBoolean: (element, attribute, value) =>
+      AXUIElementSetAttributeValue(element, attribute, value ? kCFBooleanTrue : kCFBooleanFalse),
+    setString: (element, attribute, value) =>
+      withCfString(value, (ref) => AXUIElementSetAttributeValue(element, attribute, ref)),
+    settable: (element, attribute) =>
+      AXUIElementIsAttributeSettable(element, attribute, settableScratch) === 0 &&
+      settableScratch[0] === 1,
+    windowId: (element) =>
+      _AXUIElementGetWindow(element, windowIdScratch) === 0 ? windowIdScratch[0] : undefined,
+    equal: CFEqual,
+    arrayCount: (ref) => (isArray(ref) ? Number(CFArrayGetCount(ref)) : 0),
+    arrayItem: CFArrayGetValueAtIndex,
+    isElement: (ref): ref is CfRef => ref !== null && typeId(ref) === TYPE.element,
+    toText: toString,
+    toFlag: toBoolean,
+    toNumber,
+    toPoint: (ref) =>
+      ref && typeId(ref) === TYPE.axValue && AXValueGetValue(ref, AX_VALUE_CGPOINT, pointScratch)
+        ? { x: pointScratch[0]!, y: pointScratch[1]! }
+        : null,
+    toSize: (ref) =>
+      ref && typeId(ref) === TYPE.axValue && AXValueGetValue(ref, AX_VALUE_CGSIZE, sizeScratch)
+        ? { width: sizeScratch[0]!, height: sizeScratch[1]! }
+        : null,
+    release,
+  };
+
   return {
+    tree: makeAxTree(axPrimitives),
     /** On-screen windows of `pid`, front to back. */
     windows: (pid: number) => onScreenWindows(pid),
     /** Every app's normal on-screen windows, front to back. */
     stack: () => onScreenWindows(undefined, 0),
+    /**
+     * What macOS calls the app running as `pid`. The window list knows it without asking the app;
+     * an app that owns no window is asked. Undefined when neither answers.
+     */
+    appName(pid: number): string | undefined {
+      const list = CGWindowListCopyWindowInfo(ALL_WINDOWS, 0);
+      try {
+        const count = list && isArray(list) ? Number(CFArrayGetCount(list)) : 0;
+        for (let i = 0; i < count; i++) {
+          const entry = CFArrayGetValueAtIndex(list!, i);
+          if (!entry || toNumber(CFDictionaryGetValue(entry, kCGWindowOwnerPID)) !== pid) continue;
+          const name = toString(CFDictionaryGetValue(entry, kCGWindowOwnerName));
+          if (name) return name;
+        }
+      } finally {
+        release(list);
+      }
+      const app = application(pid);
+      return (app && readStringAttribute(app, kAXTitle)) || undefined;
+    },
     /**
      * Visible normal (layer-0) on-screen windows across all apps in front-to-back order,
      * with app name, optional window title, and logical bounds. In-process (~<2 ms).
@@ -1367,31 +1637,46 @@ function createMacNative() {
       }
     },
     /**
-     * Presses, through accessibility, the element of `pid` at a screen point or
-     * its nearest ancestor that offers AXPress. Chromium and WebKit dispatch
-     * that as a real click on the element, in the background. False when
-     * nothing there is pressable.
+     * Presses the element of `window` at a point, or its nearest ancestor offering AXPress.
+     * "uncertain": sent but unconfirmed, as when it opens a modal; never follow it with a click.
      */
-    pressAt(pid: number, point: Point): boolean {
+    pressAt(pid: number, point: Point, window: PointerWindow): "pressed" | "none" | "uncertain" {
       const app = application(pid);
-      if (!app) return false;
+      if (!app) return "none";
       outPtr[0] = null;
       const error = AXUIElementCopyElementAtPosition(app, point.x, point.y, outPtr);
       let current = takeOutPtr();
       if (error !== 0 || !current) {
         release(current);
-        return false;
+        return "none";
       }
       try {
+        // The hit test covers every window of the app, so another one can be on top here.
+        const owner = copyAttribute(current, kAXWindow);
+        const ownerBounds = owner ? readAxWindowBounds(owner) : null;
+        // Two windows can share one frame, so its number decides where macOS gives it.
+        const ownerId =
+          owner && _AXUIElementGetWindow(owner, windowIdScratch) === 0
+            ? windowIdScratch[0]
+            : undefined;
+        release(owner);
+        if (
+          ownerId === undefined
+            ? ownerBounds && !sameWindowBounds(ownerBounds, window.bounds)
+            : ownerId !== window.id
+        )
+          return "none";
         for (let level = 0; current && level < 4; level++) {
           if (actionNames(current).includes("AXPress")) {
-            return AXUIElementPerformAction(current, kAXPress) === 0;
+            const code = AXUIElementPerformAction(current, kAXPress);
+            if (code === 0) return "pressed";
+            if (code !== AX_ERROR_ACTION_UNSUPPORTED) return "uncertain";
           }
           const parent = copyAttribute(current, kAXParent);
           release(current);
           current = parent;
         }
-        return false;
+        return "none";
       } finally {
         release(current);
       }
@@ -1476,8 +1761,21 @@ function createMacNative() {
         return granted;
       };
     })(),
+    /** Whether the login window covers the session, when macOS lists no app's windows. */
+    screenLocked(): boolean {
+      const session = CGSessionCopyCurrentDictionary();
+      if (!session) return false;
+      const locked = CFDictionaryGetValue(session, kScreenIsLocked);
+      const answer = locked !== null && toBoolean(locked) === true;
+      release(session);
+      return answer;
+    },
     /** Zero-disk in-memory window PNG/JPEG capture. */
     windowImageBuffer,
+    windowImage,
+    imageFromPng,
+    encodeImage,
+    drawnRegions,
     /** Zero-disk in-memory window PNG capture. */
     windowPngBuffer,
     /**
@@ -1566,6 +1864,34 @@ function createMacNative() {
       } finally {
         release(focused);
       }
+    },
+    /**
+     * Where keys posted to `pid` go: its focused element, or undefined when it reports none.
+     * `secure` also covers an element whose role cannot be read, which might be a password field.
+     */
+    keyTarget(pid: number): { readonly bounds: Rect | null; readonly secure: boolean } | undefined {
+      const app = application(pid);
+      const focused = app ? copyAttribute(app, kAXFocusedUIElement) : null;
+      if (!focused) return undefined;
+      try {
+        const role = readStringAttribute(focused, kAXRole);
+        const subrole = readStringAttribute(focused, kAXSubrole);
+        return {
+          bounds: readAxWindowBounds(focused),
+          secure: role === null || /password|secure/i.test(`${role} ${subrole ?? ""}`),
+        };
+      } finally {
+        release(focused);
+      }
+    },
+    /**
+     * The virtual key that produces `character` on the user's current layout, or undefined when no
+     * plain key does. Shortcuts are matched by the character a key produces, so posting the US key
+     * for "a" on a French keyboard would send "q".
+     */
+    layoutKeyCode(character: string): number | undefined {
+      layoutKeys ??= readLayoutKeys();
+      return layoutKeys.get(character);
     },
     /** Top-level menu bar items of `pid`. xa11y's tree omits the menu bar. */
     menuBar(pid: number): MenuItem[] {
@@ -1713,198 +2039,6 @@ function createMacNative() {
       } finally {
         release(win);
       }
-    },
-    /**
-     * Walks `AXChildren` along `path` from `pid`'s application root, verifying PID ownership and
-     * excluding secure/password ancestors along the way, reads attributes in one batched Mach IPC
-     * call, and returns a handle that MUST be disposed with `.release()`.
-     */
-    directPathElement(pid: number, path: readonly number[]): DirectAxElement | undefined {
-      const app = application(pid);
-      if (!app) return undefined;
-
-      let current: CfRef = app;
-      let ownsCurrent = false;
-      for (let step = 0; step < path.length; step++) {
-        const index = path[step]!;
-        if (!Number.isInteger(index) || index < 0) {
-          if (ownsCurrent) release(current);
-          return undefined;
-        }
-        const children = copyAttribute(current, kAXChildren);
-        if (!children || !isArray(children)) {
-          release(children);
-          if (ownsCurrent) release(current);
-          return undefined;
-        }
-        const count = Number(CFArrayGetCount(children));
-        if (index >= count) {
-          release(children);
-          if (ownsCurrent) release(current);
-          return undefined;
-        }
-        const child = CFArrayGetValueAtIndex(children, index);
-        if (!child) {
-          release(children);
-          if (ownsCurrent) release(current);
-          return undefined;
-        }
-        const retainedChild = CFRetain(child);
-        release(children);
-        if (ownsCurrent) release(current);
-        current = retainedChild;
-        ownsCurrent = true;
-        // Reject elements hosted by another process (e.g. XPC remote view / system sheet).
-        pidScratch[0] = 0;
-        if (AXUIElementGetPid(current, pidScratch) !== 0 || pidScratch[0] !== pid) {
-          release(current);
-          return undefined;
-        }
-        // Reject any path descending through a password/secure ancestor.
-        if (step < path.length - 1) {
-          const roles = copyMultipleAttributes(current, INTERMEDIATE_ROLE_ATTRS);
-          if (roles) {
-            let isSecureAncestor = false;
-            try {
-              if (Number(CFArrayGetCount(roles)) >= 2) {
-                const roleStr = toString(CFArrayGetValueAtIndex(roles, 0)) ?? "";
-                const subroleStr = toString(CFArrayGetValueAtIndex(roles, 1)) ?? "";
-                if (/password|secure/i.test(`${roleStr} ${subroleStr}`)) isSecureAncestor = true;
-              }
-            } finally {
-              release(roles);
-            }
-            if (isSecureAncestor) {
-              release(current);
-              return undefined;
-            }
-          }
-        }
-      }
-
-      if (!ownsCurrent) {
-        current = CFRetain(app);
-      }
-
-      const state: { ref: CfRef | null } = { ref: current };
-      cfFinalizer.register(state, current, state);
-
-      const dispose = () => {
-        if (state.ref === null) return;
-        const toRelease = state.ref;
-        state.ref = null;
-        cfFinalizer.unregister(state);
-        release(toRelease);
-      };
-
-      const values = copyMultipleAttributes(current, DIRECT_ELEMENT_ATTRS);
-      if (!values) {
-        dispose();
-        return undefined;
-      }
-
-      let axRole: string | null = null;
-      let axSubrole: string | null = null;
-      let title: string | null = null;
-      let description: string | null = null;
-      let value: string | null = null;
-      let placeholder: string | null = null;
-      let identifier: string | null = null;
-      let enabled: boolean | null = null;
-      let focused: boolean | null = null;
-      let selected: boolean | null = null;
-      let bounds: Rect | null = null;
-
-      try {
-        const count = Number(CFArrayGetCount(values));
-        if (count >= 12) {
-          axRole = toString(CFArrayGetValueAtIndex(values, 0));
-          axSubrole = toString(CFArrayGetValueAtIndex(values, 1));
-          title = toString(CFArrayGetValueAtIndex(values, 2));
-          description = toString(CFArrayGetValueAtIndex(values, 3));
-          value = toString(CFArrayGetValueAtIndex(values, 4));
-          identifier = toString(CFArrayGetValueAtIndex(values, 5));
-          enabled = toBoolean(CFArrayGetValueAtIndex(values, 6));
-          focused = toBoolean(CFArrayGetValueAtIndex(values, 7));
-          selected = toBoolean(CFArrayGetValueAtIndex(values, 8));
-          const posRef = CFArrayGetValueAtIndex(values, 9);
-          const sizeRef = CFArrayGetValueAtIndex(values, 10);
-          if (
-            posRef &&
-            sizeRef &&
-            typeId(posRef) === TYPE.axValue &&
-            typeId(sizeRef) === TYPE.axValue &&
-            AXValueGetValue(posRef, AX_VALUE_CGPOINT, pointScratch) &&
-            AXValueGetValue(sizeRef, AX_VALUE_CGSIZE, sizeScratch)
-          ) {
-            bounds = {
-              x: pointScratch[0]!,
-              y: pointScratch[1]!,
-              width: sizeScratch[0]!,
-              height: sizeScratch[1]!,
-            };
-          }
-          placeholder = toString(CFArrayGetValueAtIndex(values, 11));
-        }
-      } catch (cause) {
-        dispose();
-        throw cause;
-      } finally {
-        release(values);
-      }
-
-      const performActionCode = (axAction: string): number => {
-        if (state.ref === null || !axAction) return AX_ERROR_CANNOT_COMPLETE;
-        const interned = internedStrings.get(axAction);
-        if (interned) {
-          return AXUIElementPerformAction(state.ref, interned);
-        }
-        const tempAction = CFStringCreateWithCString(null, axAction, UTF8);
-        if (!tempAction) return AX_ERROR_CANNOT_COMPLETE;
-        try {
-          return AXUIElementPerformAction(state.ref, tempAction);
-        } finally {
-          release(tempAction);
-        }
-      };
-
-      const performAction = (axAction: string): boolean => performActionCode(axAction) === 0;
-
-      return {
-        axRole,
-        axSubrole,
-        title,
-        description,
-        value,
-        placeholder,
-        identifier,
-        enabled,
-        focused,
-        selected,
-        bounds,
-        actions: () => (state.ref ? actionNames(state.ref) : []),
-        readValue: () => (state.ref ? readStringAttribute(state.ref, kAXValue) : null),
-        setValue: (nextValue: string) => {
-          if (state.ref === null) return false;
-          const cfVal = CFStringCreateWithCString(null, nextValue, UTF8);
-          if (!cfVal) return false;
-          try {
-            return AXUIElementSetAttributeValue(state.ref, kAXValue, cfVal) === 0;
-          } finally {
-            release(cfVal);
-          }
-        },
-        focus: () =>
-          state.ref !== null &&
-          AXUIElementSetAttributeValue(state.ref, kAXFocused, kCFBooleanTrue) === 0,
-        select: () =>
-          state.ref !== null &&
-          AXUIElementSetAttributeValue(state.ref, kAXSelected, kCFBooleanTrue) === 0,
-        press: () => performActionCode("AXPress") === 0,
-        performAction,
-        performActionCode,
-        release: dispose,
-      };
     },
   };
 }

@@ -39,10 +39,7 @@ export const layerContent = McpToolAccess.toLayer(ComputerContentToolkit, {
   computer_snapshot: McpToolAccess.readsAsCaller((input) =>
     Effect.gen(function* () {
       const id = yield* caller;
-      return yield* (yield* ComputerUse.ComputerUse).snapshot(id, {
-        ...input,
-        includeImage: input.includeImage ?? false,
-      });
+      return yield* (yield* ComputerUse.ComputerUse).snapshot(id, input);
     }),
   ),
   computer_action: McpToolAccess.actsAsCaller((input) =>
