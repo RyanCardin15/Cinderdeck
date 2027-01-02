@@ -1303,6 +1303,9 @@ export const DoctorRequest = Schema.Struct({
   entry: Schema.optionalKey(wbId),
   replace: Schema.optionalKey(Schema.Boolean),
   dryRun: Schema.optionalKey(Schema.Boolean),
+  // With check: report only the project's manifests and leave Excel's own files alone. macOS asks
+  // the person before an app reads those, so nothing may do it unprompted.
+  projectOnly: Schema.optionalKey(Schema.Boolean),
   threadId: Schema.optionalKey(ThreadId),
 });
 export type DoctorRequest = typeof DoctorRequest.Type;

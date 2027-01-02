@@ -420,6 +420,36 @@ describe("Excel add-in doctor", () => {
     });
   });
 
+  it("looks for project manifests without touching Excel's own files", async () => {
+    const at = await mac();
+    const exec = machine();
+    await put(join(at.project, "manifest.xml"), manifest());
+    const base = deps(at, exec);
+    const seen: string[] = [];
+    const fs = Object.fromEntries(
+      Object.entries(base.fs).map(([name, call]) => [
+        name,
+        (...args: [string]) => {
+          seen.push(String(args[0]));
+          return (call as (...args: unknown[]) => unknown)(...args);
+        },
+      ]),
+    ) as unknown as DoctorFs;
+    const result = await run(
+      { ...base, fs },
+      {
+        action: "check",
+        projectOnly: true,
+        projectRoot: at.project,
+      },
+    );
+    expect(result.projectManifests.map((report) => report.file)).toEqual(["manifest.xml"]);
+    expect(result.checks).toEqual([]);
+    expect(exec.calls).toEqual([]);
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.filter((path) => path.startsWith(at.home))).toEqual([]);
+  });
+
   it("sideloads a project's manifest and keeps a record of it", async () => {
     const at = await mac();
     const exec = machine();

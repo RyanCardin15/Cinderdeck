@@ -131,6 +131,7 @@ export function ExcelPanel(props: ExcelPanelProps) {
   const [issueCount, setIssueCount] = useState<number | null>(null);
   const [jumpTarget, setJumpTarget] = useState<ExcelSheetJumpTarget | null>(null);
   const [lastKnownBooks, setLastKnownBooks] = useState<ReadonlyArray<ExcelLiveBook>>([]);
+  const [projectHasManifest, setProjectHasManifest] = useState<boolean | null>(null);
 
   const [prevThreadKey, setPrevThreadKey] = useState(threadKey);
   if (prevThreadKey !== threadKey) {
@@ -142,9 +143,9 @@ export function ExcelPanel(props: ExcelPanelProps) {
     setIssueCount(null);
     setJumpTarget(null);
     setLastKnownBooks([]);
+    setProjectHasManifest(null);
   }
 
-  const doctorFetchedKeyRef = useRef<string | null>(null);
   const actionAbortRef = useRef<{
     readonly key: string;
     readonly controller: AbortController;
@@ -195,6 +196,8 @@ export function ExcelPanel(props: ExcelPanelProps) {
         input: {
           action: "check",
           projectRoot: root,
+          // A full check reads Excel's own files, which makes macOS ask the person for access.
+          projectOnly: true,
           threadId: threadRef.threadId,
         },
       },
@@ -202,28 +205,22 @@ export function ExcelPanel(props: ExcelPanelProps) {
     ),
   );
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- performs one passive Doctor check per thread when workspaceRoot is present to detect Office manifests
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- looks once per thread for Office manifests in the project
   useEffect(() => {
-    if (!integrationEnabled || !visible || !canOperate || !workspaceRoot || doctor !== null) {
-      return;
-    }
-    if (doctorFetchedKeyRef.current === threadKey) return;
-    doctorFetchedKeyRef.current = threadKey;
+    if (!integrationEnabled || !visible || !canOperate || !workspaceRoot) return;
+    if (projectHasManifest !== null) return;
     const controller = new AbortController();
     void invokeManifestCheck(workspaceRoot, controller.signal).then((result) => {
       if (!controller.signal.aborted && result._tag === "Success") {
-        useExcelStudioStore.getState().setDoctorResult(threadRef, result.value);
+        setProjectHasManifest(result.value.projectManifests.length > 0);
       }
     });
     return () => {
       controller.abort();
-      if (!selectExcelStudioThread(useExcelStudioStore.getState(), threadRef).doctor) {
-        if (doctorFetchedKeyRef.current === threadKey) doctorFetchedKeyRef.current = null;
-      }
     };
-  }, [integrationEnabled, visible, canOperate, workspaceRoot, doctor, threadRef, threadKey]);
+  }, [integrationEnabled, visible, canOperate, workspaceRoot, projectHasManifest]);
 
-  const hasManifest = (doctor?.projectManifests.length ?? 0) > 0;
+  const hasManifest = doctor ? doctor.projectManifests.length > 0 : projectHasManifest === true;
   const showAddinTab = hasManifest || hasConnectedProbeClient || uiState.addinUsed;
 
   let activeTab: ExcelPanelTab = uiState.activeTab;

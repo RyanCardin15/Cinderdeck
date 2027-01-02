@@ -183,7 +183,7 @@ export function ExcelIssuesView({
           {scannedBook === bookName ? (
             <Badge variant={issues.length > 0 ? "warning" : "success"} size="sm">
               <T>
-                <Var>{issues.length}</Var> issue(s)
+                <Var>{issues.length}</Var> found
               </T>
             </Badge>
           ) : null}

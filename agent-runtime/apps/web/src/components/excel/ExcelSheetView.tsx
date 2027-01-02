@@ -887,11 +887,17 @@ export function ExcelSheetView({
               <span>
                 {trace.direction === "precedents" ? (
                   <T>
-                    Precedents of <code dir="ltr">{trace.cellLabel}</code>
+                    Precedents of{" "}
+                    <Var>
+                      <code dir="ltr">{trace.cellLabel}</code>
+                    </Var>
                   </T>
                 ) : (
                   <T>
-                    Dependents of <code dir="ltr">{trace.cellLabel}</code>
+                    Dependents of{" "}
+                    <Var>
+                      <code dir="ltr">{trace.cellLabel}</code>
+                    </Var>
                   </T>
                 )}
               </span>

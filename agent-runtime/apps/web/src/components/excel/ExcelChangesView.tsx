@@ -2,7 +2,7 @@ import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { ExcelChange, ExcelChangeBlock, ExcelLiveStatus } from "@t3tools/contracts/excel";
-import { T, useGT, useMessages, Var } from "gt-react";
+import { Plural, T, useGT, useMessages, Var } from "gt-react";
 import {
   AlertTriangleIcon,
   ChevronDownIcon,
@@ -241,7 +241,10 @@ export function ExcelChangesView({
                       <span>·</span>
                       <span>
                         <T>
-                          <Var>{change.cells}</Var> cell(s)
+                          <Var>{change.cells}</Var>{" "}
+                          <Plural n={change.cells} one="cell">
+                            cells
+                          </Plural>
                         </T>
                       </span>
                       {change.formulas > 0 ? (
@@ -249,7 +252,10 @@ export function ExcelChangesView({
                           <span>·</span>
                           <span>
                             <T>
-                              <Var>{change.formulas}</Var> formula(s)
+                              <Var>{change.formulas}</Var>{" "}
+                              <Plural n={change.formulas} one="formula">
+                                formulas
+                              </Plural>
                             </T>
                           </span>
                         </>
@@ -278,7 +284,11 @@ export function ExcelChangesView({
                     <Badge variant="warning" size="sm">
                       <AlertTriangleIcon className="size-3" />
                       <T>
-                        <Var>{change.replacedFormulas}</Var> formula(s) replaced by values
+                        <Var>{change.replacedFormulas}</Var>{" "}
+                        <Plural n={change.replacedFormulas} one="formula">
+                          formulas
+                        </Plural>{" "}
+                        replaced by values
                       </T>
                     </Badge>
                   ) : null}
@@ -286,7 +296,10 @@ export function ExcelChangesView({
                     <Badge variant="error" size="sm">
                       <AlertTriangleIcon className="size-3" />
                       <T>
-                        <Var>{change.newErrors}</Var> new error(s)
+                        <Var>{change.newErrors}</Var>{" "}
+                        <Plural n={change.newErrors} one="new error">
+                          new errors
+                        </Plural>
                       </T>
                     </Badge>
                   ) : null}

@@ -505,6 +505,16 @@ async function serverCheck(
 }
 
 type State = Omit<DoctorResult, "fixResult"> & { readonly excelState: ExcelState };
+const UNKNOWN_EXCEL: ExcelState = {
+  installed: false,
+  path: null,
+  version: null,
+  build: null,
+  isAppStore: false,
+  runningPids: [],
+  developerExtras: null,
+  runningKnown: false,
+};
 async function examine(deps: DoctorDeps, input: DoctorRequest): Promise<State> {
   const checkedAt = new Date().toISOString();
   const none = (id: string, title: string): DoctorCheck => ({
@@ -514,16 +524,7 @@ async function examine(deps: DoctorDeps, input: DoctorRequest): Promise<State> {
     summary: "Excel add-in checks apply to macOS.",
   });
   if (deps.platform !== "darwin") {
-    const excel: ExcelState = {
-      installed: false,
-      path: null,
-      version: null,
-      build: null,
-      isAppStore: false,
-      runningPids: [],
-      developerExtras: null,
-      runningKnown: false,
-    };
+    const excel = UNKNOWN_EXCEL;
     return {
       checkedAt,
       excel,
@@ -1060,6 +1061,18 @@ async function fix(deps: DoctorDeps, input: DoctorRequest, state: State): Promis
 }
 
 export async function runDoctor(deps: DoctorDeps, input: DoctorRequest): Promise<DoctorResult> {
+  if (input.action === "check" && input.projectOnly === true) {
+    const { runningKnown: _runningKnown, ...excel } = UNKNOWN_EXCEL;
+    return {
+      checkedAt: new Date().toISOString(),
+      excel,
+      permissions: { screenRecording: null, accessibility: null },
+      sideloads: [],
+      projectManifests: (await projectManifests(deps, input.projectRoot)).reports,
+      cache: { totalBytes: null, fileCount: null, accessBlocked: false },
+      checks: [],
+    };
+  }
   const { excelState: _before, ...before } = await examine(deps, input);
   if (input.action !== "fix") return before;
   const fixResult = await fix(deps, input, { ...before, excelState: _before });

@@ -302,6 +302,8 @@ vi.mock("gt-react", () => {
   return {
     T: ({ children }: { children?: ReactNode }) => children ?? null,
     Var: ({ children }: { children?: ReactNode }) => children ?? null,
+    Plural: ({ n, one, children }: { n: number; one: ReactNode; children?: ReactNode }) =>
+      n === 1 ? one : (children ?? null),
     msg: msgMock,
     mSource: resolveMsg,
     useGT: () => formatGt,
@@ -1835,6 +1837,10 @@ describe("Excel Studio panels", () => {
     await activeMount.flush();
 
     expect(mocks.probe).not.toHaveBeenCalled();
+    // Opening the panel never runs a full Doctor check, which would make macOS ask for access.
+    expect(mocks.doctor.mock.calls.map(([request]) => request.input)).toEqual([
+      expect.objectContaining({ action: "check", projectOnly: true }),
+    ]);
     expect(mocks.probeStreamCalls.every((c) => c.enabled === false)).toBe(true);
     expect(
       activeMount.findAll(
@@ -2750,8 +2756,8 @@ describe("Excel Studio panels", () => {
     )[0]!;
     await activeMount.click(changesTab);
     expect(activeMount.text).toContain("Update revenue forecast");
-    expect(activeMount.text).toContain("1 formula(s) replaced by values");
-    expect(activeMount.text).toContain("1 new error(s)");
+    expect(activeMount.text).toContain("1 formula replaced by values");
+    expect(activeMount.text).toContain("1 new error");
 
     const expandChangeBtn = activeMount.findAll(
       (n) => n.tag === "button" && activeMount!.textOf(n).includes("Update revenue forecast"),

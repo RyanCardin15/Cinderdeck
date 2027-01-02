@@ -25,6 +25,7 @@ import {
 } from "@t3tools/contracts/excel";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import * as Schema from "effect/Schema";
+import * as Struct from "effect/Struct";
 import * as McpSchema from "effect/ai/McpSchema";
 import * as Tool from "effect/ai/Tool";
 import * as Toolkit from "effect/ai/Toolkit";
@@ -278,7 +279,7 @@ const ExcelEvalTool = Tool.make("cinderdeck_excel_eval", {
 const ExcelDoctorTool = Tool.make("cinderdeck_excel_doctor", {
   description:
     "Diagnose and fix Mac Excel add-in development setup. check inspects the Excel install (Standalone or Mac App Store), the OfficeWebAddinDeveloperExtras setting behind Web Inspector, Screen Recording and Accessibility permissions, manifests sideloaded in Excel's wef folder, the manifests under projectRoot (XML and JSON validation, dev-server reachability), add-in cache size, office-addin-dev-certs, and the probe. fix applies one explicit fix by fixId: inspector.enable, inspector.disable, sideload.add (an XML manifest by manifestPath, or the only one under projectRoot; replace overwrites a manifest with the same add-in id that Cinderdeck did not add), sideload.remove (with entry; only manifests Cinderdeck sideloaded), or cache.clear (refused while Excel is running). dryRun reports what a fix would do without changing anything.",
-  parameters: DoctorRequest,
+  parameters: DoctorRequest.mapFields(Struct.omit(["projectOnly"])),
   success: DoctorResult,
   failure: ExcelToolFailure,
   dependencies,
