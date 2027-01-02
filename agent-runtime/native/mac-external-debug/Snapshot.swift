@@ -19,7 +19,7 @@ enum SnapshotScope: String {
   case dialog
 }
 
-struct SnapshotOptions {
+struct SnapshotOptions: Equatable {
   var scope = SnapshotScope.window
   /// Levels of the printed outline, counting the top one.
   var depth = 80
@@ -132,8 +132,16 @@ struct AXSource: SnapshotSource {
   }
 }
 
+/// One printed element. `content` is its line without what every snapshot changes: the ref
+/// and the position.
+struct SnapshotEntry {
+  var content: String
+  var line: String
+}
+
 struct SnapshotOutline<Element> {
   var text: String
+  var entries: [SnapshotEntry]
   var refs: [Element]
   var truncated: Bool
   var durationMs: Double
@@ -208,9 +216,8 @@ enum SnapshotLine {
     ([short(node.role), short(node.subrole), name(node), value(node), "#" + node.domID]
       + node.domClasses.map { "." + $0 }).joined(separator: " ").lowercased()
   }
-  /// The line after its `[eN]` ref. Coordinates are normalized element centers in
-  /// the window, directly usable as click x/y.
-  static func text<Element>(_ node: SnapshotNode<Element>, in frame: CGRect) -> String {
+  /// The line between its `[eN]` ref and its position.
+  static func text<Element>(_ node: SnapshotNode<Element>) -> String {
     let name = name(node)
     let value = value(node)
     var line = short(node.role)
@@ -227,13 +234,16 @@ enum SnapshotLine {
     if node.selected { states.append("selected") }
     if node.enabled == false { states.append("disabled") }
     if !states.isEmpty { line += " (" + states.joined(separator: ", ") + ")" }
-    if let rect = node.rect, rect.width > 0, rect.height > 0, frame.width > 0, frame.height > 0 {
-      let x = min(1, max(0, (rect.midX - frame.minX) / frame.width))
-      let y = min(1, max(0, (rect.midY - frame.minY) / frame.height))
-      line += String(
-        format: " @%.3f,%.3f %.3fx%.3f", x, y, rect.width / frame.width, rect.height / frame.height)
-    }
     return line
+  }
+  /// Coordinates are normalized element centers in the window, directly usable as click x/y.
+  static func place<Element>(_ node: SnapshotNode<Element>, in frame: CGRect) -> String {
+    guard let rect = node.rect, rect.width > 0, rect.height > 0, frame.width > 0, frame.height > 0
+    else { return "" }
+    let x = min(1, max(0, (rect.midX - frame.minX) / frame.width))
+    let y = min(1, max(0, (rect.midY - frame.minY) / frame.height))
+    return String(
+      format: " @%.3f,%.3f %.3fx%.3f", x, y, rect.width / frame.width, rect.height / frame.height)
   }
 }
 
@@ -243,6 +253,7 @@ private final class OutlineNode<Element> {
   let element: Element
   /// The printed line, or nil for a container listed only through its children.
   var line: String?
+  var place = ""
   var children: [OutlineNode] = []
   /// Children beyond the per-container cap.
   var unlisted = 0
@@ -354,7 +365,8 @@ private final class OutlineWalker<Source: SnapshotSource>: @unchecked Sendable {
       }
       if list, plan.options.interactive { list = SnapshotLine.isInteractive(raw) }
       if list {
-        node.line = SnapshotLine.text(raw, in: plan.frame)
+        node.line = SnapshotLine.text(raw)
+        node.place = SnapshotLine.place(raw, in: plan.frame)
         listed += 1
         childIndent += 1
       }
@@ -416,6 +428,7 @@ func snapshotOutline<Source: SnapshotSource>(
   // Refs are assigned here, in document order, whichever thread read the element.
   var refs: [Source.Element] = []
   var lines: [String] = []
+  var entries: [SnapshotEntry] = []
   var budget = 120_000
   var truncated = tally.truncated
   let dockedOnly = options.scope == .taskpane && tally.docked
@@ -429,15 +442,17 @@ func snapshotOutline<Source: SnapshotSource>(
       indent = 0
     }
     var childIndent = indent
-    if emitting, var line = node.line {
+    if emitting, let content = node.line {
       if refs.count >= options.limit || budget <= 0 {
         truncated = true
         return
       }
-      if node.collapsed > 0 { line += " [+\(node.collapsed) children]" }
-      line = String(repeating: "  ", count: min(indent, 24)) + "[e\(refs.count)] " + line
+      let margin = String(repeating: "  ", count: min(indent, 24))
+      let more = node.collapsed > 0 ? " [+\(node.collapsed) children]" : ""
+      let line = margin + "[e\(refs.count)] " + content + node.place + more
       refs.append(node.element)
       lines.append(line)
+      entries.append(SnapshotEntry(content: margin + content + more, line: line))
       budget -= line.utf8.count + 1
       childIndent += 1
     }
@@ -475,8 +490,36 @@ func snapshotOutline<Source: SnapshotSource>(
       "\nTruncated at the \(options.limit)-element, 3-second, or 120 KB limit. Snapshot a subtree with ref, or narrow with scope, query or depth, to see more."
   }
   return SnapshotOutline(
-    text: ([header] + lines).joined(separator: "\n"), refs: refs, truncated: truncated,
-    durationMs: durationMs, axCalls: tally.calls)
+    text: ([header] + lines).joined(separator: "\n"), entries: entries, refs: refs,
+    truncated: truncated, durationMs: durationMs, axCalls: tally.calls)
+}
+
+/// What appeared and disappeared between two outlines of the same part of a window. Moving
+/// is not a change: one inserted row would otherwise report everything below it.
+func snapshotDiff(from old: [SnapshotEntry], to new: [SnapshotEntry]) -> String {
+  var remaining: [String: Int] = [:]
+  for entry in old { remaining[entry.content, default: 0] += 1 }
+  var added: [String] = []
+  for entry in new {
+    if let count = remaining[entry.content], count > 0 {
+      remaining[entry.content] = count - 1
+    } else {
+      added.append("+ " + entry.line)
+    }
+  }
+  // Of several that looked the same, the later ones are reported gone.
+  var removed: [String] = []
+  for entry in old.reversed() {
+    if let count = remaining[entry.content], count > 0 {
+      remaining[entry.content] = count - 1
+      removed.append("- " + entry.content)
+    }
+  }
+  // Refs count from the top, so what is not listed here may have a new one too.
+  let renumbered =
+    "Every [eN] ref was renumbered. Refs printed here are current; for any other element take a snapshot without diff."
+  guard !added.isEmpty || !removed.isEmpty else { return "(no accessibility changes)" }
+  return ([renumbered] + added + removed.reversed()).joined(separator: "\n")
 }
 
 // MARK: Focus scope

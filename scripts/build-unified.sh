@@ -354,12 +354,13 @@ sign() {
   fi
 }
 sign_item() {
-  local item=$1 electron_app=${2:-0} entitlements
+  local item=$1 electron_app=${2:-0} runtime=0 entitlements
+  [[ "$item" != "${SHELL_DEST:-}" ]] || runtime=1
   entitlements=$(mktemp "$STAGING_DIR/entitlements.XXXXXX")
   # Keep the entitlements already assigned to helpers/frameworks/native modules.
   codesign --display --entitlements :- "$item" > "$entitlements" 2>/dev/null || true
   if [[ "$electron_app" == 1 ]]; then
-    python3 - "$entitlements" "$APPLE_SIGNING" <<'PY'
+    python3 - "$entitlements" "$APPLE_SIGNING" "$runtime" <<'PY'
 import plistlib, sys
 path = sys.argv[1]
 try:
@@ -369,6 +370,9 @@ except (OSError, ValueError, plistlib.InvalidFileException):
 # V8's executable memory remains permitted when the outer packager applies hardened runtime.
 data['com.apple.security.cs.allow-jit'] = True
 data['com.apple.security.cs.allow-unsigned-executable-memory'] = True
+# The agent runtime starts the helper that works with Excel; its own Electron helpers do not.
+if sys.argv[3] == '1':
+    data['com.apple.security.automation.apple-events'] = True
 if sys.argv[2] != 'apple':
     data['com.apple.security.cs.disable-library-validation'] = True
 with open(path, 'wb') as file: plistlib.dump(data, file)

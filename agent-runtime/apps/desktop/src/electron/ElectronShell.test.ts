@@ -118,7 +118,7 @@ describe("ElectronShell", () => {
   );
 
   it.effect(
-    "opens System Settings anchors for Screen Recording, Accessibility, App Management, and Full Disk Access",
+    "opens System Settings anchors for Screen Recording, Accessibility, App Management, Full Disk Access, and Automation",
     () =>
       Effect.gen(function* () {
         openExternalMock.mockResolvedValue(undefined);
@@ -129,9 +129,10 @@ describe("ElectronShell", () => {
           electronShell.openSystemSettings("accessibility"),
           electronShell.openSystemSettings("app-management"),
           electronShell.openSystemSettings("full-disk-access"),
+          electronShell.openSystemSettings("automation"),
         ]);
 
-        assert.deepEqual(results, [true, true, true, true]);
+        assert.deepEqual(results, [true, true, true, true, true]);
         assert.deepEqual(openExternalMock.mock.calls, [
           ["x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"],
           ["x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"],
@@ -139,6 +140,7 @@ describe("ElectronShell", () => {
           [
             "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles",
           ],
+          ["x-apple.systempreferences:com.apple.preference.security?Privacy_Automation"],
         ]);
       }).pipe(Effect.provide(ElectronShell.layer)),
   );

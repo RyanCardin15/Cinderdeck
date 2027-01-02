@@ -7,6 +7,7 @@ export const MAC_PERMISSION_SETTINGS_URLS = {
   "full-disk-access":
     "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles",
   "app-management": "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles",
+  automation: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation",
 };
 
 export type MacPermission = keyof typeof MAC_PERMISSION_SETTINGS_URLS;
@@ -16,4 +17,5 @@ export const MAC_PERMISSION_SETUP_TITLES: Record<MacPermission, string> = {
   accessibility: msg("Set up Accessibility"),
   "full-disk-access": msg("Set up Full Disk Access"),
   "app-management": msg("Set up App Management"),
+  automation: msg("Set up Automation"),
 };

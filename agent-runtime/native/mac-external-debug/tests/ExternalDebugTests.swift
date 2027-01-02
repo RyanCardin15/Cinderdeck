@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 import Foundation
 import ImageIO
 
@@ -483,6 +484,25 @@ struct FakeTree: SnapshotSource {
     frames.stop()
   }
 
+  static func settleWaitsForInput() async throws {
+    guard let buffer = EncodeBenchmark.syntheticBuffer(width: 640, height: 480) else {
+      throw Failed(description: "no synthetic buffer")
+    }
+    let frames = Frames(targetID: "mac:1:4")
+    frames.noteInput()
+    frames.ingest(buffer, at: 100)
+    guard case .image(let seen, _, _, _) = frames.read(known: nil, binary: true) else {
+      throw Failed(description: "no frame")
+    }
+    // A click that changes nothing, while the sharp copy of that frame is still due.
+    frames.noteInput()
+    await frames.wait(after: seen, timeout: .milliseconds(600))
+    try check(frames.currentSequence == seen, "the old picture must not pass for the result of a click")
+    await frames.wait(after: seen, timeout: .milliseconds(1_000))
+    try check(frames.currentSequence == seen + 1, "a viewer still gets the sharp copy afterwards")
+    frames.stop()
+  }
+
   static func hardCapAndEncoders() throws {
     guard let buffer = EncodeBenchmark.syntheticBuffer() else {
       throw Failed(description: "no synthetic buffer")
@@ -668,24 +688,24 @@ struct FakeTree: SnapshotSource {
     let order = Locked<[String]>([])
     let slowStarted = Date()
     // A slow snapshot of window A.
-    lanes.run(["target:A"]) {
+    lanes.run("target:A") {
       try? await Task.sleep(for: .milliseconds(300))
       order.withLock { $0.append("A1") }
     }
-    lanes.run(["target:A"]) { order.withLock { $0.append("A2") } }
+    lanes.run("target:A") { order.withLock { $0.append("A2") } }
     // Input to window B does not wait for it.
     let fast = Locked<Double?>(nil)
-    lanes.run(["target:B"]) {
+    lanes.run("target:B") {
       fast.withLock { $0 = Date().timeIntervalSince(slowStarted) }
       order.withLock { $0.append("B1") }
     }
-    // Attach of C takes both its own lane and the shared one; the next attach waits.
-    lanes.run(["target:C", "sessions"]) {
+    // A window that is slow to start holds up its own input, and no other window's start.
+    lanes.run("target:C") {
       try? await Task.sleep(for: .milliseconds(100))
       order.withLock { $0.append("C-attach") }
     }
-    lanes.run(["target:D", "sessions"]) { order.withLock { $0.append("D-attach") } }
-    lanes.run(["target:C"]) { order.withLock { $0.append("C1") } }
+    lanes.run("target:C") { order.withLock { $0.append("C1") } }
+    lanes.run("target:D") { order.withLock { $0.append("D-attach") } }
     await lanes.drain()
     let result = order.withLock { $0 }
     func index(_ name: String) -> Int { result.firstIndex(of: name) ?? -1 }
@@ -693,8 +713,78 @@ struct FakeTree: SnapshotSource {
     try check(index("A1") < index("A2"), "one window's work stays in order: \(result)")
     try check(index("B1") < index("A1"), "another window is not held up: \(result)")
     try check((fast.withLock { $0 } ?? 9) < 0.25, "window B ran while A was busy")
-    try check(index("C-attach") < index("D-attach"), "attaches are serialized: \(result)")
+    try check(index("D-attach") < index("C-attach"), "windows start side by side: \(result)")
     try check(index("C-attach") < index("C1"), "a window's input follows its attach: \(result)")
+  }
+
+  /// A caller that was told its request timed out may already have asked again.
+  static func lateRequests() async throws {
+    let ran = Locked<[String]>([])
+    func helper(holding gate: CounterGate) -> Helper {
+      Helper(excel: { method, _ in
+        ran.withLock { $0.append(method) }
+        if method == "Excel.slow" { await gate.wait(after: 0, timeout: .seconds(5)) }
+        return .json([:])
+      })
+    }
+    let first = CounterGate()
+    let busy = helper(holding: first)
+    let soon = epochMilliseconds() + 50
+    busy.dispatch(1, "Excel.slow", Params())
+    busy.dispatch(2, "Excel.expired", Params(["deadline": soon]))
+    busy.dispatch(3, "Excel.wanted", Params(["deadline": soon + 60_000]))
+    try await Task.sleep(for: .milliseconds(80))
+    first.advance(to: 1)
+    let done = await eventually { ran.withLock { $0.contains("Excel.wanted") } }
+    try check(done, "a request still wanted runs after the slow one")
+    let order = ran.withLock { $0 }
+    try check(order == ["Excel.slow", "Excel.wanted"], "an expired edit must never start: \(order)")
+
+    // The server went away with an edit still waiting.
+    ran.withLock { $0 = [] }
+    let second = CounterGate()
+    let abandoned = helper(holding: second)
+    abandoned.dispatch(4, "Excel.slow", Params())
+    abandoned.dispatch(5, "Excel.queued", Params())
+    _ = await eventually { ran.withLock { !$0.isEmpty } }
+    let ending = Task { await abandoned.shutdown() }
+    try await Task.sleep(for: .milliseconds(50))
+    second.advance(to: 1)
+    await ending.value
+    let left = ran.withLock { $0 }
+    try check(left == ["Excel.slow"], "nothing starts once nobody is listening: \(left)")
+  }
+
+  // MARK: Keys
+
+  @MainActor static func keyboardLayouts() throws {
+    func layout(_ name: String) throws -> Data {
+      let filter = [kTISPropertyInputSourceID as String: "com.apple.keylayout." + name] as CFDictionary
+      guard
+        let list = TISCreateInputSourceList(filter, true)?.takeRetainedValue() as? [TISInputSource],
+        let source = list.first,
+        let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData)
+      else { throw Failed(description: "no \(name) layout") }
+      return Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue() as Data
+    }
+    let us = try layout("US")
+    for (key, code) in keyCodes where key.count == 1 {
+      let found = keyCode(for: key, layout: us, command: false)
+      try check(found == code, "US \(key) is \(code), got \(String(describing: found))")
+    }
+    // On a French keyboard the US position of A is Q, so ⌘A would quit the app.
+    let french = try layout("French")
+    for (key, us) in [("a", "q"), ("q", "a"), ("z", "w"), ("w", "z")] {
+      let found = keyCode(for: key, layout: french, command: true)
+      try check(found == keyCodes[us], "French ⌘\(key) is on US \(us), got \(String(describing: found))")
+    }
+    try check(keyCode(for: "1", layout: french, command: false) == nil, "a digit needs Shift there")
+    // These two read differently while Command is held.
+    let mixed = try layout("DVORAK-QWERTYCMD")
+    try check(keyCode(for: "c", layout: mixed, command: true) == keyCodes["c"], "⌘C stays on QWERTY")
+    try check(keyCode(for: "c", layout: mixed, command: false) == keyCodes["i"], "c itself is Dvorak")
+    let russian = try layout("Russian")
+    try check(keyCode(for: "c", layout: russian, command: true) == keyCodes["c"], "⌘C is Latin")
   }
 
   // MARK: Snapshot
@@ -869,11 +959,37 @@ struct FakeTree: SnapshotSource {
     secure.subrole = "AXSecureTextField"
     secure.title = "Password"
     secure.value = "hunter2"
-    try check(SnapshotLine.text(secure, in: frame) == "TextField:SecureTextField \"Password\" = [secure]", "secure values are never printed")
+    try check(SnapshotLine.text(secure) == "TextField:SecureTextField \"Password\" = [secure]", "secure values are never printed")
     try check(!SnapshotLine.haystack(secure).contains("hunter2"), "nor searchable")
   }
 
   // MARK: Meter and app info
+
+  static func snapshotChanges() throws {
+    let (tree, ids) = makeTree()
+    let before = outline(tree, ids["window"]!).entries
+    // Everything in the page moves, as when a ribbon opens; nothing else is different.
+    var moved = tree
+    moved.items[ids["heading"]!].node.rect = CGRect(x: 20, y: 160, width: 300, height: 30)
+    let same = snapshotDiff(from: before, to: outline(moved, ids["window"]!).entries)
+    try check(same == "(no accessibility changes)", "moving is not a change: \(same)")
+    // A button appears near the top, which renumbers everything after it.
+    var grown = tree
+    let added = grown.add("AXButton", "Undo", rect: CGRect(x: 80, y: 10, width: 60, height: 24))
+    grown.items[ids["window"]!].node.children.insert(added, at: 0)
+    grown.items[ids["ready"]!].node.title = "Calculating"
+    let text = snapshotDiff(from: before, to: outline(grown, ids["window"]!).entries)
+    let lines = text.split(separator: "\n").map(String.init)
+    try check(lines.count == 4, "one button and one changed label: \(text)")
+    try check(lines[0].contains("renumbered"), "says that refs moved: \(lines[0])")
+    try check(lines[1].hasPrefix("+   [e1] Button \"Undo\" @"), "new elements carry a usable ref: \(lines[1])")
+    try check(lines[2].contains("StaticText \"Calculating\""), "a new label is an addition: \(lines[2])")
+    try check(lines[3] == "-     StaticText \"Ready\"", "what is gone has no ref to use: \(lines[3])")
+    // One of two identical buttons going away is still reported.
+    let twins = outline(grown, ids["window"]!).entries
+    let fewer = snapshotDiff(from: twins + [twins[1]], to: twins)
+    try check(fewer.hasSuffix("-   Button \"Undo\""), "duplicates are counted: \(fewer)")
+  }
 
   static func meter() throws {
     try check(ProcessKind.classify("com.apple.WebKit.WebContent") == .web, "WebContent is web")
@@ -929,6 +1045,54 @@ struct FakeTree: SnapshotSource {
     }
   }
 
+  static func workbookPlaces() throws {
+    let odd = ExcelPlace(external: "'[a b.xlsx]It''s odd'!$A$1:$B$2")
+    try check(odd?.book == "a b.xlsx" && odd?.sheet == "It's odd", "quoted names are unescaped")
+    try check(odd?.address == "A1:B2", "the address is relative, got \(odd?.address ?? "nil")")
+    try check(ExcelPlace(external: "[Book1]Sheet1!$C$3")?.sheet == "Sheet1", "an unsaved book")
+    try check(ExcelPlace(external: "A1") == nil, "an address without an owner is refused")
+    // Excel answers for the active sheet when the one asked for does not exist.
+    try check(odd?.isIn(book: "A B.xlsx", sheet: "it's ODD") == true, "names ignore case")
+    try check(odd?.isIn(book: "a b.xlsx", sheet: "Nope") == false, "another sheet is not a match")
+    let expression = excelGuardedExpression(book: "a.xlsx", sheet: "It's", address: "A1:B2")
+    try check(
+      expression
+        == "IF(ISERROR('[a.xlsx]It''s'!A1:B2),\"\(excelErrorMark)\",+'[a.xlsx]It''s'!A1:B2)", "got \(expression ?? "nil")")
+    try check(
+      excelGuardedExpression(
+        book: String(repeating: "b", count: 120), sheet: "S", address: "A1") == nil,
+      "an expression Excel would refuse is not built")
+  }
+
+  static func workbookCells() throws {
+    func list(_ items: [Descriptor]) -> Descriptor {
+      let list = Descriptor.list()
+      for (index, item) in items.enumerated() { list.insert(item, at: index + 1) }
+      return list
+    }
+    let one = Descriptor(double: 1)
+    let two = Descriptor(double: 2)
+    try check(excelRows(one, rows: 1, columns: 1).count == 1, "a scalar is one cell")
+    try check(excelRows(list([one, two]), rows: 1, columns: 2).first?.count == 2, "a flat row")
+    try check(excelRows(list([list([one]), list([two])]), rows: 2, columns: 1).count == 2, "a column")
+    try check(excelScalar(Descriptor(boolean: true)) as? Bool == true, "booleans stay boolean")
+    try check(excelScalar(nil) is NSNull, "nothing is null")
+    let merged = excelMergeCells(
+      values: [[excelErrorMark, 0.0, 7.0, "=text"], [excelErrorMark, "007", 1.5, 3.0]],
+      formulas: [["=1/0", "", "=3+4", "=text"], ["=A1", "007", "1.5", ""]],
+      text: [["#DIV/0!", "", "7", "=text"], ["####", "007", "1.50", "3"]])
+    try check(merged.values[0][0] as? String == "#DIV/0!", "an error is named")
+    try check(merged.values[0][1] is NSNull, "an empty cell is not zero")
+    try check(merged.values[0][2] as? Double == 7, "a number keeps its value")
+    try check(merged.formulas[0][3] == "'=text", "text that looks like a formula stays text")
+    try check(merged.values[1][0] as? String == "#ERROR!", "a hidden error is still an error")
+    try check(merged.values[1][3] as? Double == 3, "a spilled value without a formula is kept")
+    let bare = excelMergeCells(
+      values: [[excelBlankMark, 0.0, "'#N/A"]], formulas: [["", "", "'#N/A"]], text: nil)
+    try check(bare.values[0][0] is NSNull, "a marked blank is empty")
+    try check(bare.values[0][1] as? Double == 0, "a spilled zero is not a blank")
+  }
+
   static func main() async {
     let tests: [(String, () async throws -> Void)] = [
       ("resolver: exact window id through the optional accessor", resolverWithPrivateAccessor),
@@ -942,17 +1106,23 @@ struct FakeTree: SnapshotSource {
       ("change ring: wake on next change, no leaked sleeper", changeWakeup),
       ("frames: motion, legacy, unchanged and settle", frameProfilesAndSettle),
       ("frames: settle is not a repaint", settleIsNotARepaint),
+      ("frames: input without a repaint", settleWaitsForInput),
       ("frames: hard cap and encoder agreement", hardCapAndEncoders),
       ("wire: binary reply framing and params", replyFraming),
       ("focus cache: steady state, invalidation and lifetimes", focusCache),
       ("focus observer: callback, fallback and workspace", focusObserver),
       ("lanes: per-window order and independence", lanes),
+      ("requests: expired and abandoned ones never start", lateRequests),
+      ("keys: positions on other keyboard layouts", keyboardLayouts),
       ("snapshot: document order across concurrent web views", snapshotDocumentOrder),
       ("snapshot: scopes", snapshotScopes),
       ("snapshot: query, interactive, depth and limit", snapshotFilters),
       ("snapshot: options and line format", snapshotOptions),
+      ("snapshot: what changed", snapshotChanges),
       ("meter: classification, sampling and ring", meter),
       ("app info", appInfoLookup),
+      ("workbook: places, names and guarded expressions", workbookPlaces),
+      ("workbook: cell shapes, errors and blanks", workbookCells),
     ]
     var failed = 0
     for (name, test) in tests {

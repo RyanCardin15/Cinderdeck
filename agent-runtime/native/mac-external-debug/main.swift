@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 import Foundation
 import ScreenCaptureKit
 
@@ -17,6 +18,16 @@ import ScreenCaptureKit
 // the raw JPEG bytes that follow it.
 enum Failure: String, Error {
   case screen_permission, accessibility_permission, target_missing, invalid_command, unavailable, app_missing
+  case timeout
+}
+/// A failure with the words that let an agent do something about it.
+struct Refusal: Error {
+  let code: Failure
+  let detail: String
+  init(_ code: Failure, _ detail: String) {
+    self.code = code
+    self.detail = detail
+  }
 }
 
 // MARK: Output
@@ -75,6 +86,11 @@ struct Params: @unchecked Sendable {
   func int(_ key: String) -> Int? { self[key] as? Int }
   func double(_ key: String) -> Double? { self[key] as? Double }
   func bool(_ key: String) -> Bool? { self[key] as? Bool }
+  /// Fails once the caller has been told this request timed out. It may have asked again
+  /// by then, so nothing may be changed on its behalf any more.
+  func checkDeadline() throws {
+    if let deadline = double("deadline"), epochMilliseconds() >= deadline { throw Failure.timeout }
+  }
 }
 
 /// A reply is one JSON object, optionally followed by raw bytes it announces.
@@ -104,29 +120,28 @@ final class Locked<Value>: @unchecked Sendable {
   }
 }
 
-/// Runs work in order within each key while different keys run side by side. Work
-/// given several keys waits for, and is waited on by, each of them.
+/// Runs work in order within each key while different keys run side by side.
 final class Lanes: @unchecked Sendable {
   private let lock = NSLock()
   private var tails: [String: (id: UInt64, task: Task<Void, Never>)] = [:]
   private var issued: UInt64 = 0
 
-  func run(_ keys: [String], _ operation: @escaping @Sendable () async -> Void) {
+  func run(_ key: String, _ operation: @escaping @Sendable () async -> Void) {
     lock.lock()
-    let previous = keys.compactMap { tails[$0]?.task }
+    let previous = tails[key]?.task
     issued += 1
     let id = issued
     let task = Task.detached(priority: .userInitiated) {
-      for task in previous { await task.value }
+      await previous?.value
       await operation()
-      self.finished(keys, id)
+      self.finished(key, id)
     }
-    for key in keys { tails[key] = (id, task) }
+    tails[key] = (id, task)
     lock.unlock()
   }
-  private func finished(_ keys: [String], _ id: UInt64) {
+  private func finished(_ key: String, _ id: UInt64) {
     lock.lock()
-    for key in keys where tails[key]?.id == id { tails.removeValue(forKey: key) }
+    if tails[key]?.id == id { tails.removeValue(forKey: key) }
     lock.unlock()
   }
   /// Waits until every lane is empty.
@@ -139,7 +154,7 @@ final class Lanes: @unchecked Sendable {
   }
 }
 
-// US-layout virtual key codes.
+// Virtual key codes. The single characters are where a US layout has them.
 let keyCodes: [String: CGKeyCode] = [
   "Enter": 36, "Tab": 48, "Space": 49, "Escape": 53, "Backspace": 51, "Delete": 117,
   "ArrowLeft": 123, "ArrowRight": 124, "ArrowDown": 125, "ArrowUp": 126, "Home": 115, "End": 119,
@@ -151,6 +166,60 @@ let keyCodes: [String: CGKeyCode] = [
   "p": 35, "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44, "n": 45,
   "m": 46, ".": 47, "`": 50,
 ]
+
+/// The main-block key that gives `character` in a keyboard layout without Shift. With
+/// Command held some layouts differ: Cyrillic ones turn Latin, and "Dvorak - QWERTY ⌘" QWERTY.
+func keyCode(for character: String, layout: Data, command: Bool) -> CGKeyCode? {
+  layout.withUnsafeBytes { bytes in
+    guard let table = bytes.bindMemory(to: UCKeyboardLayout.self).baseAddress else { return nil }
+    for code in CGKeyCode(0)...50 {
+      var deadKeys: UInt32 = 0
+      var length = 0
+      var units = [UniChar](repeating: 0, count: 4)
+      let status = UCKeyTranslate(
+        table, code, UInt16(kUCKeyActionDown), command ? UInt32(cmdKey >> 8) : 0,
+        UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysMask), &deadKeys, units.count,
+        &length, &units)
+      if status == noErr, String(utf16CodeUnits: units, count: length) == character { return code }
+    }
+    return nil
+  }
+}
+/// The key for `key` on the keyboard layout in use. A character the layout has no plain key
+/// for keeps its US position.
+func currentKeyCode(_ key: String, command: Bool) -> CGKeyCode? {
+  guard let standard = keyCodes[key], key.count == 1 else { return keyCodes[key] }
+  // Text Input Sources may only be asked on the main thread.
+  let layout = DispatchQueue.main.sync { () -> Data? in
+    guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+      let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData)
+    else { return nil }
+    return Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue() as Data
+  }
+  return layout.flatMap { keyCode(for: key, layout: $0, command: command) } ?? standard
+}
+
+/// The app that would get a click at `point` in place of `pid`, if any. WindowServer
+/// decides, so click-through overlays do not count.
+func coveringApp(at point: CGPoint, pid: pid_t) -> String? {
+  let flipped = CGPoint(x: point.x, y: CGDisplayBounds(CGMainDisplayID()).height - point.y)
+  let number = DispatchQueue.main.sync {
+    MainActor.assumeIsolated { () -> Int in
+      // AppKit answers only once it is connected; this process stays out of the Dock.
+      if NSApp == nil { NSApplication.shared.setActivationPolicy(.prohibited) }
+      return NSWindow.windowNumber(at: flipped, belowWindowWithWindowNumber: 0)
+    }
+  }
+  guard number > 0,
+    let info = (CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(number))
+      as? [[String: Any]])?.first,
+    let owner = info[kCGWindowOwnerPID as String] as? Int32, owner != pid
+  else { return nil }
+  // A sandboxed app's open and save panels belong to a system service.
+  let app = NSRunningApplication(processIdentifier: owner)
+  if app?.bundleIdentifier?.hasPrefix("com.apple.appkit.xpc.") == true { return nil }
+  return info[kCGWindowOwnerName as String] as? String ?? "another app"
+}
 
 // MARK: Session
 
@@ -173,10 +242,12 @@ final class Session: @unchecked Sendable {
   private let pace: DispatchSourceTimer
   private let meter = Locked<ProcessMeter?>(nil)
   private let metricsMeter = Locked<ProcessMeter?>(nil)
+  private let closed = Locked(false)
   // Confined to `queue`.
   private var axWindow: AXUIElement?
   private var refs: [AXUIElement] = []
-  private var previousSnapshotByRoot: [String: [String]] = [:]
+  /// The last snapshot, which is what the next one may be compared with.
+  private var previous: (root: AXUIElement, options: SnapshotOptions, entries: [SnapshotEntry])?
   private var observer: FocusObserver?
   private var observerTriedAt = -Double.infinity
 
@@ -197,6 +268,9 @@ final class Session: @unchecked Sendable {
     pace.schedule(deadline: .distantFuture)
     pace.activate()
     frames.onTier = { [weak self] in self?.tierChanged() }
+    frames.onLost = { [weak capture] stream, error in
+      Task { await capture?.lost(stream, error) }
+    }
   }
   deinit { pace.cancel() }
 
@@ -228,7 +302,11 @@ final class Session: @unchecked Sendable {
     // the helper, and report the image as unavailable until one arrives.
     await frames.wait(after: 0, timeout: .seconds(3))
   }
+  /// Drops input that has not run yet. Called as soon as a detach arrives, which may be
+  /// long before its turn comes.
+  func close() { closed.withLock { $0 = true } }
   func stop() async {
+    close()
     pace.cancel()
     meter.withLock {
       $0?.stop()
@@ -244,6 +322,7 @@ final class Session: @unchecked Sendable {
       self.observer?.stop()
       self.observer = nil
       self.refs = []
+      self.previous = nil
       self.axWindow = nil
     }
   }
@@ -260,6 +339,8 @@ final class Session: @unchecked Sendable {
     default:
       guard Self.inputMethods.contains(method) else { throw Failure.invalid_command }
       frames.noteInput()
+      // Again once it is done: what follows waits for the repaint from here.
+      defer { frames.noteInput() }
       return .json(try await onQueue { try self.input(method, params) })
     }
   }
@@ -366,7 +447,9 @@ final class Session: @unchecked Sendable {
   private func element(_ ref: Any?) throws -> AXUIElement {
     guard let ref = ref as? String, ref.hasPrefix("e"), let index = Int(ref.dropFirst()),
       refs.indices.contains(index)
-    else { throw Failure.invalid_command }
+    else {
+      throw Refusal(.invalid_command, "The last snapshot has no such ref. Take a new snapshot.")
+    }
     return refs[index]
   }
   private func snapshot(_ params: Params) throws -> [String: Any] {
@@ -398,27 +481,19 @@ final class Session: @unchecked Sendable {
     if cached, result.refs.isEmpty, let stale = root, AXSource().node(stale) == nil {
       // The remembered element no longer answers; find the window again.
       axWindow = nil
-      result = outline(try resolveWindow())
+      root = try resolveWindow()
+      result = outline(root)
     }
     refs = result.refs
-    let wantDiff = params.bool("diff") == true
-    let rootKey = "\(options.scope.rawValue):\(params.string("ref") ?? "")"
-    let currentLines = result.text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-    let previousLines = previousSnapshotByRoot[rootKey]
-    previousSnapshotByRoot[rootKey] = currentLines
     var text = result.text
     var diffed = false
-    if wantDiff, let previousLines {
-      let prevSet = Set(previousLines)
-      let currSet = Set(currentLines)
-      let added = currentLines.filter { !prevSet.contains($0) }.map { "+ \($0)" }
-      let removed = previousLines.filter { !currSet.contains($0) }.map { "- \($0)" }
-      text =
-        added.isEmpty && removed.isEmpty
-        ? "(no accessibility changes)"
-        : (added + removed).joined(separator: "\n")
+    if params.bool("diff") == true, let root, let previous, CFEqual(previous.root, root),
+      previous.options == options
+    {
+      text = snapshotDiff(from: previous.entries, to: result.entries)
       diffed = true
     }
+    previous = root.map { ($0, options, result.entries) }
     return [
       "text": text, "elements": result.refs.count, "truncated": result.truncated,
       "cached": false, "diffed": diffed, "durationMs": wire(result.durationMs, digits: 1),
@@ -431,13 +506,34 @@ final class Session: @unchecked Sendable {
   private var isFrontmost: Bool {
     NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
   }
-  private func isFocused(_ selected: AXUIElement) -> Bool {
+  private func focusedWindow() -> (error: AXError, window: AXUIElement?) {
     var focused: CFTypeRef?
-    return isFrontmost
-      && AXUIElementCopyAttributeValue(
-        AXUIElementCreateApplication(pid), kAXFocusedWindowAttribute as CFString, &focused)
-        == .success
-      && focused.map { CFEqual($0, selected) } == true
+    let error = AXUIElementCopyAttributeValue(
+      AXUIElementCreateApplication(pid), kAXFocusedWindowAttribute as CFString, &focused)
+    guard let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return (error, nil) }
+    return (error, (focused as! AXUIElement))
+  }
+  private func isFocused(_ selected: AXUIElement) -> Bool {
+    isFrontmost && focusedWindow().window.map { CFEqual($0, selected) } == true
+  }
+  /// Says what keeps the window from taking input.
+  private func blocked() -> Refusal {
+    guard isFrontmost else {
+      let front = NSWorkspace.shared.frontmostApplication?.localizedName ?? "Another app"
+      return Refusal(.unavailable, "\(front) is in front of this window's app.")
+    }
+    let (error, focused) = focusedWindow()
+    if error == .cannotComplete {
+      return Refusal(.unavailable, "The app is not answering. It may be busy.")
+    }
+    guard let focused else {
+      return Refusal(.unavailable, "The app did not give this window the keyboard.")
+    }
+    let title = axTitle(focused)
+    return Refusal(
+      .unavailable,
+      (title.isEmpty ? "Another window or dialog of this app" : SnapshotLine.quoted(title, 120))
+        + " has the keyboard. Finish or close it, then retry.")
   }
   /// Subscribes to the app's focus changes; retried occasionally while it fails.
   private func observe() {
@@ -471,20 +567,68 @@ final class Session: @unchecked Sendable {
     guard AXUIElementPerformAction(selected, kAXRaiseAction as CFString) == .success else {
       // The remembered element may have outlived its window; resolve it afresh next time.
       axWindow = nil
-      throw Failure.unavailable
+      throw blocked()
     }
     NSRunningApplication(processIdentifier: pid)?.activate()
     let deadline = ContinuousClock.now.advanced(by: .milliseconds(800))
     while true {
       stamp = focus.stamp
       if isFocused(selected) { break }
-      guard ContinuousClock.now < deadline else { throw Failure.unavailable }
+      guard ContinuousClock.now < deadline else { throw blocked() }
       // The app's own focus notification ends this wait early; otherwise poll.
       focus.awaitChange(from: stamp, timeout: 0.01)
     }
     focus.verify(stamp)
   }
+  /// Input changes things, so it stops the moment nobody is waiting for it.
+  private func checkWanted(_ params: Params) throws {
+    try params.checkDeadline()
+    if closed.withLock({ $0 }) { throw Failure.target_missing }
+  }
+  /// Keys go to whichever window has the keyboard, not to a position, so every one of them
+  /// needs this. Costs no Accessibility call while nothing has changed.
+  private func requireKeyboard(_ params: Params) throws {
+    for _ in 0..<10 {
+      guard isFrontmost else { throw blocked() }
+      if focus.isVerified { return }
+      let stamp = focus.stamp
+      let selected = try resolveWindow()
+      let (error, focused) = focusedWindow()
+      if let focused {
+        guard CFEqual(focused, selected) else { throw blocked() }
+        focus.verify(stamp)
+        return
+      }
+      // Too busy to say, as during a long calculation. That is not a lost keyboard.
+      guard error == .cannotComplete else { throw blocked() }
+      try checkWanted(params)
+    }
+    throw blocked()
+  }
+  /// Accessibility delivers a press to the element itself, wherever its window is, so this
+  /// neither raises the window nor moves the pointer.
+  private func press(_ params: Params) throws -> [String: Any] {
+    guard AXIsProcessTrusted() else { throw Failure.accessibility_permission }
+    let element = try element(params["ref"])
+    let at = epochMilliseconds()
+    switch AXUIElementPerformAction(element, kAXPressAction as CFString) {
+    case .success: return ["accepted": true, "at": at]
+    case .actionUnsupported:
+      throw Refusal(.invalid_command, "That element cannot be pressed. Click it instead.")
+    case .invalidUIElement:
+      throw Refusal(.invalid_command, "That element is gone. Take a new snapshot.")
+    case .cannotComplete:
+      // A button that opens a modal dialog answers only when the dialog closes.
+      throw Refusal(
+        .unavailable,
+        "The app has not finished that press. It may have opened a dialog: take a snapshot before pressing again."
+      )
+    default: throw Failure.unavailable
+    }
+  }
   private func input(_ method: String, _ params: Params) throws -> [String: Any] {
+    try checkWanted(params)
+    if method == "Native.press" { return try press(params) }
     // AppKit WebKit views require the selected window to be key before native
     // mouse/keyboard dispatch. Make that activation explicit in UI. While the
     // window stays verified as key, this costs no Accessibility call at all.
@@ -505,8 +649,10 @@ final class Session: @unchecked Sendable {
     }
     // Wall-clock time of the first dispatched event, for latency measurement.
     var at: Double?
-    func post(_ event: CGEvent?, extra: CGEventFlags = []) throws {
-      guard isFrontmost, let event else { throw Failure.unavailable }
+    /// Sends one event whatever has changed since the last, as letting go of a key or a
+    /// button must. Everything else goes through `post`.
+    func send(_ event: CGEvent?, extra: CGEventFlags = []) {
+      guard let event else { return }
       if at == nil { at = epochMilliseconds() }
       event.flags = flags.union(extra)
       event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(windowID))
@@ -514,31 +660,47 @@ final class Session: @unchecked Sendable {
         .mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(windowID))
       event.post(tap: .cghidEventTap)
     }
+    func post(_ event: CGEvent?, extra: CGEventFlags = []) throws {
+      guard event != nil else { throw Failure.unavailable }
+      try checkWanted(params)
+      guard isFrontmost else { throw blocked() }
+      send(event, extra: extra)
+    }
     func point(_ xKey: String, _ yKey: String) throws -> CGPoint {
       guard let x = params.double(xKey), let y = params.double(yKey), x.isFinite, y.isFinite,
         (0...1).contains(x), (0...1).contains(y)
       else { throw Failure.invalid_command }
-      return CGPoint(x: frame.minX + x * frame.width, y: frame.minY + y * frame.height)
+      return try uncovered(CGPoint(x: frame.minX + x * frame.width, y: frame.minY + y * frame.height))
     }
     func target() throws -> CGPoint {
       guard params["ref"] != nil else { return try point("x", "y") }
       // Resolve the element's current position so scrolling since the snapshot is harmless.
-      guard let rect = axFrame(try element(params["ref"])), rect.width > 0, rect.height > 0,
-        frame.contains(CGPoint(x: rect.midX, y: rect.midY))
-      else { throw Failure.invalid_command }
-      return CGPoint(x: rect.midX, y: rect.midY)
+      guard let rect = axFrame(try element(params["ref"])), rect.width > 0, rect.height > 0 else {
+        throw Refusal(.invalid_command, "That element is gone. Take a new snapshot.")
+      }
+      let middle = CGPoint(x: rect.midX, y: rect.midY)
+      guard frame.contains(middle) else {
+        throw Refusal(.invalid_command, "That element is outside the window. Scroll to it first.")
+      }
+      return try uncovered(middle)
+    }
+    /// Pointer events go to whatever is on screen at a point. A window that was raised just
+    /// now may take a moment to get there.
+    func uncovered(_ point: CGPoint) throws -> CGPoint {
+      let deadline = ContinuousClock.now.advanced(by: .milliseconds(250))
+      while let owner = coveringApp(at: point, pid: pid) {
+        guard ContinuousClock.now < deadline else {
+          throw Refusal(.unavailable, "A window of \(owner) covers that point.")
+        }
+        usleep(20_000)
+      }
+      return point
     }
     func mouse(_ type: CGEventType, _ at: CGPoint, _ button: CGMouseButton = .left) -> CGEvent? {
       CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: at, mouseButton: button)
     }
     switch method {
     case "Native.focus": break
-    case "Native.press":
-      at = epochMilliseconds()
-      let result = AXUIElementPerformAction(try element(params["ref"]), kAXPressAction as CFString)
-      guard result == .success else {
-        throw result == .actionUnsupported ? Failure.invalid_command : Failure.unavailable
-      }
     case "Native.move":
       try post(mouse(.mouseMoved, try target()))
     case "Native.scroll":
@@ -562,7 +724,7 @@ final class Session: @unchecked Sendable {
         down?.setIntegerValueField(.mouseEventClickState, value: Int64(click))
         up?.setIntegerValueField(.mouseEventClickState, value: Int64(click))
         try post(down)
-        try post(up)
+        send(up)
       }
     case "Native.drag":
       let from = try point("x", "y")
@@ -580,32 +742,48 @@ final class Session: @unchecked Sendable {
         }
         try post(mouse(.leftMouseUp, to))
       } catch {
-        // Never leave the system mouse button held down.
-        mouse(.leftMouseUp, to)?.post(tap: .cghidEventTap)
+        // Never leave the system mouse button held down, and never finish a drop that was
+        // given up: go back to where it began first.
+        send(mouse(.leftMouseDragged, from))
+        send(mouse(.leftMouseUp, from))
         throw error
       }
     case "Native.type":
       guard let text = params.string("text"), text.utf16.count <= 4000 else {
         throw Failure.invalid_command
       }
-      // Chunk UTF-16 only at Swift Character boundaries; never alter the user's clipboard.
-      for character in text {
-        let units = Array(String(character).utf16)
-        let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)
-        let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false)
-        units.withUnsafeBufferPointer { buffer in
-          down?.keyboardSetUnicodeString(
-            stringLength: buffer.count, unicodeString: buffer.baseAddress!)
-          up?.keyboardSetUnicodeString(
-            stringLength: buffer.count, unicodeString: buffer.baseAddress!)
+      var typed = 0
+      do {
+        // Chunk UTF-16 only at Swift Character boundaries; never alter the user's clipboard.
+        for character in text {
+          let units = Array(String(character).utf16)
+          let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)
+          let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false)
+          units.withUnsafeBufferPointer { buffer in
+            down?.keyboardSetUnicodeString(
+              stringLength: buffer.count, unicodeString: buffer.baseAddress!)
+            up?.keyboardSetUnicodeString(
+              stringLength: buffer.count, unicodeString: buffer.baseAddress!)
+          }
+          try requireKeyboard(params)
+          try post(down)
+          send(up)
+          typed += 1
+          if character.isNewline || character == "\t" {
+            // This enters a cell or sends a form, and either can open an alert. Ask the app
+            // itself before the next character instead of trusting what was last known.
+            usleep(5_000)
+            focus.invalidate()
+          }
         }
-        try post(down)
-        try post(up)
+      } catch let refusal as Refusal {
+        throw Refusal(
+          refusal.code, "\(refusal.detail) \(typed) of \(text.count) characters were typed.")
       }
     case "Native.key":
-      guard let key = params.string("key"), let code = keyCodes[key] else {
-        throw Failure.invalid_command
-      }
+      guard let key = params.string("key"),
+        let code = currentKeyCode(key, command: flags.contains(.maskCommand))
+      else { throw Failure.invalid_command }
       // AppKit marks arrows and other function keys with these flags; Excel's
       // selection-extending shortcuts depend on them.
       let extra: CGEventFlags =
@@ -614,8 +792,9 @@ final class Session: @unchecked Sendable {
         : (key.count > 1 && key.hasPrefix("F"))
           || ["Home", "End", "PageUp", "PageDown", "Delete"].contains(key)
           ? .maskSecondaryFn : []
+      try requireKeyboard(params)
       try post(CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true), extra: extra)
-      try post(CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false), extra: extra)
+      send(CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false), extra: extra)
     default: throw Failure.invalid_command
     }
     return ["accepted": true, "at": at ?? epochMilliseconds()]
@@ -630,34 +809,46 @@ final class Helper: @unchecked Sendable {
     "Native.frame", "Native.timeline", "Native.metrics", "Native.list", "Native.open",
     "Native.permissions", "Native.appInfo",
   ]
+  /// Cell blocks travel in requests, so a workbook edit can be far longer than any other.
+  static let maximumLine = 8_000_000
   private let sessions = Locked<[String: Session]>([:])
   private let lanes = Lanes()
+  private let stopping = Locked(false)
+  private let excel: @Sendable (String, Params) async throws -> Reply
+
+  init(
+    excel: @escaping @Sendable (String, Params) async throws -> Reply = { [bridge = ExcelBridge()] in
+      try await bridge.call($0, $1)
+    }
+  ) { self.excel = excel }
 
   private func session(_ targetID: String) -> Session? { sessions.withLock { $0[targetID] } }
 
   func receive(_ line: String) {
-    guard line.utf8.count < 32_000, let bytes = line.data(using: .utf8),
+    guard line.utf8.count < Self.maximumLine, let bytes = line.data(using: .utf8),
       let command = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
       let id = command["id"] as? Int, let method = command["method"] as? String
     else { return }
     dispatch(id, method, Params(command["params"] as? [String: Any] ?? [:]))
   }
-  /// Each window has its own lane, so a slow snapshot of one never holds up input
-  /// to another. Attaching and detaching also take the shared lane, which keeps
-  /// the session table consistent without slowing any attached window.
+  /// Each window has its own lane, so a slow snapshot, or a stream that will not start or
+  /// stop, never holds up another window. Workbook calls share one: a call waits here, where
+  /// it can still be refused, until the one before it is done.
   func dispatch(_ id: Int, _ method: String, _ params: Params) {
-    let target = "target:" + (params.string("targetId") ?? "")
     if Self.unordered.contains(method) {
       Task.detached(priority: .userInitiated) { await self.handle(id, method, params) }
-    } else if method == "Native.attach" || method == "Native.detach" {
-      lanes.run([target, "sessions"]) { await self.handle(id, method, params) }
-    } else {
-      // Raise the capture rate now, without waiting for this input's turn.
-      if Session.inputMethods.contains(method) {
-        session(params.string("targetId") ?? "")?.frames.noteInput()
-      }
-      lanes.run([target]) { await self.handle(id, method, params) }
+      return
     }
+    let session = session(params.string("targetId") ?? "")
+    if method == "Native.detach" {
+      session?.close()
+    } else if Session.inputMethods.contains(method) {
+      // Raise the capture rate now, without waiting for this input's turn.
+      session?.frames.noteInput()
+    }
+    let lane =
+      method.hasPrefix("Excel.") ? "excel" : "target:" + (params.string("targetId") ?? "")
+    lanes.run(lane) { await self.handle(id, method, params) }
   }
   func handle(_ id: Int, _ method: String, _ params: Params) async {
     do {
@@ -665,10 +856,20 @@ final class Helper: @unchecked Sendable {
         throw Failure.unavailable
       }
       emitMessage(message.line, message.payload)
+    } catch let error as ExcelFailure {
+      emit(["id": id, "error": error.code, "detail": error.detail])
+    } catch let error as Refusal {
+      emit(["id": id, "error": error.code.rawValue, "detail": error.detail])
     } catch { emit(["id": id, "error": (error as? Failure)?.rawValue ?? "unavailable"]) }
   }
   func run(_ method: String, _ params: Params) async throws -> Reply {
     let targetID = params.string("targetId") ?? ""
+    // It is never too late to let go of a window.
+    if method != "Native.detach" {
+      try params.checkDeadline()
+      if stopping.withLock({ $0 }) { throw Failure.unavailable }
+    }
+    if method.hasPrefix("Excel.") { return try await excel(method, params) }
     switch method {
     case "Native.open":
       // Resolve installed apps by identity, never arbitrary executable paths or URLs.
@@ -681,7 +882,9 @@ final class Helper: @unchecked Sendable {
       }
       let configuration = NSWorkspace.OpenConfiguration()
       configuration.createsNewApplicationInstance = false
-      configuration.activates = true
+      // Attaching to an app that is already open leaves the user where they are.
+      configuration.activates =
+        NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty
       let app = try await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
       // Office cold launches can take many seconds before the first window.
       let deadline = ContinuousClock.now.advanced(by: .seconds(app.isFinishedLaunching ? 4 : 25))
@@ -704,17 +907,21 @@ final class Helper: @unchecked Sendable {
       }
       return .json(appInfo(bundleID: bundleID))
     case "Native.attach":
-      guard sessions.withLock({ $0[targetID] == nil && $0.count < 16 }) else {
-        throw Failure.invalid_command
-      }
       let session = try Session(id: targetID)
+      // Windows start side by side, so the place is taken before the start, not after it.
+      let listed = sessions.withLock { sessions in
+        guard sessions[targetID] == nil, sessions.count < 16 else { return false }
+        sessions[targetID] = session
+        return true
+      }
+      guard listed else { throw Failure.invalid_command }
       do {
         try await session.start()
       } catch {
         await session.stop()
+        _ = sessions.withLock { $0.removeValue(forKey: targetID) }
         throw error
       }
-      sessions.withLock { $0[targetID] = session }
       return .json(["attached": true])
     case "Native.detach":
       await sessions.withLock { $0.removeValue(forKey: targetID) }?.stop()
@@ -724,8 +931,11 @@ final class Helper: @unchecked Sendable {
       return try await session.command(method, params)
     }
   }
-  /// Stdin closed: let queued work finish, then release every stream.
+  /// Stdin closed: nobody is waiting any more. Let what is running finish, drop the rest,
+  /// then release every stream.
   func shutdown() async {
+    stopping.withLock { $0 = true }
+    for session in sessions.withLock({ Array($0.values) }) { session.close() }
     await lanes.drain()
     for session in sessions.withLock({ Array($0.values) }) { await session.stop() }
   }

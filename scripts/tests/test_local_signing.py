@@ -41,13 +41,17 @@ elif command == 'node':
         output = pathlib.Path(args[args.index('--output-dir') + 1])
         shell = output / 'Cinderdeck.app/Contents'
         (shell / 'MacOS').mkdir(parents=True)
+        (shell / 'Frameworks/Cinderdeck Helper.app').mkdir(parents=True)
         executable = shell / 'MacOS/Cinderdeck'
         executable.write_text('#!/bin/sh\nexit 0\n')
         executable.chmod(0o755)
         with (shell / 'Info.plist').open('wb') as info:
             plistlib.dump({'CFBundleIdentifier': 'com.ryancardin.cinderdeck.runtime', 'CFBundleExecutable': 'Cinderdeck'}, info)
 elif command == 'npm':
-    pathlib.Path('node_modules').mkdir(exist_ok=True)
+    pnpm = pathlib.Path(args[args.index('--prefix') + 1]) / 'node_modules/.bin/pnpm'
+    pnpm.parent.mkdir(parents=True, exist_ok=True)
+    pnpm.write_text('#!/bin/sh\nexit 0\n')
+    pnpm.chmod(0o755)
 elif command == 'lipo':
     print('arm64')
 elif command == 'cargo':
@@ -71,8 +75,12 @@ elif command == 'xcodebuild':
 elif command == 'codesign':
     if '--display' in args:
         sys.exit(0)
+    if '--entitlements' in args and args[-1].endswith('/Cinderdeck Helper.app'):
+        pathlib.Path(os.environ['CINDERDECK_DERIVED_DATA_PATH'], 'electron-helper-entitlements.plist').write_bytes(pathlib.Path(args[args.index('--entitlements') + 1]).read_bytes())
     if '--entitlements' in args and args[-1].endswith('/Cinderdeck.app'):
-        pathlib.Path(os.environ['CINDERDECK_DERIVED_DATA_PATH'], 'signed-entitlements.plist').write_bytes(pathlib.Path(args[args.index('--entitlements') + 1]).read_bytes())
+        # The runtime sits inside the app, under the same name.
+        name = 'runtime-entitlements.plist' if '/Resources/Cinderdeck.app' in args[-1] else 'signed-entitlements.plist'
+        pathlib.Path(os.environ['CINDERDECK_DERIVED_DATA_PATH'], name).write_bytes(pathlib.Path(args[args.index('--entitlements') + 1]).read_bytes())
     if '--verify' in args:
         if '-R=anchor apple generic' in args:
             sys.exit(0 if os.environ.get('SIGNING_TEST_APPLE_IDENTITY') else 1)
@@ -110,7 +118,7 @@ class LocalSigningTests(unittest.TestCase):
         runtime = self.directory / 'agent-runtime'
         (runtime / 'scripts').mkdir(parents=True)
         (runtime / 'scripts/build-desktop-artifact.ts').touch()
-        (runtime / 'package.json').write_text('{"packageManager":"pnpm@11.10.0"}')
+        (runtime / 'package.json').write_text('{"packageManager":"pnpm@11.10.0","engines":{"node":"26.15.1"}}')
         self.env = dict(os.environ)
         self.env.update({
             'PATH': str(self.bin) + os.pathsep + os.environ['PATH'],
@@ -132,6 +140,9 @@ class LocalSigningTests(unittest.TestCase):
         if not self.calls_file.exists():
             return []
         return [json.loads(line) for line in self.calls_file.read_text().splitlines()]
+
+    def signed(self, name):
+        return plistlib.loads((self.directory / f'derived data/{name}-entitlements.plist').read_bytes())
 
     def assert_no_install_side_effects(self):
         self.assertFalse(any(call[0] in ['open', 'tccutil'] for call in self.calls()))
@@ -158,6 +169,14 @@ class LocalSigningTests(unittest.TestCase):
         self.assertEqual((shell / 'Resources' / info['CFBundleIconFile']).read_bytes(), b'fixture cinderdeck icon')
         entitlements = plistlib.loads((self.directory / 'derived data/signed-entitlements.plist').read_bytes())
         self.assertTrue(entitlements['com.apple.security.cs.disable-library-validation'])
+        # Working with Excel needs all of this: without the entitlement or the usage string
+        # macOS refuses Apple Events from a hardened app, and never asks the user.
+        automation = 'com.apple.security.automation.apple-events'
+        self.assertTrue(entitlements[automation])
+        self.assertTrue(self.signed('runtime')[automation])
+        self.assertNotIn(automation, self.signed('electron-helper'))
+        usage = plistlib.loads((ROOT / 'Cinderdeck/Resources/Info.plist').read_bytes())
+        self.assertIn('workbooks', usage['NSAppleEventsUsageDescription'])
         self.assert_no_install_side_effects()
 
     def test_apple_identity_keeps_library_validation_enabled(self):

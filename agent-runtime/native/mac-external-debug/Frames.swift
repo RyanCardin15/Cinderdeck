@@ -423,6 +423,9 @@ enum FrameRead {
 
 final class Frames: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
   static let settleDelay = Duration.milliseconds(150)
+  /// How long after input a newer sequence has to mean a repaint: a little more than the
+  /// wait a read uses to see what its input did.
+  static let inputQuiet = 700.0
 
   let targetID: String
   /// Wakes frame reads waiting for a newer sequence.
@@ -431,6 +434,8 @@ final class Frames: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Senda
   let changeGate = CounterGate()
   /// Called outside the lock whenever the capture tier changes.
   var onTier: (@Sendable () -> Void)?
+  /// Called when the stream in use ends without being asked to.
+  var onLost: (@Sendable (ObjectIdentifier, NSError) -> Void)?
 
   private let lock = NSLock()
   // The latest complete frame stays a pixel buffer until someone reads it, so an
@@ -441,6 +446,8 @@ final class Frames: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Senda
   /// Sequence created by a settle bump: the same pixels, always encoded at full scale.
   private var settled = 0
   private var settleTask: Task<Void, Never>?
+  /// The latest input, and the newest frame there was at that time.
+  private var input = (at: -Double.infinity, sequence: 0)
   private var cache: [EncodeProfile: (sequence: Int, scale: Double, data: Data)] = [:]
   private var encodes = 0
   private var skippedUnchanged = 0
@@ -478,7 +485,12 @@ final class Frames: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Senda
     if changed { onTier?() }
   }
   /// Never blocks: input raises the tier and returns; the stream follows on its own.
-  func noteInput() { pace { $0.input(at: $1) } }
+  func noteInput() {
+    lock.lock()
+    input = (monotonicMilliseconds(), sequence)
+    lock.unlock()
+    pace { $0.input(at: $1) }
+  }
   func noteRead(interactive: Bool) { pace { $0.read(at: $1, interactive: interactive) } }
   func setPaused(_ paused: Bool) { pace { $0.setPaused(paused, at: $1) } }
   func tick() { pace { $0.tick(at: $1) } }
@@ -580,7 +592,7 @@ final class Frames: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Senda
     lock.unlock()
     // A parked or replaced stream stopping is expected.
     guard current else { return }
-    fail(code: (error as NSError).code, domain: (error as NSError).domain)
+    onLost?(ObjectIdentifier(stream), error as NSError)
   }
 
   // MARK: Capture
@@ -710,10 +722,10 @@ final class Frames: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Senda
 
   /// After a motion frame is served and nothing newer arrives, offer the same pixels
   /// once more at full resolution. Call with the lock held.
-  private func scheduleSettle(after served: Int) {
+  private func scheduleSettle(after served: Int, delay: Duration = Frames.settleDelay) {
     settleTask?.cancel()
     settleTask = Task.detached(priority: .utility) { [weak self] in
-      try? await Task.sleep(for: Frames.settleDelay)
+      try? await Task.sleep(for: delay)
       guard !Task.isCancelled else { return }
       self?.settle(served)
     }
@@ -721,6 +733,14 @@ final class Frames: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Senda
   private func settle(_ served: Int) {
     lock.lock()
     guard !stopped, sequence == served, pixel != nil else {
+      lock.unlock()
+      return
+    }
+    // Input has not led to a repaint yet. The same pixels under a newer sequence would be
+    // taken for its result, so they wait until nobody is looking for one.
+    let quiet = input.at + Self.inputQuiet - monotonicMilliseconds()
+    if input.sequence == served, quiet > 0 {
+      scheduleSettle(after: served, delay: .milliseconds(Int(quiet.rounded(.up))))
       lock.unlock()
       return
     }
@@ -746,6 +766,21 @@ final class Frames: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Senda
 }
 
 // MARK: Stream
+
+/// Runs work that may never return and stops waiting for it at the limit. False if it was
+/// still running by then; it is left to finish on its own.
+@discardableResult
+func finishes(within limit: Duration, _ work: @escaping @Sendable () async -> Void) async -> Bool {
+  let done = Locked(false)
+  let gate = CounterGate()
+  Task.detached {
+    await work()
+    done.withLock { $0 = true }
+    gate.advance(to: 1)
+  }
+  await gate.wait(after: 0, timeout: limit)
+  return done.withLock { $0 }
+}
 
 /// Owns the ScreenCaptureKit stream for one window and keeps it matching the
 /// pacer's tier and the window's size. Requests never queue behind each other:
@@ -774,6 +809,7 @@ actor Capture {
   private var pump: Task<Void, Never>?
   private var failure: Failure?
   private var checkedAt = -Double.infinity
+  private var lostAt = -Double.infinity
   private var closed = false
 
   init(pid: pid_t, windowID: CGWindowID, frames: Frames) {
@@ -791,8 +827,15 @@ actor Capture {
   /// Waits until the stream matches what is wanted, as a benchmark needs before timing.
   func converge() async throws {
     kick()
-    await pump?.value
+    guard await settled(within: .seconds(5)) else {
+      throw Refusal(.timeout, "macOS did not start or stop capturing this window in time.")
+    }
     if let failure { throw failure }
+  }
+  /// Waits for the loop, but not for ever: a ScreenCaptureKit call can fail to return.
+  private func settled(within limit: Duration) async -> Bool {
+    guard let pump else { return true }
+    return await finishes(within: limit) { await pump.value }
   }
   /// Per frame read. Returns true when the read had to wait for a rebuilt stream.
   func ensure() async throws -> Bool {
@@ -819,8 +862,31 @@ actor Capture {
   }
   func shutdown() async {
     closed = true
+    // A start that outlasts this is taken down by the loop once it returns.
+    if await settled(within: .seconds(2)) { await halt() }
+  }
+  /// The stream ended by itself. Sleep, a display change or a restart of the capture service
+  /// does that to windows that are still there, so start once more before giving up.
+  func lost(_ id: ObjectIdentifier, _ error: NSError) async {
     await pump?.value
-    await halt()
+    guard !closed, let stream, ObjectIdentifier(stream) == id else { return }
+    self.stream = nil
+    applied = nil
+    filter = nil
+    frames.retire(id)
+    let now = monotonicMilliseconds()
+    let recent = now - lostAt < 10_000
+    lostAt = now
+    // The user's own "Stop sharing" is an answer, not an accident.
+    if error.code != SCStreamError.Code.userStopped.rawValue, !recent {
+      try? await Task.sleep(for: .seconds(1))
+      if (try? measure()) != nil {
+        kick()
+        await pump?.value
+        if failure == nil { return }
+      }
+    }
+    if !closed { frames.fail(code: error.code, domain: error.domain) }
   }
 
   private func measure() throws {
@@ -849,6 +915,7 @@ actor Capture {
         break
       }
     }
+    if closed { await halt() }
     pump = nil
   }
   private func bring(to shape: Shape) async throws {
@@ -893,7 +960,7 @@ actor Capture {
     guard let stream else { return }
     self.stream = nil
     frames.retire(ObjectIdentifier(stream))
-    try? await stream.stopCapture()
+    await finishes(within: .seconds(2)) { try? await stream.stopCapture() }
   }
   private func discover() async throws {
     guard

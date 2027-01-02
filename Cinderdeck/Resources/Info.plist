@@ -55,6 +55,8 @@
 	<true/>
 	<key>NSScreenCaptureUsageDescription</key>
 	<string>Cinderdeck needs screen recording permission to capture screenshots and record your screen.</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>Cinderdeck reads and edits the workbooks you ask an agent to work on.</string>
 	<key>SUFeedURL</key>
 	<string>https://raw.githubusercontent.com/RyanCardin15/Cinderdeck/main/appcast.xml</string>
 	<key>SUPublicEDKey</key>

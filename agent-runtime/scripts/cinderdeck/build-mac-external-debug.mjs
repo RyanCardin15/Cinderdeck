@@ -115,6 +115,7 @@ console.log(
   `[cinderdeck-mac-external-debug] Compiling ${sources.length} Swift files in ${NodePath.relative(root, sourceDir)} (${archs.join(" + ")}) -> ${output}`,
 );
 
+const entitlements = `${output}.entitlements`;
 const slicePaths = archs.length > 1 ? archs.map((arch) => `${output}.${arch}`) : [output];
 
 try {
@@ -130,9 +131,20 @@ try {
     });
   }
 
-  NodeChildProcess.execFileSync("/usr/bin/codesign", ["--force", "--sign", "-", output], {
-    stdio: "inherit",
-  });
+  // Packaging signs this again with the hardened runtime and keeps these entitlements.
+  // Without this one macOS then refuses every Apple Event to Excel, without asking the user.
+  NodeFS.writeFileSync(
+    entitlements,
+    `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>com.apple.security.automation.apple-events</key><true/></dict></plist>
+`,
+  );
+  NodeChildProcess.execFileSync(
+    "/usr/bin/codesign",
+    ["--force", "--sign", "-", "--entitlements", entitlements, output],
+    { stdio: "inherit" },
+  );
 
   const stat = NodeFS.statSync(output);
   const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(2);
@@ -140,6 +152,7 @@ try {
     `[cinderdeck-mac-external-debug] Built & ad-hoc signed ${output} (${(stat.size / 1024).toFixed(1)} KB, ${archs.join("+")}) in ${elapsedSec}s`,
   );
 } finally {
+  NodeFS.rmSync(entitlements, { force: true });
   if (archs.length > 1) {
     for (const slicePath of slicePaths) {
       NodeFS.rmSync(slicePath, { force: true });
