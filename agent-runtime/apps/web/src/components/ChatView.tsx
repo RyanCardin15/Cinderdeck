@@ -43,6 +43,7 @@ import {
 import { useTimelineRewind } from "./chat/useTimelineRewind";
 import { useThreadLifecycle } from "./chat/useThreadLifecycle";
 import { useRightPanelActions } from "./chat/useRightPanelActions";
+import { resolveExternalAppProfiles } from "@t3tools/contracts/excel";
 import { useAgentExcelSessions } from "./excel/useAgentExcelSessions";
 import { type TerminalLaunchContext, useChatTerminalActions } from "./chat/useChatTerminalActions";
 import { useComposerSend } from "./chat/useComposerSend";
@@ -4236,7 +4237,10 @@ export default function ChatView(props: ChatViewProps) {
     focusComposer: scheduleComposerFocusStable,
   };
 
-  useAgentExcelSessions(activeThreadRef, !embedded && !backgroundThread);
+  const excelIntegrationEnabled = useClientSettings((settings) =>
+    resolveExternalAppProfiles(settings.externalAppProfiles).some((profile) => profile.enabled),
+  );
+  useAgentExcelSessions(activeThreadRef, !embedded && !backgroundThread && excelIntegrationEnabled);
 
   if (!activeThread) {
     return embedded ? null : <NoActiveThreadState />;
@@ -4250,7 +4254,7 @@ export default function ChatView(props: ChatViewProps) {
       threadRef={activeThreadRef}
       serverThreadRef={routeKind === "server" ? routeThreadRef : null}
       environmentId={activeThread.environmentId}
-      visible={rightPanelOpen}
+      visible={rightPanelOpen && !backgroundThread}
       composerDraftTarget={composerDraftTarget}
       keybindings={keybindings}
       previewScripts={activeProject ? activeProjectScripts : undefined}
@@ -5238,7 +5242,7 @@ export default function ChatView(props: ChatViewProps) {
           pullRequestAvailable={pullRequestSurfaceAvailable}
           pullRequestsAvailable={linkedItemsSurfaceAvailable}
           deviceAvailable={activeThreadRef !== null}
-          excelAvailable={activeThreadRef !== null}
+          excelAvailable={activeThreadRef !== null && excelIntegrationEnabled}
           subagentsAvailable={subagentsSurfaceAvailable}
           subagentsStatus={subagentsTabStatus}
           sideChatAvailable={sideChat.available}

@@ -15,9 +15,11 @@ import {
 import { useState } from "react";
 
 import { Button } from "~/components/ui/button";
+import { Input } from "~/components/ui/input";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
 import type { ComposerThreadTarget } from "~/composerDraftStore";
 import { useComposerHandleContext } from "~/composerHandleContext";
-import { excelEnvironment } from "~/state/excel";
+import { excelEnvironment, useExcelCanOperate } from "~/state/excel";
 import { useAtomCommand } from "~/state/use-atom-command";
 
 import {
@@ -28,7 +30,6 @@ import {
 import { buildBatchingPrompt, stageExcelAgentPrompt } from "./excelAgentPrompts";
 import styles from "./excelStudio.module.css";
 import { selectExcelStudioThread, useExcelStudioStore } from "./useExcelStudioStore";
-import { useSyncExcelProbeStream } from "./useSyncExcelProbeStream";
 
 type NetFilter = "all" | "api" | "resources" | "failed";
 
@@ -52,7 +53,6 @@ const formatBytes = (value: number) =>
 export function ExcelTelemetryPanel({
   threadRef,
   composerDraftTarget,
-  visible = true,
   onOpenDoctor,
 }: {
   readonly threadRef: ScopedThreadRef;
@@ -63,8 +63,8 @@ export function ExcelTelemetryPanel({
   const gt = useGT();
   const resolve = useMessages();
   const composerRef = useComposerHandleContext();
+  const canOperate = useExcelCanOperate(threadRef.environmentId);
   const probe = useAtomCommand(excelEnvironment.probe, { reportFailure: false });
-  useSyncExcelProbeStream(threadRef, visible, true);
   const studio = useExcelStudioStore((state) => selectExcelStudioThread(state, threadRef));
 
   const [runSort, setRunSort] = useState<"newest" | "slowest">("newest");
@@ -77,7 +77,7 @@ export function ExcelTelemetryPanel({
 
   const draftTarget = composerDraftTarget ?? threadRef;
 
-  const diagnostics = analyzeOfficeDiagnostics(studio.events, studio.diagnostics);
+  const diagnostics = analyzeOfficeDiagnostics(studio.events, studio.diagnostics, resolve);
 
   const correlatedGroups = correlateOfficeRuns(studio.events);
   const runGroups =
@@ -105,27 +105,27 @@ export function ExcelTelemetryPanel({
   const maxNetMs = Math.max(1, ...networkFiltered.map((entry) => entry.durationMs));
 
   async function runDiagnose() {
+    if (!canOperate) return;
     setDiagnosing(true);
     setError("");
     setNotice("");
-    try {
-      const result = await probe({
-        environmentId: threadRef.environmentId,
-        input: { action: "diagnose", threadId: threadRef.threadId },
-      });
-      if (result._tag === "Failure") throw squashAtomCommandFailure(result);
-      const store = useExcelStudioStore.getState();
-      store.setProbeStatus(threadRef, result.value.status, result.value.diagnostics ?? null);
-      setNotice(gt`Updated Office.js batching diagnostics.`);
-    } catch (cause) {
+    const result = await probe({
+      environmentId: threadRef.environmentId,
+      input: { action: "diagnose", threadId: threadRef.threadId },
+    });
+    setDiagnosing(false);
+    if (result._tag === "Failure") {
+      const cause = squashAtomCommandFailure(result);
       setError(
         typeof cause === "object" && cause !== null && "message" in cause
           ? String(cause.message)
           : gt`Couldn't run diagnostics.`,
       );
-    } finally {
-      setDiagnosing(false);
+      return;
     }
+    const store = useExcelStudioStore.getState();
+    store.setProbeStatus(threadRef, result.value.status, result.value.diagnostics ?? null);
+    setNotice(gt`Updated Office.js batching diagnostics.`);
   }
 
   function toggleRun(id: string) {
@@ -149,7 +149,11 @@ export function ExcelTelemetryPanel({
             {error}
           </p>
         ) : null}
-        {notice ? <p className={styles.notice}>{notice}</p> : null}
+        {notice ? (
+          <p role="status" aria-live="polite" className={styles.notice}>
+            {notice}
+          </p>
+        ) : null}
 
         <section className={styles.healthCard} aria-label={gt`Office.js batching health`}>
           <div className={styles.gradeBadge} data-grade={diagnostics.grade ?? undefined}>
@@ -190,7 +194,7 @@ export function ExcelTelemetryPanel({
           <Button
             size="xs"
             variant="outline"
-            disabled={diagnosing}
+            disabled={diagnosing || !canOperate}
             onClick={() => void runDiagnose()}
           >
             <RefreshCwIcon /> {diagnosing ? <T>Checking...</T> : <T>Diagnose</T>}
@@ -223,11 +227,15 @@ export function ExcelTelemetryPanel({
                               : "info"
                         }
                       >
-                        {finding.severity}
+                        {finding.severity === "error"
+                          ? gt`Error`
+                          : finding.severity === "warning"
+                            ? gt`Warning`
+                            : gt`Info`}
                       </span>
                       <span>{finding.count}×</span>
                       <span>{formatMs(finding.totalMs)}</span>
-                      {finding.site ? <code>{finding.site}</code> : null}
+                      {finding.site ? <code dir="ltr">{finding.site}</code> : null}
                     </div>
                   </div>
                   <Button
@@ -326,7 +334,11 @@ export function ExcelTelemetryPanel({
                               </T>
                             </span>
                           ) : null}
-                          {group.site ? <span className={styles.logSite}>{group.site}</span> : null}
+                          {group.site ? (
+                            <span className={styles.logSite} dir="ltr">
+                              {group.site}
+                            </span>
+                          ) : null}
                         </div>
                         <div className={styles.waterfallBarTrack}>
                           <div
@@ -428,6 +440,13 @@ export function ExcelTelemetryPanel({
                   </div>
                 );
               })}
+              {runGroups.length > 60 ? (
+                <p className={styles.notice}>
+                  <T>
+                    Showing 60 of <Var>{runGroups.length}</Var> Office.js batches.
+                  </T>
+                </p>
+              ) : null}
             </div>
           )}
         </section>
@@ -451,13 +470,15 @@ export function ExcelTelemetryPanel({
                 </button>
               ))}
             </div>
-            <input
-              className={styles.consoleSearch}
-              aria-label={gt`Filter network requests`}
-              placeholder={gt`Filter URL or status...`}
-              value={netSearch}
-              onChange={(event) => setNetSearch(event.target.value)}
-            />
+            <div className="min-w-[140px] flex-1">
+              <Input
+                size="compact"
+                aria-label={gt`Filter network requests`}
+                placeholder={gt`Filter URL or status...`}
+                value={netSearch}
+                onChange={(event) => setNetSearch(event.target.value)}
+              />
+            </div>
           </div>
 
           <div className={styles.phaseLegend} aria-hidden>
@@ -509,19 +530,28 @@ export function ExcelTelemetryPanel({
                     <div className={styles.syncRowTop}>
                       <div className={styles.inlineActions} style={{ minWidth: 0, flex: 1 }}>
                         <span className={styles.badge} data-tone={statusTone}>
-                          {req.status ?? (req.ok ? gt`OK` : "ERR")}
+                          {req.status ?? (req.ok ? gt`OK` : gt`Error`)}
                         </span>
-                        <code style={{ fontSize: 10.5 }}>{req.method}</code>
-                        <span
-                          aria-label={req.url}
-                          style={{
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                        >
-                          {req.path}
-                        </span>
+                        <code dir="ltr" style={{ fontSize: 10.5 }}>
+                          {req.method}
+                        </code>
+                        <Tooltip>
+                          <TooltipTrigger
+                            render={
+                              <span
+                                dir="ltr"
+                                style={{
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                }}
+                              />
+                            }
+                          >
+                            {req.path}
+                          </TooltipTrigger>
+                          <TooltipPopup>{req.url}</TooltipPopup>
+                        </Tooltip>
                         {req.cached ? (
                           <span className={styles.badge}>
                             <T>cache</T>
@@ -559,6 +589,13 @@ export function ExcelTelemetryPanel({
                   </div>
                 );
               })}
+              {networkFiltered.length > 80 ? (
+                <p className={styles.notice}>
+                  <T>
+                    Showing 80 of <Var>{networkFiltered.length}</Var> matching network requests.
+                  </T>
+                </p>
+              ) : null}
             </div>
           )}
         </section>

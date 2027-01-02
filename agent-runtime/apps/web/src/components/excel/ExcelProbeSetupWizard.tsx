@@ -23,12 +23,13 @@ import { useEffect, useEffectEvent, useState } from "react";
 import { Alert, AlertDescription, AlertTitle } from "~/components/ui/alert";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
-import { type DraftId, useComposerDraftStore } from "~/composerDraftStore";
+import type { DraftId } from "~/composerDraftStore";
 import { useComposerHandleContext } from "~/composerHandleContext";
 import { cn } from "~/lib/utils";
 import { excelEnvironment } from "~/state/excel";
 import { useAtomCommand } from "~/state/use-atom-command";
 
+import { stageExcelAgentPrompt } from "./excelAgentPrompts";
 import { buildProbeSetupPrompt } from "./excelHelpers";
 
 const BUNDLER_OPTIONS: ReadonlyArray<{
@@ -147,7 +148,7 @@ export function ExcelProbeSetupWizard(props: ExcelProbeSetupWizardProps) {
     void navigator.clipboard.writeText(text).then(
       () => {
         setCopiedKey(key);
-        window.setTimeout(() => {
+        setTimeout(() => {
           setCopiedKey((current) => (current === key ? null : current));
         }, 1800);
       },
@@ -177,10 +178,10 @@ export function ExcelProbeSetupWizard(props: ExcelProbeSetupWizardProps) {
         };
 
     const prompt = buildProbeSetupPrompt(effectiveSetup, effectivePort);
-    useComposerDraftStore.getState().setPrompt(composerDraftTarget, prompt);
+    stageExcelAgentPrompt(composerDraftTarget, prompt);
     composerRef?.current?.focusAtEnd();
     setPromptInserted(true);
-    window.setTimeout(() => setPromptInserted(false), 2400);
+    setTimeout(() => setPromptInserted(false), 2400);
   };
 
   const noWorkspaceSelectedLabel = gt`No workspace selected`;
@@ -268,7 +269,7 @@ export function ExcelProbeSetupWizard(props: ExcelProbeSetupWizardProps) {
               <div className="text-2xs text-muted-foreground">
                 <T>Bundler &amp; Config</T>
               </div>
-              <div className="mt-0.5 flex items-center gap-1.5 font-mono text-foreground">
+              <div className="mt-0.5 flex items-center gap-1.5 font-mono text-foreground" dir="ltr">
                 <FileCode2 className="size-3.5 shrink-0 text-muted-foreground" />
                 <span className="truncate">
                   {setup?.bundler ?? "unknown"}
@@ -281,7 +282,7 @@ export function ExcelProbeSetupWizard(props: ExcelProbeSetupWizardProps) {
               <div className="text-2xs text-muted-foreground">
                 <T>Workspace Root</T>
               </div>
-              <div className="mt-0.5 truncate font-mono text-foreground">
+              <div className="mt-0.5 truncate font-mono text-foreground" dir="ltr">
                 {setup?.projectRoot ?? workspaceRoot ?? noWorkspaceSelectedLabel}
               </div>
             </div>
@@ -300,7 +301,7 @@ export function ExcelProbeSetupWizard(props: ExcelProbeSetupWizardProps) {
                     <T>None detected</T>
                   </p>
                 ) : (
-                  <ul className="space-y-0.5 font-mono text-2xs text-foreground">
+                  <ul className="space-y-0.5 font-mono text-2xs text-foreground" dir="ltr">
                     {setup.manifests.slice(0, 6).map((manifest) => (
                       <li key={manifest} className="truncate">
                         {manifest}
@@ -321,7 +322,7 @@ export function ExcelProbeSetupWizard(props: ExcelProbeSetupWizardProps) {
                     <T>None detected</T>
                   </p>
                 ) : (
-                  <ul className="space-y-0.5 font-mono text-2xs text-foreground">
+                  <ul className="space-y-0.5 font-mono text-2xs text-foreground" dir="ltr">
                     {setup.entryFiles.slice(0, 6).map((entry) => (
                       <li key={entry} className="truncate">
                         {entry}

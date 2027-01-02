@@ -34,7 +34,7 @@ import {
 } from "lucide-react";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 
-import { Alert, AlertDescription, AlertTitle } from "~/components/ui/alert";
+import { Alert, AlertAction, AlertDescription, AlertTitle } from "~/components/ui/alert";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import {
@@ -45,14 +45,14 @@ import {
   SelectValue,
 } from "~/components/ui/select";
 import type { ComposerThreadTarget } from "~/composerDraftStore";
+import { useOwnerWindow } from "~/lib/ownerWindow";
 import { cn } from "~/lib/utils";
-import { excelEnvironment } from "~/state/excel";
+import { excelEnvironment, useExcelCanOperate } from "~/state/excel";
 import { useAtomCommand } from "~/state/use-atom-command";
 
 import { analyzeOfficeDiagnostics, compareBenchmarks } from "./analyzeOfficeBatching";
 import { ExcelBenchmarkActions, ExcelBenchmarkLauncher } from "./ExcelBenchmarkRunner";
 import {
-  computeBenchmarkBaselineComparison,
   filterProbeEvents,
   formatBytes,
   formatDeltaPercent,
@@ -63,7 +63,6 @@ import {
 import studioStyles from "./excelStudio.module.css";
 import { Sparkline } from "./Sparkline";
 import { selectExcelStudioThread, useExcelStudioStore } from "./useExcelStudioStore";
-import { useSyncExcelProbeStream } from "./useSyncExcelProbeStream";
 
 const LEVEL_FILTERS: ReadonlyArray<{
   readonly id: "all" | ProbeEventLevel;
@@ -99,6 +98,31 @@ const BUNDLER_TARGETS: ReadonlyArray<{ readonly id: ProbeSnippetTarget; readonly
   ];
 
 const MAX_DISPLAY_EVENTS = 160;
+const MAX_REPORT_CACHE_ENTRIES = 10;
+
+function putCachedReport(
+  cache: Readonly<Record<string, BenchmarkReport>>,
+  report: BenchmarkReport,
+  keepIds: ReadonlyArray<string | null | undefined>,
+): Readonly<Record<string, BenchmarkReport>> {
+  const entries = Object.entries(cache).filter(([id]) => id !== report.id);
+  entries.push([report.id, report]);
+  if (entries.length <= MAX_REPORT_CACHE_ENTRIES) {
+    return Object.fromEntries(entries);
+  }
+  const pinned = new Set(keepIds.filter((id): id is string => Boolean(id)));
+  pinned.add(report.id);
+  const kept: Array<[string, BenchmarkReport]> = [];
+  let excess = entries.length - MAX_REPORT_CACHE_ENTRIES;
+  for (const entry of entries) {
+    if (excess > 0 && !pinned.has(entry[0])) {
+      excess -= 1;
+      continue;
+    }
+    kept.push(entry);
+  }
+  return Object.fromEntries(kept);
+}
 
 function resolveProbeStateLabel(status: ProbeStatus | null): {
   readonly label: string;
@@ -124,6 +148,13 @@ function verdictBadgeVariant(verdict: BenchmarkVerdict): "error" | "success" | "
   if (verdict === "regression") return "error";
   if (verdict === "improvement") return "success";
   return "secondary";
+}
+
+function benchmarkStateMessage(state: BenchmarkListing["state"]): string {
+  if (state === "running") return msg("Running");
+  if (state === "failed") return msg("Failed");
+  if (state === "cancelled") return msg("Cancelled");
+  return msg("Completed");
 }
 
 function verdictMessage(verdict: BenchmarkVerdict): string {
@@ -166,17 +197,15 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
   const { threadRef, visible, onOpenSetup, composerDraftTarget, sessionId } = props;
   const gt = useGT();
   const resolve = useMessages();
-  const {
-    status: streamStatus,
-    events: streamEvents,
-    error: streamError,
-  } = useSyncExcelProbeStream(threadRef, visible, true);
+  const view = useOwnerWindow();
+  const canOperate = useExcelCanOperate(threadRef.environmentId);
   const studio = useExcelStudioStore((state) => selectExcelStudioThread(state, threadRef));
   const probeCommand = useAtomCommand(excelEnvironment.probe, { reportFailure: false });
   const benchmarkCommand = useAtomCommand(excelEnvironment.benchmark, { reportFailure: false });
 
-  const status = streamStatus ?? studio.status;
-  const events = streamEvents.length > 0 ? streamEvents : studio.events;
+  const status = studio.status;
+  const events = studio.events;
+  const streamError = studio.streamError;
 
   const [probeBusy, setProbeBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -191,6 +220,7 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
   const [reportCache, setReportCache] = useState<Readonly<Record<string, BenchmarkReport>>>({});
   const [baselineRunId, setBaselineRunId] = useState<string>("");
   const [reportLoading, setReportLoading] = useState(false);
+  const [reportError, setReportError] = useState<string | null>(null);
   const [showQuickSnippets, setShowQuickSnippets] = useState(false);
   const [snippetBundler, setSnippetBundler] = useState<ProbeSnippetTarget>("webpack");
   const [copiedSnippet, setCopiedSnippet] = useState<"" | "proxy" | "loader">("");
@@ -234,17 +264,27 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
 
   const loadBenchmarkReport = useEffectEvent(async (runId: string, baselineId?: string) => {
     setReportLoading(true);
+    setReportError(null);
     const result = await invokeGetBenchmark(runId, baselineId);
     setReportLoading(false);
-    if (result._tag === "Success") {
-      setSelectedReport(result.value.report);
-      if (result.value.report) {
-        const rep = result.value.report;
-        setReportCache((prev) => ({ ...prev, [rep.id]: rep }));
-      }
-      if (result.value.reports.length > 0) {
-        setBenchmarks(result.value.reports);
-      }
+    if (result._tag === "Failure") {
+      const err = squashAtomCommandFailure(result);
+      setSelectedReport(null);
+      setReportError(
+        (err instanceof Error ? errorDisplayMessage(err, resolve) : null) ??
+          gt`Could not load benchmark report.`,
+      );
+      return;
+    }
+    setSelectedReport(result.value.report);
+    if (result.value.report) {
+      const rep = result.value.report;
+      setReportCache((prev) => putCachedReport(prev, rep, [runId, pinnedBaselineId]));
+    } else {
+      setReportError(gt`Benchmark report is no longer available.`);
+    }
+    if (result.value.reports.length > 0) {
+      setBenchmarks(result.value.reports);
     }
   });
 
@@ -264,30 +304,62 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
     return () => controller.abort();
   }, [visible, threadRef.environmentId, threadRef.threadId]);
 
-  // Poll active running benchmark progress while selected and visible.
+  // Poll active running benchmark progress while selected, visible, and document is visible.
   const selectedIsRunning = selectedReport?.state === "running";
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- polls a running benchmark report for progress updates until completion
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- polls a running benchmark report for progress updates until completion while document is visible
   useEffect(() => {
     if (!visible || !selectedRunId || !selectedIsRunning) return;
+    const ownerDoc = view.document ?? (typeof document !== "undefined" ? document : undefined);
     const controller = new AbortController();
-    const timer = setInterval(() => {
-      void invokeGetBenchmark(selectedRunId, undefined, controller.signal).then((result) => {
-        if (controller.signal.aborted || result._tag !== "Success") return;
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const schedule = () => {
+      if (disposed || controller.signal.aborted) return;
+      if (ownerDoc && ownerDoc.visibilityState !== "visible") return;
+      timer = setTimeout(() => {
+        void pollOnce();
+      }, 1500);
+    };
+
+    const pollOnce = async () => {
+      if (disposed || controller.signal.aborted) return;
+      if (ownerDoc && ownerDoc.visibilityState !== "visible") return;
+      const result = await invokeGetBenchmark(selectedRunId, undefined, controller.signal);
+      if (disposed || controller.signal.aborted) return;
+      if (result._tag === "Success") {
         if (result.value.report) {
           const rep = result.value.report;
           setSelectedReport(rep);
-          setReportCache((prev) => ({ ...prev, [rep.id]: rep }));
+          setReportCache((prev) => putCachedReport(prev, rep, [selectedRunId, pinnedBaselineId]));
+          if (rep.state !== "running") return;
         }
         if (result.value.reports.length > 0) {
           setBenchmarks(result.value.reports);
         }
-      });
-    }, 1500);
-    return () => {
-      controller.abort();
-      clearInterval(timer);
+      }
+      schedule();
     };
-  }, [visible, selectedRunId, selectedIsRunning]);
+
+    const onVisibilityChange = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      if (!ownerDoc || ownerDoc.visibilityState === "visible") {
+        void pollOnce();
+      }
+    };
+
+    ownerDoc?.addEventListener("visibilitychange", onVisibilityChange);
+    schedule();
+    return () => {
+      disposed = true;
+      controller.abort();
+      if (timer !== undefined) clearTimeout(timer);
+      ownerDoc?.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [visible, selectedRunId, selectedIsRunning, pinnedBaselineId, view]);
 
   // Cache pinned baseline full report when comparing against another selected report.
   const hasCachedPinnedBaseline = Boolean(pinnedBaselineId && reportCache[pinnedBaselineId]);
@@ -311,7 +383,7 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
       }
       if (!controller.signal.aborted && result._tag === "Success" && result.value.report) {
         const rep = result.value.report;
-        setReportCache((prev) => ({ ...prev, [rep.id]: rep }));
+        setReportCache((prev) => putCachedReport(prev, rep, [selectedRunId, pinnedBaselineId]));
       }
     });
     return () => {
@@ -333,6 +405,7 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
   };
 
   const runProbeAction = async (action: "arm" | "disarm" | "reset") => {
+    if (!canOperate) return;
     setProbeBusy(true);
     setActionError(null);
     setActionNotice(null);
@@ -358,6 +431,8 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
 
   const handleSelectRun = (runId: string) => {
     setSelectedRunId(runId);
+    setSelectedReport(reportCache[runId] ?? null);
+    setReportError(null);
     setBaselineRunId("");
     void loadBenchmarkReport(runId);
   };
@@ -370,6 +445,7 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
   };
 
   const handleCancelBenchmark = async (runId: string) => {
+    if (!canOperate) return;
     setActionError(null);
     const result = await benchmarkCommand({
       environmentId: threadRef.environmentId,
@@ -385,12 +461,14 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
     }
     setBenchmarks(result.value.reports);
     if (selectedRunId === runId && result.value.report) {
-      setSelectedReport(result.value.report);
-      setReportCache((prev) => ({ ...prev, [result.value.report!.id]: result.value.report! }));
+      const rep = result.value.report;
+      setSelectedReport(rep);
+      setReportCache((prev) => putCachedReport(prev, rep, [selectedRunId, pinnedBaselineId]));
     }
   };
 
   const handleDeleteBenchmark = async (runId: string) => {
+    if (!canOperate) return;
     setActionError(null);
     const result = await benchmarkCommand({
       environmentId: threadRef.environmentId,
@@ -411,6 +489,7 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
     if (selectedRunId === runId) {
       setSelectedRunId(null);
       setSelectedReport(null);
+      setReportError(null);
       setBaselineRunId("");
     }
   };
@@ -438,7 +517,7 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
     chosenBaselineListing &&
     (!activeComparison || activeComparison.baselineId !== chosenBaselineListing.id)
   ) {
-    activeComparison = computeBenchmarkBaselineComparison(selectedReport, chosenBaselineListing);
+    activeComparison = compareBenchmarks(selectedReport, chosenBaselineListing);
   } else if (selectedReport && !baselineRunId && pinnedBaselineReport) {
     activeComparison = compareBenchmarks(selectedReport, pinnedBaselineReport);
   }
@@ -493,7 +572,7 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
                 <Button
                   size="xs"
                   variant="outline"
-                  disabled={probeBusy}
+                  disabled={probeBusy || !canOperate}
                   onClick={() => void runProbeAction("disarm")}
                 >
                   <Square className="size-3" />
@@ -503,7 +582,7 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
                 <Button
                   size="xs"
                   variant="default"
-                  disabled={probeBusy}
+                  disabled={probeBusy || !canOperate}
                   onClick={() => void runProbeAction("arm")}
                 >
                   <Play className="size-3" />
@@ -513,7 +592,7 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
               <Button
                 size="xs"
                 variant="ghost-muted"
-                disabled={probeBusy}
+                disabled={probeBusy || !canOperate}
                 onClick={() => void runProbeAction("reset")}
               >
                 <RotateCcw className="size-3" />
@@ -556,6 +635,27 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
                   role="radiogroup"
                   aria-label={gt`Dev server`}
                   className="inline-flex flex-wrap items-center rounded-md border border-border bg-muted/40 p-0.5"
+                  onKeyDown={(event) => {
+                    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+                    const idx = BUNDLER_TARGETS.findIndex((entry) => entry.id === snippetBundler);
+                    const nextIdx =
+                      event.key === "ArrowRight" || event.key === "ArrowDown"
+                        ? (idx + 1) % BUNDLER_TARGETS.length
+                        : event.key === "ArrowLeft" || event.key === "ArrowUp"
+                          ? (idx + BUNDLER_TARGETS.length - 1) % BUNDLER_TARGETS.length
+                          : event.key === "Home"
+                            ? 0
+                            : event.key === "End"
+                              ? BUNDLER_TARGETS.length - 1
+                              : -1;
+                    if (nextIdx < 0) return;
+                    event.preventDefault();
+                    const nextTarget = BUNDLER_TARGETS[nextIdx];
+                    if (nextTarget) setSnippetBundler(nextTarget.id);
+                    const radios =
+                      event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="radio"]');
+                    radios[nextIdx]?.focus();
+                  }}
                 >
                   {BUNDLER_TARGETS.map((entry) => {
                     const active = snippetBundler === entry.id;
@@ -565,6 +665,7 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
                         type="button"
                         role="radio"
                         aria-checked={active}
+                        tabIndex={active ? 0 : -1}
                         onClick={() => setSnippetBundler(entry.id)}
                         className={cn(
                           "cursor-pointer rounded-sm px-1.5 py-0.5 text-2xs font-medium transition-colors",
@@ -642,7 +743,11 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
           </Alert>
         ) : null}
 
-        {actionNotice ? <p className={studioStyles.notice}>{actionNotice}</p> : null}
+        {actionNotice ? (
+          <p role="status" aria-live="polite" className={studioStyles.notice}>
+            {actionNotice}
+          </p>
+        ) : null}
 
         {/* 5 KPI Tiles with live Sparklines */}
         <div className="grid grid-cols-[repeat(auto-fit,minmax(148px,1fr))] gap-2.5">
@@ -967,6 +1072,14 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
                 );
               })
             )}
+            {filteredEvents.length > MAX_DISPLAY_EVENTS ? (
+              <div className="px-3 py-1.5 text-center text-2xs text-muted-foreground">
+                <T>
+                  Showing newest <Var>{MAX_DISPLAY_EVENTS}</Var> of{" "}
+                  <Var>{filteredEvents.length}</Var> matching events.
+                </T>
+              </div>
+            ) : null}
           </div>
         </section>
 
@@ -1067,7 +1180,10 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
                 if (report) {
                   setSelectedRunId(report.id);
                   setSelectedReport(report);
-                  setReportCache((prev) => ({ ...prev, [report.id]: report }));
+                  setReportError(null);
+                  setReportCache((prev) =>
+                    putCachedReport(prev, report, [report.id, pinnedBaselineId]),
+                  );
                   handleRefreshBenchmarks();
                 }
               }}
@@ -1129,7 +1245,7 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
                           }
                           size="sm"
                         >
-                          {run.state}
+                          {resolve(benchmarkStateMessage(run.state))}
                         </Badge>
                         {run.state === "completed" ? (
                           <Badge variant={verdictBadgeVariant(verdict)} size="sm">
@@ -1168,6 +1284,7 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
                         <Button
                           size="micro"
                           variant="warning-outline"
+                          disabled={!canOperate}
                           onClick={() => void handleCancelBenchmark(run.id)}
                         >
                           <XCircle className="size-3" />
@@ -1177,6 +1294,7 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
                         <Button
                           size="icon-micro"
                           variant="ghost-destructive"
+                          disabled={!canOperate}
                           aria-label={gt`Delete benchmark ${{ name: run.name }}`}
                           onClick={() => void handleDeleteBenchmark(run.id)}
                         >
@@ -1195,7 +1313,9 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
             <div className="space-y-2.5 border-t border-border bg-muted/20 p-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="text-xs font-medium text-foreground">
-                  {selectedReport?.name ?? <T>Loading benchmark report...</T>}
+                  {selectedReport?.name ??
+                    benchmarks.find((run) => run.id === selectedRunId)?.name ??
+                    (reportLoading ? <T>Loading benchmark report...</T> : <T>Benchmark report</T>)}
                 </div>
                 {baselineCandidates.length > 0 ? (
                   <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -1247,7 +1367,9 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
                   effectiveComparison={activeComparison}
                   onReportUpdated={(updated) => {
                     setSelectedReport(updated);
-                    setReportCache((prev) => ({ ...prev, [updated.id]: updated }));
+                    setReportCache((prev) =>
+                      putCachedReport(prev, updated, [selectedRunId, pinnedBaselineId]),
+                    );
                     handleRefreshBenchmarks();
                   }}
                   onReportDeleted={(deletedId) => {
@@ -1255,6 +1377,7 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
                     if (selectedRunId === deletedId) {
                       setSelectedRunId(null);
                       setSelectedReport(null);
+                      setReportError(null);
                       setBaselineRunId("");
                     }
                   }}
@@ -1285,6 +1408,26 @@ export function ExcelPerformanceDashboard(props: ExcelPerformanceDashboardProps)
                 <p className="text-xs text-muted-foreground">
                   <T>Loading benchmark details...</T>
                 </p>
+              ) : reportError ? (
+                <Alert variant="error" size="compact">
+                  <AlertTriangle className="size-4" />
+                  <AlertTitle>
+                    <T>Could not load benchmark report</T>
+                  </AlertTitle>
+                  <AlertDescription>{reportError}</AlertDescription>
+                  <AlertAction>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      onClick={() =>
+                        void loadBenchmarkReport(selectedRunId, baselineRunId || undefined)
+                      }
+                    >
+                      <RefreshCw className="size-3" />
+                      <T>Retry</T>
+                    </Button>
+                  </AlertAction>
+                </Alert>
               ) : selectedReport ? (
                 <div className="overflow-x-auto rounded-lg border border-border bg-card">
                   <table className="w-full text-left text-xs">

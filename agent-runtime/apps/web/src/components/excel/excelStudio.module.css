@@ -131,6 +131,236 @@
   background: var(--card);
 }
 
+/* Live Virtualized Sheet Grid */
+.liveFormulaBar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--card);
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.liveNameBox {
+  flex: none;
+  padding: 2px 7px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--muted);
+  color: var(--foreground);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.liveFormulaContent {
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  white-space: nowrap;
+  padding: 2px 6px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.liveSheetToolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--muted) 35%, var(--background));
+  flex-shrink: 0;
+}
+
+.liveGridViewport {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--background);
+  outline: none;
+  user-select: none;
+}
+
+.liveGridViewport:focus-visible {
+  box-shadow: inset 0 0 0 1px var(--ring);
+}
+
+.liveGridCanvas {
+  position: relative;
+}
+
+.liveGridCorner {
+  position: sticky;
+  top: 0;
+  left: 0;
+  z-index: 4;
+  border-right: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  background: var(--muted);
+}
+
+.liveColHeaderBar {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  pointer-events: none;
+}
+
+.liveColHeaderCell {
+  position: absolute;
+  top: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-right: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  background: var(--muted);
+  color: var(--muted-foreground);
+  font-size: 10.5px;
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+}
+
+.liveColHeaderCell[data-selected="true"] {
+  background: color-mix(in srgb, var(--primary) 14%, var(--muted));
+  color: var(--foreground);
+}
+
+.liveRowHeaderCol {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  pointer-events: none;
+}
+
+.liveRowHeaderCell {
+  position: absolute;
+  left: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 0 6px;
+  border-right: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  background: var(--muted);
+  color: var(--muted-foreground);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.liveRowHeaderCell[data-selected="true"] {
+  background: color-mix(in srgb, var(--primary) 14%, var(--muted));
+  color: var(--foreground);
+}
+
+.liveCell {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  padding: 0 6px;
+  border-right: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+  background: var(--background);
+  color: var(--foreground);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: cell;
+}
+
+.liveCell[data-numeric="true"] {
+  justify-content: flex-end;
+}
+
+.liveCell[data-formula="true"] {
+  box-shadow: inset 2px 0 0 color-mix(in srgb, var(--info) 45%, transparent);
+}
+
+.liveCell[data-error="true"] {
+  background: color-mix(in srgb, var(--destructive) 12%, var(--background));
+  color: var(--destructive-foreground);
+  font-family: var(--font-mono);
+  font-weight: 600;
+}
+
+.liveCell[data-selected="true"] {
+  background: color-mix(in srgb, var(--primary) 12%, var(--background));
+}
+
+.liveCell[data-active="true"] {
+  box-shadow: inset 0 0 0 2px var(--primary);
+  z-index: 1;
+}
+
+.liveSheetTabsBottom {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  padding: 5px 10px;
+  border-top: 1px solid var(--border);
+  background: color-mix(in srgb, var(--muted) 45%, var(--background));
+  flex-shrink: 0;
+}
+
+.liveTraceDrawer {
+  flex-shrink: 0;
+  max-height: 180px;
+  overflow-y: auto;
+  border-bottom: 1px solid var(--border);
+  background: var(--card);
+  padding: 8px 10px;
+  display: grid;
+  gap: 6px;
+}
+
+.liveDiffRow {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: baseline;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  background: var(--background);
+  border: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.liveDiffBefore {
+  color: var(--destructive-foreground);
+  text-decoration: line-through;
+  opacity: 0.85;
+  overflow-wrap: anywhere;
+}
+
+.liveDiffAfter {
+  color: var(--success-foreground);
+  overflow-wrap: anywhere;
+}
+
+.liveDiffAfter[data-warn="true"] {
+  color: var(--warning-foreground);
+}
+
+.liveDiffAfter[data-error="true"] {
+  color: var(--destructive-foreground);
+  font-weight: 600;
+}
+
 .sectionHeader {
   display: flex;
   align-items: center;
@@ -180,27 +410,27 @@
 .badge[data-tone="success"] {
   border-color: color-mix(in srgb, var(--success) 30%, var(--border));
   background: color-mix(in srgb, var(--success) 10%, var(--card));
-  color: var(--success);
+  color: var(--success-foreground);
 }
 
 .badge[data-tone="warn"],
 .badge[data-tone="warning"] {
   border-color: color-mix(in srgb, var(--warning) 35%, var(--border));
   background: color-mix(in srgb, var(--warning) 12%, var(--card));
-  color: var(--warning);
+  color: var(--warning-foreground);
 }
 
 .badge[data-tone="error"],
 .badge[data-tone="danger"] {
   border-color: color-mix(in srgb, var(--destructive) 35%, var(--border));
   background: color-mix(in srgb, var(--destructive) 10%, var(--card));
-  color: var(--destructive);
+  color: var(--destructive-foreground);
 }
 
 .badge[data-tone="info"] {
   border-color: color-mix(in srgb, var(--info) 35%, var(--border));
   background: color-mix(in srgb, var(--info) 10%, var(--card));
-  color: var(--info);
+  color: var(--info-foreground);
 }
 
 .notice {
@@ -219,7 +449,7 @@
   border: 1px solid color-mix(in srgb, var(--destructive) 35%, var(--border));
   border-radius: 8px;
   background: color-mix(in srgb, var(--destructive) 7%, var(--background));
-  color: var(--destructive);
+  color: var(--destructive-foreground);
   font-size: 11px;
   line-height: 1.5;
 }
@@ -471,7 +701,7 @@
 .gridCellFormula {
   font-family: var(--font-mono);
   font-size: 10.5px;
-  color: var(--info);
+  color: var(--info-foreground);
 }
 
 .gridCellSub {
@@ -483,7 +713,7 @@
 
 .gridCellError {
   background: color-mix(in srgb, var(--destructive) 12%, var(--card));
-  color: var(--destructive);
+  color: var(--destructive-foreground);
   font-family: var(--font-mono);
   font-weight: 600;
 }
@@ -610,12 +840,12 @@
 
 .logRow[data-level="error"] .logKind {
   background: color-mix(in srgb, var(--destructive) 16%, var(--card));
-  color: var(--destructive);
+  color: var(--destructive-foreground);
 }
 
 .logRow[data-level="warning"] .logKind {
   background: color-mix(in srgb, var(--warning) 16%, var(--card));
-  color: var(--warning);
+  color: var(--warning-foreground);
 }
 
 .logText {
@@ -772,11 +1002,11 @@
 }
 
 .jsonString {
-  color: var(--success);
+  color: var(--success-foreground);
 }
 
 .jsonNumber {
-  color: var(--info);
+  color: var(--info-foreground);
 }
 
 .jsonBool {
@@ -816,25 +1046,25 @@
 .gradeBadge[data-grade="A"] {
   border-color: color-mix(in srgb, var(--success) 35%, var(--border));
   background: color-mix(in srgb, var(--success) 12%, var(--card));
-  color: var(--success);
+  color: var(--success-foreground);
 }
 
 .gradeBadge[data-grade="B"] {
   border-color: color-mix(in srgb, var(--info) 35%, var(--border));
   background: color-mix(in srgb, var(--info) 12%, var(--card));
-  color: var(--info);
+  color: var(--info-foreground);
 }
 
 .gradeBadge[data-grade="C"] {
   border-color: color-mix(in srgb, var(--warning) 40%, var(--border));
   background: color-mix(in srgb, var(--warning) 12%, var(--card));
-  color: var(--warning);
+  color: var(--warning-foreground);
 }
 
 .gradeBadge[data-grade="D"] {
   border-color: color-mix(in srgb, var(--destructive) 40%, var(--border));
   background: color-mix(in srgb, var(--destructive) 12%, var(--card));
-  color: var(--destructive);
+  color: var(--destructive-foreground);
 }
 
 .healthMetrics {

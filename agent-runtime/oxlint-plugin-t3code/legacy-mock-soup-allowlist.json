@@ -259,6 +259,7 @@
   "apps/web/src/components/diffs/AnnotatableCodeView.browser.test.tsx",
   "apps/web/src/components/diffs/StyledDiffCodeView.browser.test.tsx",
   "apps/web/src/components/diffs/useReviewFilePatches.browser.test.tsx",
+  "apps/web/src/components/excel/ExcelStudio.test.tsx",
   "apps/web/src/components/files/AttachmentFilePreview.browser.test.tsx",
   "apps/web/src/components/files/AttachmentFilePreview.office.browser.test.tsx",
   "apps/web/src/components/files/BrowserDocumentFrame.browser.test.tsx",

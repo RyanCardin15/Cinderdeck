@@ -37,6 +37,7 @@ export interface ExcelSparklines {
 export interface ExcelStudioThreadState {
   readonly probeActivated: boolean;
   readonly status: ProbeStatus | null;
+  readonly streamError: string | null;
   readonly diagnostics: ProbeDiagnostics | null;
   readonly events: ReadonlyArray<ProbeEvent>;
   readonly eventCursor: number;
@@ -61,6 +62,7 @@ export interface ExcelStudioThreadState {
 export const EMPTY_EXCEL_STUDIO_STATE: ExcelStudioThreadState = {
   probeActivated: false,
   status: null,
+  streamError: null,
   diagnostics: null,
   events: [],
   eventCursor: 0,
@@ -126,6 +128,7 @@ interface ExcelStudioStore {
     status: ProbeStatus,
     diagnostics?: ProbeDiagnostics | null,
   ) => void;
+  setStreamError: (threadRef: ScopedThreadRef, error: string | null) => void;
   setDiagnostics: (threadRef: ScopedThreadRef, diagnostics: ProbeDiagnostics | null) => void;
   appendProbeEvents: (
     threadRef: ScopedThreadRef,
@@ -149,6 +152,7 @@ interface ExcelStudioStore {
   setPinnedBaselineId: (threadRef: ScopedThreadRef, baselineId: string | null) => void;
   setDoctorResult: (threadRef: ScopedThreadRef, result: DoctorResult | null) => void;
   setDoctorOpen: (threadRef: ScopedThreadRef, open: boolean) => void;
+  removeThread: (threadRef: ScopedThreadRef) => void;
 }
 
 export const useExcelStudioStore = create<ExcelStudioStore>((set) => ({
@@ -169,27 +173,42 @@ export const useExcelStudioStore = create<ExcelStudioStore>((set) => ({
     set((state) => {
       const key = scopedThreadKey(threadRef);
       const current = getThreadState(state.byThread, key);
+      if (
+        current.status === status &&
+        (diagnostics === undefined || current.diagnostics === diagnostics)
+      ) {
+        return state;
+      }
       const summary = status.summary;
-      const sparklines = status.armed
-        ? {
-            runP50: pushSpark(
-              current.sparklines.runP50,
-              summary.runs.count ? summary.runs.p50 : null,
-            ),
-            syncP50: pushSpark(
-              current.sparklines.syncP50,
-              summary.syncs.count ? summary.syncs.p50 : null,
-            ),
-            reqP50: pushSpark(
-              current.sparklines.reqP50,
-              summary.requests.count ? summary.requests.p50 : null,
-            ),
-            jankMax: pushSpark(
-              current.sparklines.jankMax,
-              summary.jank.count ? summary.jank.max : 0,
-            ),
-          }
-        : current.sparklines;
+      const prevSummary = current.status?.summary;
+      const sampleChanged =
+        current.status === null ||
+        current.status.nextSequence !== status.nextSequence ||
+        prevSummary?.runs.count !== summary.runs.count ||
+        prevSummary?.syncs.count !== summary.syncs.count ||
+        prevSummary?.requests.count !== summary.requests.count ||
+        prevSummary?.jank.count !== summary.jank.count;
+      const sparklines =
+        status.armed && sampleChanged
+          ? {
+              runP50: pushSpark(
+                current.sparklines.runP50,
+                summary.runs.count ? summary.runs.p50 : null,
+              ),
+              syncP50: pushSpark(
+                current.sparklines.syncP50,
+                summary.syncs.count ? summary.syncs.p50 : null,
+              ),
+              reqP50: pushSpark(
+                current.sparklines.reqP50,
+                summary.requests.count ? summary.requests.p50 : null,
+              ),
+              jankMax: pushSpark(
+                current.sparklines.jankMax,
+                summary.jank.count ? summary.jank.max : 0,
+              ),
+            }
+          : current.sparklines;
       const nextClients = status.clients.length ? status.clients : current.workbookClients;
       const nextSelectedClientId = status.clients.length
         ? reconcileSelectedClientId(current.selectedClientId, status.clients)
@@ -206,6 +225,18 @@ export const useExcelStudioStore = create<ExcelStudioStore>((set) => ({
             sparklines,
             lastReadAt: Date.now(),
           },
+        },
+      };
+    }),
+  setStreamError: (threadRef, streamError) =>
+    set((state) => {
+      const key = scopedThreadKey(threadRef);
+      const current = getThreadState(state.byThread, key);
+      if (current.streamError === streamError) return state;
+      return {
+        byThread: {
+          ...state.byThread,
+          [key]: { ...current, streamError },
         },
       };
     }),
@@ -238,6 +269,8 @@ export const useExcelStudioStore = create<ExcelStudioStore>((set) => ({
               eventCursor: cursor,
               resetEpoch: current.resetEpoch + 1,
               unreadErrors: addedErrors,
+              diagnostics: null,
+              sparklines: EMPTY_EXCEL_STUDIO_STATE.sparklines,
               lastReadAt: Date.now(),
             },
           },
@@ -444,6 +477,13 @@ export const useExcelStudioStore = create<ExcelStudioStore>((set) => ({
           [key]: { ...current, doctorOpen: open },
         },
       };
+    }),
+  removeThread: (threadRef) =>
+    set((state) => {
+      const key = scopedThreadKey(threadRef);
+      if (!(key in state.byThread)) return state;
+      const { [key]: _removed, ...rest } = state.byThread;
+      return { byThread: rest };
     }),
 }));
 

@@ -16,9 +16,10 @@ import {
 import { type KeyboardEvent, useEffect, useRef, useState } from "react";
 
 import { Button } from "~/components/ui/button";
+import { Input } from "~/components/ui/input";
 import type { ComposerThreadTarget } from "~/composerDraftStore";
 import { useComposerHandleContext } from "~/composerHandleContext";
-import { excelEnvironment } from "~/state/excel";
+import { excelEnvironment, useExcelCanOperate } from "~/state/excel";
 import { useAtomCommand } from "~/state/use-atom-command";
 
 import { buildFixErrorPrompt, stageExcelAgentPrompt } from "./excelAgentPrompts";
@@ -29,7 +30,6 @@ import {
   useExcelStudioStore,
   type ReplEntry,
 } from "./useExcelStudioStore";
-import { useSyncExcelProbeStream } from "./useSyncExcelProbeStream";
 
 type LogFilter = "all" | "errors" | "warnings" | "console" | "office";
 
@@ -116,7 +116,8 @@ function eventSummary(event: ProbeEvent): string {
   }
   if (event.kind === "run") {
     const statusSuffix = event.ok === false ? " · failed" : "";
-    return `${"Excel.run"}${duration}${statusSuffix}`;
+    // oxlint-disable-next-line t3code/no-untranslated-copy -- Office.js API identifier
+    return `Excel.run${duration}${statusSuffix}`;
   }
   return `${event.name ?? event.kind}${duration}`;
 }
@@ -161,7 +162,7 @@ export function ExcelConsolePanel({
   const resolve = useMessages();
   const composerRef = useComposerHandleContext();
   const workbook = useAtomCommand(excelEnvironment.workbook, { reportFailure: false });
-  useSyncExcelProbeStream(threadRef, visible, false);
+  const canOperate = useExcelCanOperate(threadRef.environmentId);
   const studio = useExcelStudioStore((state) => selectExcelStudioThread(state, threadRef));
 
   const [filter, setFilter] = useState<LogFilter>("all");
@@ -179,6 +180,7 @@ export function ExcelConsolePanel({
   const [running, setRunning] = useState(false);
   const [notice, setNotice] = useState("");
   const feedRef = useRef<HTMLDivElement | null>(null);
+  const draftBeforeHistoryRef = useRef("");
 
   const draftTarget = composerDraftTarget ?? threadRef;
 
@@ -197,12 +199,13 @@ export function ExcelConsolePanel({
 
   const hiddenCount = Math.max(0, filtered.length - showLimit);
   const visibleRows = hiddenCount > 0 ? filtered.slice(-showLimit) : filtered;
+  const latestVisibleSeq = visibleRows.at(-1)?.sequence ?? -1;
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps the live console DOM scroll pinned to the newest row unless paused
   useEffect(() => {
-    if (paused || !visible || !feedRef.current || visibleRows.length === 0) return;
+    if (paused || !visible || !feedRef.current || latestVisibleSeq < 0) return;
     feedRef.current.scrollTop = feedRef.current.scrollHeight;
-  }, [visibleRows.length, paused, visible]);
+  }, [latestVisibleSeq, paused, visible]);
 
   function toggleExpand(seq: number) {
     setExpandedSeqs((prev) => {
@@ -216,57 +219,57 @@ export function ExcelConsolePanel({
   async function executeRepl(overrideCode?: string, overrideMode?: "excel" | "expression") {
     const snippet = (overrideCode ?? code).trim();
     const mode = overrideMode ?? replMode;
-    if (!snippet || running) return;
+    if (!snippet || running || !canOperate) return;
     setRunning(true);
     setNotice("");
     const started = nowMs();
-    try {
-      const result = await workbook({
-        environmentId: threadRef.environmentId,
-        input: {
-          action: "eval",
-          code: snippet,
-          mode,
-          ...(studio.selectedClientId ? { clientId: studio.selectedClientId } : {}),
-          threadId: threadRef.threadId,
-        },
+    const result = await workbook({
+      environmentId: threadRef.environmentId,
+      input: {
+        action: "eval",
+        code: snippet,
+        mode,
+        ...(studio.selectedClientId ? { clientId: studio.selectedClientId } : {}),
+        threadId: threadRef.threadId,
+      },
+    });
+    setRunning(false);
+    if (result._tag === "Failure") {
+      const err = squashAtomCommandFailure(result);
+      const errorText =
+        typeof err === "object" && err !== null && "message" in err
+          ? String(err.message)
+          : gt`Evaluation failed.`;
+      useExcelStudioStore.getState().addReplEntry(threadRef, {
+        id: nextReplEntryId(),
+        at: nowMs(),
+        mode,
+        code: snippet,
+        result: null,
+        error: errorText,
+        durationMs: nowMs() - started,
       });
-      if (result._tag === "Failure") {
-        const err = squashAtomCommandFailure(result);
-        const errorText =
-          typeof err === "object" && err !== null && "message" in err
-            ? String(err.message)
-            : gt`Evaluation failed.`;
-        useExcelStudioStore.getState().addReplEntry(threadRef, {
-          id: nextReplEntryId(),
-          at: nowMs(),
-          mode,
-          code: snippet,
-          result: null,
-          error: errorText,
-          durationMs: nowMs() - started,
-        });
-      } else {
-        const res = result.value;
-        useExcelStudioStore.getState().addReplEntry(threadRef, {
-          id: nextReplEntryId(),
-          at: nowMs(),
-          mode,
-          code: snippet,
-          result: res.evalResult ?? null,
-          error: !res.ok
-            ? (res.error?.message ?? res.evalResult?.errorMessage ?? gt`Evaluation failed.`)
-            : res.evalResult?.isError
-              ? (res.evalResult.errorMessage ?? res.evalResult.preview)
-              : null,
-          durationMs: res.evalResult?.durationMs ?? res.durationMs,
-        });
-      }
-      if (!overrideCode) setCode("");
-      setHistoryIndex(-1);
-    } finally {
-      setRunning(false);
+    } else {
+      const res = result.value;
+      useExcelStudioStore.getState().addReplEntry(threadRef, {
+        id: nextReplEntryId(),
+        at: nowMs(),
+        mode,
+        code: snippet,
+        result: res.evalResult ?? null,
+        error: !res.ok
+          ? (res.error?.message ?? res.evalResult?.errorMessage ?? gt`Evaluation failed.`)
+          : res.evalResult?.isError
+            ? (res.evalResult.errorMessage ?? res.evalResult.preview)
+            : null,
+        durationMs: res.evalResult?.durationMs ?? res.durationMs,
+      });
     }
+    if (!overrideCode) {
+      setCode("");
+      draftBeforeHistoryRef.current = "";
+    }
+    setHistoryIndex(-1);
   }
 
   function exportJson() {
@@ -283,33 +286,37 @@ export function ExcelConsolePanel({
     }
     const history = studio.replHistory;
     if (!history.length) return;
-    if (event.key === "ArrowUp" && event.currentTarget.selectionStart === 0) {
+    const value = event.currentTarget.value;
+    const onFirstLine = !value.slice(0, event.currentTarget.selectionStart).includes("\n");
+    const onLastLine = !value.slice(event.currentTarget.selectionEnd).includes("\n");
+    if (event.key === "ArrowUp" && onFirstLine) {
       event.preventDefault();
+      if (historyIndex === -1) {
+        draftBeforeHistoryRef.current = code;
+      }
       const next = Math.min(history.length - 1, historyIndex + 1);
       setHistoryIndex(next);
       setCode(history[next] ?? "");
-    } else if (
-      event.key === "ArrowDown" &&
-      historyIndex >= 0 &&
-      event.currentTarget.selectionEnd === event.currentTarget.value.length
-    ) {
+    } else if (event.key === "ArrowDown" && historyIndex >= 0 && onLastLine) {
       event.preventDefault();
       const next = historyIndex - 1;
       setHistoryIndex(next);
-      setCode(next < 0 ? "" : (history[next] ?? ""));
+      setCode(next < 0 ? draftBeforeHistoryRef.current : (history[next] ?? ""));
     }
   }
 
   return (
     <div className={styles.studioPane} role="tabpanel" aria-label={gt`Add-in console and REPL`}>
       <div className={styles.consoleToolbar}>
-        <input
-          className={styles.consoleSearch}
-          aria-label={gt`Filter console events`}
-          placeholder={gt`Filter logs, errors, Office.js...`}
-          value={search}
-          onChange={(event) => setSearch(event.target.value)}
-        />
+        <div className="min-w-28 flex-1">
+          <Input
+            size="compact"
+            aria-label={gt`Filter console events`}
+            placeholder={gt`Filter logs, errors, Office.js...`}
+            value={search}
+            onChange={(event) => setSearch(event.target.value)}
+          />
+        </div>
         <div className={styles.segmented} role="group" aria-label={gt`Log category`}>
           {LOG_FILTERS.map(([key, label]) => (
             <button
@@ -353,7 +360,12 @@ export function ExcelConsolePanel({
       </div>
 
       {notice ? (
-        <p className={styles.notice} style={{ margin: "6px 10px 0" }}>
+        <p
+          role="status"
+          aria-live="polite"
+          className={styles.notice}
+          style={{ margin: "6px 10px 0" }}
+        >
           {notice}
         </p>
       ) : null}
@@ -463,6 +475,13 @@ export function ExcelConsolePanel({
       <div className={styles.replDock}>
         {studio.replEntries.length > 0 ? (
           <div className={styles.replResults} aria-label={gt`REPL results`}>
+            {studio.replEntries.length > 8 ? (
+              <p className={styles.notice}>
+                <T>
+                  Showing latest 8 of <Var>{studio.replEntries.length}</Var> REPL runs.
+                </T>
+              </p>
+            ) : null}
             {studio.replEntries.slice(-8).map((entry: ReplEntry) => (
               <div key={entry.id} className={styles.replEntry}>
                 <div className={styles.replEntryHead}>
@@ -505,11 +524,31 @@ export function ExcelConsolePanel({
         ) : null}
 
         <div className={styles.inlineActions}>
-          <div className={styles.segmented} role="radiogroup" aria-label={gt`REPL mode`}>
+          <div
+            className={styles.segmented}
+            role="radiogroup"
+            aria-label={gt`REPL mode`}
+            onKeyDown={(event) => {
+              if (
+                event.key === "ArrowLeft" ||
+                event.key === "ArrowRight" ||
+                event.key === "ArrowUp" ||
+                event.key === "ArrowDown"
+              ) {
+                event.preventDefault();
+                const next = replMode === "excel" ? "expression" : "excel";
+                setReplMode(next);
+                const radios =
+                  event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="radio"]');
+                radios[next === "excel" ? 0 : 1]?.focus();
+              }
+            }}
+          >
             <button
               type="button"
               role="radio"
               aria-checked={replMode === "excel"}
+              tabIndex={replMode === "excel" ? 0 : -1}
               onClick={() => setReplMode("excel")}
             >
               <code>Excel.run</code>
@@ -518,6 +557,7 @@ export function ExcelConsolePanel({
               type="button"
               role="radio"
               aria-checked={replMode === "expression"}
+              tabIndex={replMode === "expression" ? 0 : -1}
               onClick={() => setReplMode("expression")}
             >
               <T>Raw JS</T>
@@ -545,18 +585,22 @@ export function ExcelConsolePanel({
             className={styles.replTextarea}
             aria-label={gt`REPL expression`}
             rows={2}
+            disabled={!canOperate}
             placeholder={
               replMode === "excel"
                 ? gt`Excel.run body (context available) · Enter to run, Shift+Enter for newline...`
                 : gt`JavaScript expression in taskpane · Enter to run, ↑/↓ history...`
             }
             value={code}
-            onChange={(event) => setCode(event.target.value)}
+            onChange={(event) => {
+              setCode(event.target.value);
+              if (historyIndex === -1) draftBeforeHistoryRef.current = event.target.value;
+            }}
             onKeyDown={handleReplKeyDown}
           />
           <Button
             size="sm"
-            disabled={running || !code.trim()}
+            disabled={running || !code.trim() || !canOperate}
             onClick={() => void executeRepl()}
             aria-label={gt`Run REPL code`}
           >

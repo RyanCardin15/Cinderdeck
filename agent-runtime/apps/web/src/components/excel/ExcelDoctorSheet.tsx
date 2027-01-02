@@ -30,6 +30,7 @@ import {
   DialogDescription,
   DialogFooter,
   DialogHeader,
+  DialogPanel,
   DialogPopup,
   DialogTitle,
 } from "~/components/ui/dialog";
@@ -38,7 +39,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
 import type { ComposerThreadTarget } from "~/composerDraftStore";
 import { useComposerHandleContext } from "~/composerHandleContext";
 import { readLocalApi } from "~/localApi";
-import { excelEnvironment } from "~/state/excel";
+import { excelEnvironment, useExcelCanOperate, useIsLocalExcelEnvironment } from "~/state/excel";
 import { useAtomCommand } from "~/state/use-atom-command";
 
 import { buildDoctorSetupPrompt, stageExcelAgentPrompt } from "./excelAgentPrompts";
@@ -113,6 +114,8 @@ export function ExcelDoctorSheet({
   const composerRef = useComposerHandleContext();
   const doctorCmd = useAtomCommand(excelEnvironment.doctor, { reportFailure: false });
   const probeCmd = useAtomCommand(excelEnvironment.probe, { reportFailure: false });
+  const canOperate = useExcelCanOperate(threadRef.environmentId);
+  const isLocalEnvironment = useIsLocalExcelEnvironment(threadRef.environmentId);
   const studio = useExcelStudioStore((state) => selectExcelStudioThread(state, threadRef));
 
   const [loading, setLoading] = useState(false);
@@ -131,22 +134,20 @@ export function ExcelDoctorSheet({
   async function runCheck() {
     setLoading(true);
     setError("");
-    try {
-      const result = await doctorCmd({
-        environmentId: threadRef.environmentId,
-        input: {
-          action: "check",
-          ...(workspaceRoot ? { projectRoot: workspaceRoot } : {}),
-          threadId: threadRef.threadId,
-        },
-      });
-      if (result._tag === "Failure") throw squashAtomCommandFailure(result);
-      useExcelStudioStore.getState().setDoctorResult(threadRef, result.value);
-    } catch (cause) {
-      setError(failureText(cause, m));
-    } finally {
-      setLoading(false);
+    const result = await doctorCmd({
+      environmentId: threadRef.environmentId,
+      input: {
+        action: "check",
+        ...(workspaceRoot ? { projectRoot: workspaceRoot } : {}),
+        threadId: threadRef.threadId,
+      },
+    });
+    setLoading(false);
+    if (result._tag === "Failure") {
+      setError(failureText(squashAtomCommandFailure(result), m));
+      return;
     }
+    useExcelStudioStore.getState().setDoctorResult(threadRef, result.value);
   }
 
   const runInitialCheck = useEffectEvent((root: string | null | undefined, signal: AbortSignal) =>
@@ -192,69 +193,66 @@ export function ExcelDoctorSheet({
       readonly replace?: boolean;
     } = {},
   ) {
+    if (!canOperate) return;
     setBusyFix(fixId);
     setError("");
     setNotice("");
-    try {
-      const result = await doctorCmd({
-        environmentId: threadRef.environmentId,
-        input: {
-          action: "fix",
-          fixId,
-          ...(workspaceRoot ? { projectRoot: workspaceRoot } : {}),
-          ...extra,
-          threadId: threadRef.threadId,
-        },
-      });
-      if (result._tag === "Failure") throw squashAtomCommandFailure(result);
-      useExcelStudioStore.getState().setDoctorResult(threadRef, result.value);
-      const fix = result.value.fixResult;
-      if (fix) {
-        if (!fix.ok) {
-          if (fixId === "sideload.add" && fix.blocked === "exists" && extra.manifestPath) {
-            setConfirmReplaceManifest(extra.manifestPath);
-          }
-          setError(fix.message);
-        } else {
-          setConfirmReplaceManifest(null);
-          setNotice(
-            fix.restartRequired
-              ? gt`${{ message: fix.message }} Quit and reopen Excel for changes to take effect.`
-              : fix.message,
-          );
-        }
-      }
-      setConfirmCacheClear(false);
-    } catch (cause) {
-      setError(failureText(cause, m));
-    } finally {
-      setBusyFix("");
+    const result = await doctorCmd({
+      environmentId: threadRef.environmentId,
+      input: {
+        action: "fix",
+        fixId,
+        ...(workspaceRoot ? { projectRoot: workspaceRoot } : {}),
+        ...extra,
+        threadId: threadRef.threadId,
+      },
+    });
+    setBusyFix("");
+    if (result._tag === "Failure") {
+      setError(failureText(squashAtomCommandFailure(result), m));
+      return;
     }
+    useExcelStudioStore.getState().setDoctorResult(threadRef, result.value);
+    const fix = result.value.fixResult;
+    if (fix) {
+      if (!fix.ok) {
+        if (fixId === "sideload.add" && fix.blocked === "exists" && extra.manifestPath) {
+          setConfirmReplaceManifest(extra.manifestPath);
+        }
+        setError(fix.message);
+      } else {
+        setConfirmReplaceManifest(null);
+        setNotice(
+          fix.restartRequired
+            ? gt`${{ message: fix.message }} Quit and reopen Excel for changes to take effect.`
+            : fix.message,
+        );
+      }
+    }
+    setConfirmCacheClear(false);
   }
 
   async function inspectProbeProject() {
     setSetupBusy(true);
     setError("");
     setNotice("");
-    try {
-      const result = await probeCmd({
-        environmentId: threadRef.environmentId,
-        input: {
-          action: "setup",
-          ...(workspaceRoot ? { projectRoot: workspaceRoot } : {}),
-          threadId: threadRef.threadId,
-        },
-      });
-      if (result._tag === "Failure") throw squashAtomCommandFailure(result);
-      setProbeSetup(result.value.setup);
-      const detected = snippetTargetFromSetup(result.value.setup);
-      if (detected) {
-        setBundler(detected);
-      }
-    } catch (cause) {
-      setError(failureText(cause, m));
-    } finally {
-      setSetupBusy(false);
+    const result = await probeCmd({
+      environmentId: threadRef.environmentId,
+      input: {
+        action: "setup",
+        ...(workspaceRoot ? { projectRoot: workspaceRoot } : {}),
+        threadId: threadRef.threadId,
+      },
+    });
+    setSetupBusy(false);
+    if (result._tag === "Failure") {
+      setError(failureText(squashAtomCommandFailure(result), m));
+      return;
+    }
+    setProbeSetup(result.value.setup);
+    const detected = snippetTargetFromSetup(result.value.setup);
+    if (detected) {
+      setBundler(detected);
     }
   }
 
@@ -262,44 +260,43 @@ export function ExcelDoctorSheet({
   const installedPatches = (probeSetup?.patches ?? []).filter((p) => p.applied);
 
   async function applyProbePatches(action: "applySetup" | "removeSetup") {
+    if (!canOperate) return;
     const targets = action === "applySetup" ? pendingPatches : installedPatches;
     if (!targets.length) return;
     setSetupBusy(true);
     setError("");
     setNotice("");
-    try {
-      const result = await probeCmd({
-        environmentId: threadRef.environmentId,
-        input: {
-          action,
-          ...(workspaceRoot ? { projectRoot: workspaceRoot } : {}),
-          patchIds: targets.map((p) => p.id),
-          expect: targets.map((p) => ({ id: p.id, sha256: p.beforeSha256 })),
-          threadId: threadRef.threadId,
-        },
-      });
-      if (result._tag === "Failure") throw squashAtomCommandFailure(result);
-      if (result.value.setup) setProbeSetup(result.value.setup);
-      const expectedApplied = action === "applySetup";
-      const changed = (result.value.applied ?? []).filter((p) => p.applied === expectedApplied);
-      if (changed.length === 0) {
-        setError(
-          result.value.setup?.warnings?.[0] ??
-            (action === "applySetup"
-              ? gt`No files were changed. Re-inspect the project or check warnings below.`
-              : gt`No probe patches were removed. Re-inspect the project or check warnings below.`),
-        );
-      } else {
-        setNotice(
-          action === "applySetup"
-            ? gt`Applied ${{ count: changed.length }} probe setup patch(es). Restart your dev server and reload the Excel taskpane.`
-            : gt`Removed ${{ count: changed.length }} probe setup patch(es).`,
-        );
-      }
-    } catch (cause) {
-      setError(failureText(cause, m));
-    } finally {
-      setSetupBusy(false);
+    const result = await probeCmd({
+      environmentId: threadRef.environmentId,
+      input: {
+        action,
+        ...(workspaceRoot ? { projectRoot: workspaceRoot } : {}),
+        patchIds: targets.map((p) => p.id),
+        expect: targets.map((p) => ({ id: p.id, sha256: p.beforeSha256 })),
+        threadId: threadRef.threadId,
+      },
+    });
+    setSetupBusy(false);
+    if (result._tag === "Failure") {
+      setError(failureText(squashAtomCommandFailure(result), m));
+      return;
+    }
+    if (result.value.setup) setProbeSetup(result.value.setup);
+    const expectedApplied = action === "applySetup";
+    const changed = (result.value.applied ?? []).filter((p) => p.applied === expectedApplied);
+    if (changed.length === 0) {
+      setError(
+        result.value.setup?.warnings?.[0] ??
+          (action === "applySetup"
+            ? gt`No files were changed. Re-inspect the project or check warnings below.`
+            : gt`No probe patches were removed. Re-inspect the project or check warnings below.`),
+      );
+    } else {
+      setNotice(
+        action === "applySetup"
+          ? gt`Applied ${{ count: changed.length }} probe setup patch(es). Restart your dev server and reload the Excel taskpane.`
+          : gt`Removed ${{ count: changed.length }} probe setup patch(es).`,
+      );
     }
   }
 
@@ -309,6 +306,12 @@ export function ExcelDoctorSheet({
     const pane = settingsPaneForUrl(settingsUrl);
     if (!pane) {
       setError(gt`Open macOS System Settings -> Privacy & Security to update this permission.`);
+      return;
+    }
+    if (!isLocalEnvironment) {
+      setError(
+        gt`Open macOS System Settings -> Privacy & Security on the remote Mac running Excel.`,
+      );
       return;
     }
     const localApi = readLocalApi();
@@ -344,538 +347,591 @@ export function ExcelDoctorSheet({
           </DialogDescription>
         </DialogHeader>
 
-        <div className={styles.doctorBody}>
-          {error ? (
-            <p role="alert" className={styles.errorBox}>
-              {error}
-            </p>
-          ) : null}
-          {notice ? <p className={styles.notice}>{notice}</p> : null}
+        <DialogPanel>
+          <div className={styles.doctorBody}>
+            {error ? (
+              <p role="alert" className={styles.errorBox}>
+                {error}
+              </p>
+            ) : null}
+            {notice ? (
+              <p role="status" aria-live="polite" className={styles.notice}>
+                {notice}
+              </p>
+            ) : null}
 
-          {doctor?.excel.isAppStore ? (
-            <div className={styles.doctorBanner} role="status">
-              <T>
-                <strong>Mac App Store Excel detected:</strong> Microsoft's App Store build ignores
-                Web Inspector (<code>OfficeWebAddinDeveloperExtras</code>). Use Cinderdeck's
-                built-in Probe DevTools (Workbook, Console/REPL, Office.js &amp; Network) to debug
-                add-ins directly. Sideloading and window mirroring work normally.
-              </T>
-            </div>
-          ) : null}
-
-          <section style={{ display: "grid", gap: 8 }}>
-            <h3 className={styles.sectionHeader}>
-              <T>Excel Host &amp; Inspector</T>
-              <span className={styles.sectionHeaderRight}>
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  disabled={loading}
-                  onClick={() => void runCheck()}
-                >
-                  <RefreshCwIcon /> {loading ? <T>Checking...</T> : <T>Re-check</T>}
-                </Button>
-              </span>
-            </h3>
-
-            <div className={styles.doctorRow}>
-              <div className={styles.doctorRowInfo}>
-                <strong>
-                  <T>Microsoft Excel</T>
-                </strong>
-                <span>
-                  {doctor ? (
-                    doctor.excel.installed ? (
-                      `${doctor.excel.version ?? installedFallback}${doctor.excel.build ? ` (${doctor.excel.build})` : ""} · ${doctor.excel.path ?? ""}`
-                    ) : (
-                      <T>Microsoft Excel was not found on this Mac.</T>
-                    )
-                  ) : (
-                    <T>Checking installation...</T>
-                  )}
-                </span>
+            {doctor?.excel.isAppStore ? (
+              <div className={styles.doctorBanner} role="status">
+                <T>
+                  <strong>Mac App Store Excel detected:</strong> Microsoft's App Store build ignores
+                  Web Inspector (<code>OfficeWebAddinDeveloperExtras</code>). Use Cinderdeck's
+                  built-in Probe DevTools (Workbook, Console/REPL, Office.js &amp; Network) to debug
+                  add-ins directly. Sideloading and window mirroring work normally.
+                </T>
               </div>
-              <div className={styles.inlineActions}>
-                {doctor?.excel.installed ? (
-                  <span className={styles.badge} data-tone="ok">
-                    <T>Installed</T>
-                  </span>
-                ) : doctor ? (
-                  <span className={styles.badge} data-tone="error">
-                    <T>Missing</T>
-                  </span>
-                ) : null}
-                {excelRunning ? (
-                  <span className={styles.badge} data-tone="info">
-                    <T>
-                      Running (<Var>{doctor!.excel.runningPids.length}</Var>)
-                    </T>
-                  </span>
-                ) : null}
-              </div>
-            </div>
+            ) : null}
 
-            <div className={styles.doctorRow}>
-              <div className={styles.doctorRowInfo}>
-                <strong>
-                  <T>Web Inspector (OfficeWebAddinDeveloperExtras)</T>
-                </strong>
-                <span>
-                  {doctor?.excel.isAppStore ? (
-                    <T>
-                      Unavailable on Mac App Store Excel. Install Office from Microsoft's installer
-                      for Web Inspector, or use the Cinderdeck Probe.
-                    </T>
-                  ) : excelRunning ? (
-                    <T>
-                      Allows right-clicking the Excel taskpane and choosing Inspect Element. Restart
-                      Excel after changing.
-                    </T>
-                  ) : (
-                    <T>Allows right-clicking the Excel taskpane and choosing Inspect Element.</T>
-                  )}
-                </span>
-              </div>
-              <Switch
-                aria-label={gt`Enable Web Inspector for Excel`}
-                checked={!doctor?.excel.isAppStore && doctor?.excel.developerExtras === true}
-                disabled={!doctor || doctor.excel.isAppStore || Boolean(busyFix)}
-                onCheckedChange={(checked) =>
-                  void applyFix(checked ? "inspector.enable" : "inspector.disable")
-                }
-              />
-            </div>
-
-            <div className={styles.doctorRow}>
-              <div className={styles.doctorRowInfo}>
-                <strong>
-                  <T>macOS Capture &amp; Control Permissions</T>
-                </strong>
-                <span>
-                  <T>
-                    Screen Recording mirrors windows; Accessibility enables clicks and shortcuts.
-                  </T>
-                </span>
-              </div>
-              <div className={styles.inlineActions}>
-                <span
-                  className={styles.badge}
-                  data-tone={
-                    doctor?.permissions.screenRecording === true
-                      ? "ok"
-                      : doctor?.permissions.screenRecording === false
-                        ? "error"
-                        : undefined
-                  }
-                >
-                  {doctor?.permissions.screenRecording === true ? (
-                    <T>Screen: Allowed</T>
-                  ) : doctor?.permissions.screenRecording === false ? (
-                    <T>Screen: Denied</T>
-                  ) : (
-                    <T>Screen: Unknown</T>
-                  )}
-                </span>
-                <span
-                  className={styles.badge}
-                  data-tone={
-                    doctor?.permissions.accessibility === true
-                      ? "ok"
-                      : doctor?.permissions.accessibility === false
-                        ? "warn"
-                        : undefined
-                  }
-                >
-                  {doctor?.permissions.accessibility === true ? (
-                    <T>Accessibility: Allowed</T>
-                  ) : doctor?.permissions.accessibility === false ? (
-                    <T>Accessibility: Off</T>
-                  ) : (
-                    <T>Accessibility: Unknown</T>
-                  )}
-                </span>
-              </div>
-            </div>
-          </section>
-
-          {doctor?.checks.length ? (
-            <section style={{ display: "grid", gap: 6 }}>
+            <section style={{ display: "grid", gap: 8 }}>
               <h3 className={styles.sectionHeader}>
-                <T>Diagnostics checklist</T>
-                <span className={styles.countPill}>{doctor.checks.length}</span>
+                <T>Excel Host &amp; Inspector</T>
+                <span className={styles.sectionHeaderRight}>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    disabled={loading}
+                    onClick={() => void runCheck()}
+                  >
+                    <RefreshCwIcon /> {loading ? <T>Checking...</T> : <T>Re-check</T>}
+                  </Button>
+                </span>
               </h3>
-              {doctor.checks.map((check) => (
-                <div key={check.id} className={styles.doctorRow}>
-                  <div className={styles.doctorRowInfo}>
-                    <strong className={styles.inlineActions}>
-                      {check.status === "ok" ? (
-                        <CheckCircle2Icon size={13} style={{ color: "var(--success)" }} />
-                      ) : check.status === "error" ? (
-                        <XCircleIcon size={13} style={{ color: "var(--destructive)" }} />
-                      ) : check.status === "warn" ? (
-                        <AlertTriangleIcon size={13} style={{ color: "var(--warning)" }} />
+
+              <div className={styles.doctorRow}>
+                <div className={styles.doctorRowInfo}>
+                  <strong>
+                    <T>Microsoft Excel</T>
+                  </strong>
+                  <span>
+                    {doctor ? (
+                      doctor.excel.installed ? (
+                        `${doctor.excel.version ?? installedFallback}${doctor.excel.build ? ` (${doctor.excel.build})` : ""} · ${doctor.excel.path ?? ""}`
                       ) : (
-                        <ShieldAlertIcon size={13} />
-                      )}
-                      {check.title}
-                    </strong>
-                    <span>{check.summary}</span>
-                    {check.detail ? <span>{check.detail}</span> : null}
-                    {check.commandHint ? (
-                      <div className={styles.inlineActions} style={{ marginTop: 4 }}>
-                        <code style={{ fontSize: 10.5 }}>{check.commandHint}</code>
-                        <button
-                          type="button"
-                          className={styles.quickBtn}
-                          aria-label={gt`Copy command for ${{ title: check.title }}`}
-                          onClick={() => {
-                            void navigator.clipboard?.writeText(check.commandHint!);
-                            setNotice(gt`Command copied to clipboard.`);
-                          }}
-                        >
-                          <CopyIcon size={10} />
-                        </button>
-                      </div>
-                    ) : null}
-                  </div>
-                  {check.settingsUrl ? (
-                    <button
-                      type="button"
-                      className={styles.quickBtn}
-                      onClick={() => void openSettings(check.settingsUrl!)}
-                    >
-                      <ExternalLinkIcon size={11} /> <T>Settings</T>
-                    </button>
+                        <T>Microsoft Excel was not found on this Mac.</T>
+                      )
+                    ) : (
+                      <T>Checking installation...</T>
+                    )}
+                  </span>
+                </div>
+                <div className={styles.inlineActions}>
+                  {doctor?.excel.installed ? (
+                    <span className={styles.badge} data-tone="ok">
+                      <T>Installed</T>
+                    </span>
+                  ) : doctor ? (
+                    <span className={styles.badge} data-tone="error">
+                      <T>Missing</T>
+                    </span>
+                  ) : null}
+                  {excelRunning ? (
+                    <span className={styles.badge} data-tone="info">
+                      <T>
+                        Running (<Var>{doctor!.excel.runningPids.length}</Var>)
+                      </T>
+                    </span>
                   ) : null}
                 </div>
-              ))}
-            </section>
-          ) : null}
+              </div>
 
-          <section style={{ display: "grid", gap: 8 }}>
-            <h3 className={styles.sectionHeader}>
-              <FileCode2Icon size={12} aria-hidden /> <T>Sideloaded &amp; Project Manifests</T>
-              <span className={styles.countPill}>
-                {(doctor?.sideloads.length ?? 0) + (doctor?.projectManifests.length ?? 0)}
-              </span>
-            </h3>
-            {doctor?.sideloads.length ? (
-              doctor.sideloads.map((entry) => (
-                <div key={entry.path} className={styles.doctorRow}>
-                  <div className={styles.doctorRowInfo}>
-                    <strong>{entry.report.displayName || entry.fileName}</strong>
-                    <span>
-                      {entry.fileName}
-                      {entry.report.sourceLocation ? ` · ${entry.report.sourceLocation}` : ""}
-                    </span>
-                    {entry.report.issues.length > 0 ? (
-                      <span style={{ color: "var(--destructive)" }}>
-                        {entry.report.issues.map((i) => i.message).join("; ")}
-                      </span>
-                    ) : null}
-                  </div>
-                  <div className={styles.inlineActions}>
-                    <span className={styles.badge} data-tone={entry.report.valid ? "ok" : "error"}>
-                      {entry.report.valid ? <T>Valid</T> : <T>Invalid</T>}
-                    </span>
-                    {entry.stale ? (
-                      <span className={styles.badge} data-tone="warn">
-                        <T>Stale</T>
-                      </span>
-                    ) : null}
-                    {entry.managedByCinderdeck ? (
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        disabled={Boolean(busyFix)}
-                        aria-label={gt`Remove sideload ${{ fileName: entry.fileName }}`}
-                        onClick={() => void applyFix("sideload.remove", { entry: entry.fileName })}
-                      >
-                        <Trash2Icon /> <T>Remove</T>
-                      </Button>
+              <div className={styles.doctorRow}>
+                <div className={styles.doctorRowInfo}>
+                  <strong>
+                    <T>Web Inspector (OfficeWebAddinDeveloperExtras)</T>
+                  </strong>
+                  <span>
+                    {doctor?.excel.isAppStore ? (
+                      <T>
+                        Unavailable on Mac App Store Excel. Install Office from Microsoft's
+                        installer for Web Inspector, or use the Cinderdeck Probe.
+                      </T>
+                    ) : excelRunning ? (
+                      <T>
+                        Allows right-clicking the Excel taskpane and choosing Inspect Element.
+                        Restart Excel after changing.
+                      </T>
                     ) : (
-                      <Tooltip>
-                        <TooltipTrigger render={<span className={styles.badge} />}>
-                          <T>External</T>
-                        </TooltipTrigger>
-                        <TooltipPopup>
-                          <T>Added outside Cinderdeck</T>
-                        </TooltipPopup>
-                      </Tooltip>
+                      <T>Allows right-clicking the Excel taskpane and choosing Inspect Element.</T>
                     )}
-                  </div>
+                  </span>
                 </div>
-              ))
-            ) : (
-              <p className={styles.notice}>
-                <T>No sideloaded Excel manifests found in wef folder.</T>
-              </p>
-            )}
+                <Switch
+                  aria-label={gt`Enable Web Inspector for Excel`}
+                  checked={!doctor?.excel.isAppStore && doctor?.excel.developerExtras === true}
+                  disabled={!doctor || doctor.excel.isAppStore || Boolean(busyFix) || !canOperate}
+                  onCheckedChange={(checked) =>
+                    void applyFix(checked ? "inspector.enable" : "inspector.disable")
+                  }
+                />
+              </div>
 
-            {doctor?.projectManifests.length
-              ? doctor.projectManifests.map((manifest) => (
-                  <div key={manifest.file} className={styles.doctorRow}>
+              <div className={styles.doctorRow}>
+                <div className={styles.doctorRowInfo}>
+                  <strong>
+                    <T>macOS Capture &amp; Control Permissions</T>
+                  </strong>
+                  <span>
+                    <T>
+                      Screen Recording mirrors windows; Accessibility enables clicks and shortcuts.
+                    </T>
+                  </span>
+                </div>
+                <div className={styles.inlineActions}>
+                  <span
+                    className={styles.badge}
+                    data-tone={
+                      doctor?.permissions.screenRecording === true
+                        ? "ok"
+                        : doctor?.permissions.screenRecording === false
+                          ? "error"
+                          : undefined
+                    }
+                  >
+                    {doctor?.permissions.screenRecording === true ? (
+                      <T>Screen: Allowed</T>
+                    ) : doctor?.permissions.screenRecording === false ? (
+                      <T>Screen: Denied</T>
+                    ) : (
+                      <T>Screen: Unknown</T>
+                    )}
+                  </span>
+                  <span
+                    className={styles.badge}
+                    data-tone={
+                      doctor?.permissions.accessibility === true
+                        ? "ok"
+                        : doctor?.permissions.accessibility === false
+                          ? "warn"
+                          : undefined
+                    }
+                  >
+                    {doctor?.permissions.accessibility === true ? (
+                      <T>Accessibility: Allowed</T>
+                    ) : doctor?.permissions.accessibility === false ? (
+                      <T>Accessibility: Off</T>
+                    ) : (
+                      <T>Accessibility: Unknown</T>
+                    )}
+                  </span>
+                </div>
+              </div>
+            </section>
+
+            {doctor?.checks.length ? (
+              <section style={{ display: "grid", gap: 6 }}>
+                <h3 className={styles.sectionHeader}>
+                  <T>Diagnostics checklist</T>
+                  <span className={styles.countPill}>{doctor.checks.length}</span>
+                </h3>
+                {doctor.checks.map((check) => (
+                  <div key={check.id} className={styles.doctorRow}>
                     <div className={styles.doctorRowInfo}>
-                      <strong>{manifest.displayName || manifest.file.split("/").at(-1)}</strong>
-                      <span>{manifest.file}</span>
-                      {manifest.issues.length > 0 ? (
+                      <strong className={styles.inlineActions}>
+                        {check.status === "ok" ? (
+                          <CheckCircle2Icon size={13} style={{ color: "var(--success)" }} />
+                        ) : check.status === "error" ? (
+                          <XCircleIcon size={13} style={{ color: "var(--destructive)" }} />
+                        ) : check.status === "warn" ? (
+                          <AlertTriangleIcon size={13} style={{ color: "var(--warning)" }} />
+                        ) : (
+                          <ShieldAlertIcon size={13} />
+                        )}
+                        {check.title}
+                      </strong>
+                      <span>{check.summary}</span>
+                      {check.detail ? <span>{check.detail}</span> : null}
+                      {check.commandHint ? (
+                        <div className={styles.inlineActions} style={{ marginTop: 4 }}>
+                          <code dir="ltr" style={{ fontSize: 10.5 }}>
+                            {check.commandHint}
+                          </code>
+                          <button
+                            type="button"
+                            className={styles.quickBtn}
+                            aria-label={gt`Copy command for ${{ title: check.title }}`}
+                            onClick={() => {
+                              void navigator.clipboard?.writeText(check.commandHint!);
+                              setNotice(gt`Command copied to clipboard.`);
+                            }}
+                          >
+                            <CopyIcon size={10} />
+                          </button>
+                        </div>
+                      ) : null}
+                    </div>
+                    {check.settingsUrl ? (
+                      <button
+                        type="button"
+                        className={styles.quickBtn}
+                        onClick={() => void openSettings(check.settingsUrl!)}
+                      >
+                        <ExternalLinkIcon size={11} /> <T>Settings</T>
+                      </button>
+                    ) : null}
+                  </div>
+                ))}
+              </section>
+            ) : null}
+
+            <section style={{ display: "grid", gap: 8 }}>
+              <h3 className={styles.sectionHeader}>
+                <FileCode2Icon size={12} aria-hidden /> <T>Sideloaded &amp; Project Manifests</T>
+                <span className={styles.countPill}>
+                  {(doctor?.sideloads.length ?? 0) + (doctor?.projectManifests.length ?? 0)}
+                </span>
+              </h3>
+              {doctor?.sideloads.length ? (
+                doctor.sideloads.map((entry) => (
+                  <div key={entry.path} className={styles.doctorRow}>
+                    <div className={styles.doctorRowInfo}>
+                      <strong>{entry.report.displayName || entry.fileName}</strong>
+                      <span>
+                        {entry.fileName}
+                        {entry.report.sourceLocation ? ` · ${entry.report.sourceLocation}` : ""}
+                      </span>
+                      {entry.report.issues.length > 0 ? (
                         <span style={{ color: "var(--destructive)" }}>
-                          {manifest.issues.map((i) => `${i.code}: ${i.message}`).join(" · ")}
+                          {entry.report.issues.map((i) => i.message).join("; ")}
                         </span>
                       ) : null}
                     </div>
                     <div className={styles.inlineActions}>
-                      <span className={styles.badge} data-tone={manifest.valid ? "ok" : "error"}>
-                        {manifest.valid ? (
-                          <T>Valid</T>
-                        ) : (
-                          <T>
-                            <Var>{manifest.issues.length}</Var> issue(s)
-                          </T>
-                        )}
+                      <span
+                        className={styles.badge}
+                        data-tone={entry.report.valid ? "ok" : "error"}
+                      >
+                        {entry.report.valid ? <T>Valid</T> : <T>Invalid</T>}
                       </span>
-                      {confirmReplaceManifest === manifest.file ? (
-                        <>
-                          <Button
-                            size="xs"
-                            variant="destructive"
-                            disabled={Boolean(busyFix)}
-                            onClick={() =>
-                              void applyFix("sideload.add", {
-                                manifestPath: manifest.file,
-                                replace: true,
-                              })
-                            }
-                          >
-                            <T>Overwrite existing</T>
-                          </Button>
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            onClick={() => setConfirmReplaceManifest(null)}
-                          >
-                            <T>Cancel</T>
-                          </Button>
-                        </>
-                      ) : (
+                      {entry.stale ? (
+                        <span className={styles.badge} data-tone="warn">
+                          <T>Stale</T>
+                        </span>
+                      ) : null}
+                      {entry.managedByCinderdeck ? (
                         <Button
                           size="xs"
-                          variant="outline"
-                          disabled={Boolean(busyFix)}
+                          variant="ghost"
+                          disabled={Boolean(busyFix) || !canOperate}
+                          aria-label={gt`Remove sideload ${{ fileName: entry.fileName }}`}
                           onClick={() =>
-                            void applyFix("sideload.add", {
-                              manifestPath: manifest.file,
-                            })
+                            void applyFix("sideload.remove", { entry: entry.fileName })
                           }
                         >
-                          <T>Sideload</T>
+                          <Trash2Icon /> <T>Remove</T>
                         </Button>
+                      ) : (
+                        <Tooltip>
+                          <TooltipTrigger render={<span className={styles.badge} />}>
+                            <T>External</T>
+                          </TooltipTrigger>
+                          <TooltipPopup>
+                            <T>Added outside Cinderdeck</T>
+                          </TooltipPopup>
+                        </Tooltip>
                       )}
                     </div>
                   </div>
                 ))
-              : null}
-          </section>
+              ) : (
+                <p className={styles.notice}>
+                  <T>No sideloaded Excel manifests found in wef folder.</T>
+                </p>
+              )}
 
-          <section style={{ display: "grid", gap: 8 }}>
-            <h3 className={styles.sectionHeader}>
-              <HardDriveIcon size={12} aria-hidden /> <T>Excel WebKit Cache</T>
-            </h3>
-            <div className={styles.doctorRow}>
-              <div className={styles.doctorRowInfo}>
-                <strong>
-                  <T>Cached add-in bundles &amp; manifests</T>
-                </strong>
-                <span>
-                  {doctor?.cache.accessBlocked ? (
-                    <T>Cache directory access is restricted by macOS privacy permissions.</T>
-                  ) : excelRunning ? (
-                    <T>
-                      <Var>{formatBytes(doctor?.cache.totalBytes ?? null, m)}</Var> across{" "}
-                      <Var>{doctor?.cache.fileCount ?? "?"}</Var> files. Quit Excel before clearing.
-                    </T>
-                  ) : (
-                    <T>
-                      <Var>{formatBytes(doctor?.cache.totalBytes ?? null, m)}</Var> across{" "}
-                      <Var>{doctor?.cache.fileCount ?? "?"}</Var> files.
-                    </T>
-                  )}
-                </span>
-              </div>
-              {confirmCacheClear ? (
-                <div className={styles.inlineActions}>
+              {doctor?.projectManifests.length
+                ? doctor.projectManifests.map((manifest) => (
+                    <div key={manifest.file} className={styles.doctorRow}>
+                      <div className={styles.doctorRowInfo}>
+                        <strong>{manifest.displayName || manifest.file.split("/").at(-1)}</strong>
+                        <span dir="ltr">{manifest.file}</span>
+                        {manifest.issues.length > 0 ? (
+                          <span style={{ color: "var(--destructive-foreground)" }}>
+                            {manifest.issues.map((i) => `${i.code}: ${i.message}`).join(" · ")}
+                          </span>
+                        ) : null}
+                      </div>
+                      <div className={styles.inlineActions}>
+                        <span className={styles.badge} data-tone={manifest.valid ? "ok" : "error"}>
+                          {manifest.valid ? (
+                            <T>Valid</T>
+                          ) : (
+                            <T>
+                              <Var>{manifest.issues.length}</Var> issue(s)
+                            </T>
+                          )}
+                        </span>
+                        {confirmReplaceManifest === manifest.file ? (
+                          <>
+                            <Button
+                              size="xs"
+                              variant="destructive"
+                              disabled={Boolean(busyFix) || !canOperate}
+                              onClick={() =>
+                                void applyFix("sideload.add", {
+                                  manifestPath: manifest.file,
+                                  replace: true,
+                                })
+                              }
+                            >
+                              <T>Overwrite existing</T>
+                            </Button>
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              onClick={() => setConfirmReplaceManifest(null)}
+                            >
+                              <T>Cancel</T>
+                            </Button>
+                          </>
+                        ) : (
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            disabled={Boolean(busyFix) || !canOperate}
+                            onClick={() =>
+                              void applyFix("sideload.add", {
+                                manifestPath: manifest.file,
+                              })
+                            }
+                          >
+                            <T>Sideload</T>
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  ))
+                : null}
+            </section>
+
+            <section style={{ display: "grid", gap: 8 }}>
+              <h3 className={styles.sectionHeader}>
+                <HardDriveIcon size={12} aria-hidden /> <T>Excel WebKit Cache</T>
+              </h3>
+              <div className={styles.doctorRow}>
+                <div className={styles.doctorRowInfo}>
+                  <strong>
+                    <T>Cached add-in bundles &amp; manifests</T>
+                  </strong>
+                  <span>
+                    {doctor?.cache.accessBlocked ? (
+                      <T>Cache directory access is restricted by macOS privacy permissions.</T>
+                    ) : excelRunning ? (
+                      <T>
+                        <Var>{formatBytes(doctor?.cache.totalBytes ?? null, m)}</Var> across{" "}
+                        <Var>{doctor?.cache.fileCount ?? "?"}</Var> files. Quit Excel before
+                        clearing.
+                      </T>
+                    ) : (
+                      <T>
+                        <Var>{formatBytes(doctor?.cache.totalBytes ?? null, m)}</Var> across{" "}
+                        <Var>{doctor?.cache.fileCount ?? "?"}</Var> files.
+                      </T>
+                    )}
+                  </span>
+                </div>
+                {confirmCacheClear ? (
+                  <div className={styles.inlineActions}>
+                    <Button
+                      size="xs"
+                      variant="destructive"
+                      disabled={Boolean(busyFix) || excelRunning || !canOperate}
+                      onClick={() => void applyFix("cache.clear")}
+                    >
+                      <T>Confirm clear cache</T>
+                    </Button>
+                    <Button size="xs" variant="ghost" onClick={() => setConfirmCacheClear(false)}>
+                      <T>Cancel</T>
+                    </Button>
+                  </div>
+                ) : (
                   <Button
                     size="xs"
-                    variant="destructive"
-                    disabled={Boolean(busyFix) || excelRunning}
-                    onClick={() => void applyFix("cache.clear")}
+                    variant="outline"
+                    disabled={
+                      Boolean(busyFix) || excelRunning || doctor?.cache.accessBlocked || !canOperate
+                    }
+                    onClick={() => setConfirmCacheClear(true)}
                   >
-                    <T>Confirm clear cache</T>
+                    <T>Clear cache</T>
                   </Button>
-                  <Button size="xs" variant="ghost" onClick={() => setConfirmCacheClear(false)}>
-                    <T>Cancel</T>
-                  </Button>
-                </div>
-              ) : (
-                <Button
-                  size="xs"
-                  variant="outline"
-                  disabled={Boolean(busyFix) || excelRunning || doctor?.cache.accessBlocked}
-                  onClick={() => setConfirmCacheClear(true)}
-                >
-                  <T>Clear cache</T>
-                </Button>
-              )}
-            </div>
-          </section>
-
-          <section style={{ display: "grid", gap: 8 }}>
-            <h3 className={styles.sectionHeader}>
-              <WrenchIcon size={12} aria-hidden /> <T>Probe Auto-Setup</T>
-              <span className={styles.sectionHeaderRight}>
-                <Button
-                  size="xs"
-                  variant="outline"
-                  disabled={setupBusy}
-                  onClick={() => void inspectProbeProject()}
-                >
-                  {setupBusy ? <T>Inspecting...</T> : <T>Inspect project</T>}
-                </Button>
-              </span>
-            </h3>
-
-            <div className={styles.inlineActions}>
-              <div className={styles.segmented} role="radiogroup" aria-label={gt`Project bundler`}>
-                {BUNDLER_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={bundler === opt.id}
-                    onClick={() => setBundler(opt.id)}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-              <Button
-                size="xs"
-                variant="outline"
-                onClick={() => {
-                  stageExcelAgentPrompt(draftTarget, buildDoctorSetupPrompt(doctor, workspaceRoot));
-                  composerRef?.current?.focusAtEnd();
-                  setNotice(gt`Added setup request to the message box. Review and send.`);
-                }}
-              >
-                <MessageSquarePlusIcon /> <T>Ask agent to set up</T>
-              </Button>
-            </div>
-
-            {probeSetup ? (
-              <div className={styles.card}>
-                <div className={styles.inlineActions}>
-                  <span className={styles.badge} data-tone="info">
-                    {probeSetup.bundler}
-                    {probeSetup.framework ? ` · ${probeSetup.framework}` : ""}
-                  </span>
-                  <span
-                    className={styles.badge}
-                    data-tone={probeSetup.proxyConfigured ? "ok" : "warn"}
-                  >
-                    {probeSetup.proxyConfigured ? <T>Proxy: Configured</T> : <T>Proxy: Not set</T>}
-                  </span>
-                  <span
-                    className={styles.badge}
-                    data-tone={probeSetup.loaderInstalled ? "ok" : "warn"}
-                  >
-                    {probeSetup.loaderInstalled ? <T>Loader: Installed</T> : <T>Loader: Not set</T>}
-                  </span>
-                </div>
-                {probeSetup.warnings?.length ? (
-                  <div role="status" className={styles.errorBox}>
-                    {probeSetup.warnings.map((warning) => (
-                      <div key={warning}>{warning}</div>
-                    ))}
-                  </div>
-                ) : null}
-                {probeSetup.patches?.length ? (
-                  <>
-                    {probeSetup.patches.map((patch) => (
-                      <div key={patch.id} style={{ display: "grid", gap: 4 }}>
-                        <strong style={{ fontSize: 11 }}>
-                          {patch.kind}: {patch.file}
-                        </strong>
-                        <pre className={styles.codeBlock}>{patch.diff}</pre>
-                      </div>
-                    ))}
-                    <div className={styles.inlineActions}>
-                      {pendingPatches.length > 0 ? (
-                        <Button
-                          size="sm"
-                          disabled={setupBusy}
-                          onClick={() => void applyProbePatches("applySetup")}
-                        >
-                          <T>
-                            Apply patches (<Var>{pendingPatches.length}</Var>)
-                          </T>
-                        </Button>
-                      ) : null}
-                      {installedPatches.length > 0 ? (
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          disabled={setupBusy}
-                          onClick={() => void applyProbePatches("removeSetup")}
-                        >
-                          <T>
-                            Remove patches (<Var>{installedPatches.length}</Var>)
-                          </T>
-                        </Button>
-                      ) : null}
-                    </div>
-                  </>
-                ) : (
-                  <p className={styles.notice}>{probeSetup.instructions}</p>
                 )}
               </div>
-            ) : null}
+            </section>
 
-            <div style={{ display: "grid", gap: 6 }}>
-              <div className={styles.inlineActions} style={{ justifyContent: "space-between" }}>
-                <span style={{ fontSize: 11, color: "var(--muted-foreground)" }}>
-                  <T>Dev-server proxy snippet</T>
+            <section style={{ display: "grid", gap: 8 }}>
+              <h3 className={styles.sectionHeader}>
+                <WrenchIcon size={12} aria-hidden /> <T>Probe Auto-Setup</T>
+                <span className={styles.sectionHeaderRight}>
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    disabled={setupBusy}
+                    onClick={() => void inspectProbeProject()}
+                  >
+                    {setupBusy ? <T>Inspecting...</T> : <T>Inspect project</T>}
+                  </Button>
                 </span>
-                <button
-                  type="button"
-                  className={styles.quickBtn}
-                  onClick={() => {
-                    void navigator.clipboard?.writeText(snippets.proxySnippet);
-                    setNotice(gt`Copied proxy snippet.`);
+              </h3>
+
+              <div className={styles.inlineActions}>
+                <div
+                  className={styles.segmented}
+                  role="radiogroup"
+                  aria-label={gt`Project bundler`}
+                  onKeyDown={(event) => {
+                    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+                    const idx = BUNDLER_OPTIONS.findIndex((opt) => opt.id === bundler);
+                    const nextIdx =
+                      event.key === "ArrowRight" || event.key === "ArrowDown"
+                        ? (idx + 1) % BUNDLER_OPTIONS.length
+                        : event.key === "ArrowLeft" || event.key === "ArrowUp"
+                          ? (idx + BUNDLER_OPTIONS.length - 1) % BUNDLER_OPTIONS.length
+                          : event.key === "Home"
+                            ? 0
+                            : event.key === "End"
+                              ? BUNDLER_OPTIONS.length - 1
+                              : -1;
+                    if (nextIdx < 0) return;
+                    event.preventDefault();
+                    const nextOpt = BUNDLER_OPTIONS[nextIdx];
+                    if (nextOpt) setBundler(nextOpt.id);
+                    const radios =
+                      event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="radio"]');
+                    radios[nextIdx]?.focus();
                   }}
                 >
-                  <CopyIcon size={11} /> <T>Copy proxy</T>
-                </button>
-              </div>
-              <pre className={styles.codeBlock}>{snippets.proxySnippet}</pre>
-              <div className={styles.inlineActions} style={{ justifyContent: "space-between" }}>
-                <span style={{ fontSize: 11, color: "var(--muted-foreground)" }}>
-                  <T>Taskpane entry snippet</T>
-                </span>
-                <button
-                  type="button"
-                  className={styles.quickBtn}
+                  {BUNDLER_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={bundler === opt.id}
+                      tabIndex={bundler === opt.id ? 0 : -1}
+                      onClick={() => setBundler(opt.id)}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+                <Button
+                  size="xs"
+                  variant="outline"
                   onClick={() => {
-                    void navigator.clipboard?.writeText(snippets.loaderSnippet);
-                    setNotice(gt`Copied loader snippet.`);
+                    stageExcelAgentPrompt(
+                      draftTarget,
+                      buildDoctorSetupPrompt(doctor, workspaceRoot),
+                    );
+                    composerRef?.current?.focusAtEnd();
+                    setNotice(gt`Added setup request to the message box. Review and send.`);
                   }}
                 >
-                  <CopyIcon size={11} /> <T>Copy loader</T>
-                </button>
+                  <MessageSquarePlusIcon /> <T>Ask agent to set up</T>
+                </Button>
               </div>
-              <pre className={styles.codeBlock}>{snippets.loaderSnippet}</pre>
-            </div>
-          </section>
-        </div>
+
+              {probeSetup ? (
+                <div className={styles.card}>
+                  <div className={styles.inlineActions}>
+                    <span className={styles.badge} data-tone="info">
+                      {probeSetup.bundler}
+                      {probeSetup.framework ? ` · ${probeSetup.framework}` : ""}
+                    </span>
+                    <span
+                      className={styles.badge}
+                      data-tone={probeSetup.proxyConfigured ? "ok" : "warn"}
+                    >
+                      {probeSetup.proxyConfigured ? (
+                        <T>Proxy: Configured</T>
+                      ) : (
+                        <T>Proxy: Not set</T>
+                      )}
+                    </span>
+                    <span
+                      className={styles.badge}
+                      data-tone={probeSetup.loaderInstalled ? "ok" : "warn"}
+                    >
+                      {probeSetup.loaderInstalled ? (
+                        <T>Loader: Installed</T>
+                      ) : (
+                        <T>Loader: Not set</T>
+                      )}
+                    </span>
+                  </div>
+                  {probeSetup.warnings?.length ? (
+                    <div role="status" className={styles.errorBox}>
+                      {probeSetup.warnings.map((warning) => (
+                        <div key={warning}>{warning}</div>
+                      ))}
+                    </div>
+                  ) : null}
+                  {probeSetup.patches?.length ? (
+                    <>
+                      {probeSetup.patches.map((patch) => (
+                        <div key={patch.id} style={{ display: "grid", gap: 4 }}>
+                          <strong dir="ltr" style={{ fontSize: 11 }}>
+                            {patch.kind}: {patch.file}
+                          </strong>
+                          <pre className={styles.codeBlock}>{patch.diff}</pre>
+                        </div>
+                      ))}
+                      <div className={styles.inlineActions}>
+                        {pendingPatches.length > 0 ? (
+                          <Button
+                            size="sm"
+                            disabled={setupBusy || !canOperate}
+                            onClick={() => void applyProbePatches("applySetup")}
+                          >
+                            <T>
+                              Apply patches (<Var>{pendingPatches.length}</Var>)
+                            </T>
+                          </Button>
+                        ) : null}
+                        {installedPatches.length > 0 ? (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            disabled={setupBusy || !canOperate}
+                            onClick={() => void applyProbePatches("removeSetup")}
+                          >
+                            <T>
+                              Remove patches (<Var>{installedPatches.length}</Var>)
+                            </T>
+                          </Button>
+                        ) : null}
+                      </div>
+                    </>
+                  ) : (
+                    <p className={styles.notice}>{probeSetup.instructions}</p>
+                  )}
+                </div>
+              ) : null}
+
+              <div style={{ display: "grid", gap: 6 }}>
+                <div className={styles.inlineActions} style={{ justifyContent: "space-between" }}>
+                  <span style={{ fontSize: 11, color: "var(--muted-foreground)" }}>
+                    <T>Dev-server proxy snippet</T>
+                  </span>
+                  <button
+                    type="button"
+                    className={styles.quickBtn}
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(snippets.proxySnippet);
+                      setNotice(gt`Copied proxy snippet.`);
+                    }}
+                  >
+                    <CopyIcon size={11} /> <T>Copy proxy</T>
+                  </button>
+                </div>
+                <pre className={styles.codeBlock}>{snippets.proxySnippet}</pre>
+                <div className={styles.inlineActions} style={{ justifyContent: "space-between" }}>
+                  <span style={{ fontSize: 11, color: "var(--muted-foreground)" }}>
+                    <T>Taskpane entry snippet</T>
+                  </span>
+                  <button
+                    type="button"
+                    className={styles.quickBtn}
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(snippets.loaderSnippet);
+                      setNotice(gt`Copied loader snippet.`);
+                    }}
+                  >
+                    <CopyIcon size={11} /> <T>Copy loader</T>
+                  </button>
+                </div>
+                <pre className={styles.codeBlock}>{snippets.loaderSnippet}</pre>
+              </div>
+            </section>
+          </div>
+        </DialogPanel>
 
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)}>

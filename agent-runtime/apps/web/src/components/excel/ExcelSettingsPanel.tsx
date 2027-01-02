@@ -1,6 +1,8 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
+  EXCEL_APP_NAME,
   EXCEL_EXTERNAL_APP,
   resolveExternalAppProfiles,
   type ExternalAppProfile,
@@ -18,23 +20,29 @@ import {
   Terminal,
   Trash2,
 } from "lucide-react";
-import { useState } from "react";
+import { useId, useState } from "react";
 
 import { Alert, AlertDescription, AlertTitle } from "~/components/ui/alert";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
+import { Label } from "~/components/ui/label";
 import { Switch } from "~/components/ui/switch";
 import {
   SettingsPageContainer,
   SettingsRow,
   SettingsSection,
 } from "~/components/settings/settingsLayout";
-import { updateClientSettings, useClientSettings } from "~/hooks/useSettings";
+import {
+  updateClientSettings,
+  useClientSettings,
+  usePrimarySettings,
+  useUpdatePrimarySettings,
+} from "~/hooks/useSettings";
 import { cn } from "~/lib/utils";
 import { readLocalApi } from "~/localApi";
 import { usePrimaryEnvironmentId } from "~/state/environments";
-import { excelEnvironment } from "~/state/excel";
+import { excelEnvironment, useIsLocalExcelEnvironment } from "~/state/excel";
 import { useAtomCommand } from "~/state/use-atom-command";
 
 import { EXCEL_DEV_EXTRAS_COMMAND } from "./excelHelpers";
@@ -59,17 +67,54 @@ function makeProfileId(name: string, existingIds: ReadonlySet<string>): string {
 export function ExcelSettingsPanel() {
   const gt = useGT();
   const m = useMessages();
+  const formIdPrefix = useId();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const isLocalEnvironment = useIsLocalExcelEnvironment(primaryEnvironmentId);
   const rawProfiles = useClientSettings((settings) => settings.externalAppProfiles);
   const profiles = resolveExternalAppProfiles(rawProfiles);
   const excelProfile = profiles[0] ?? EXCEL_EXTERNAL_APP;
   const customProfiles = profiles.slice(1);
 
+  const serverSettings = usePrimarySettings();
+  const updateServerSettings = useUpdatePrimarySettings();
+  const everyAppAllowed =
+    serverSettings.enableAgentComputerAccess && serverSettings.computerUseAllowAllApps;
+  const agentsAllowed =
+    everyAppAllowed ||
+    (serverSettings.enableAgentComputerAccess &&
+      serverSettings.computerUseAllowedApps.includes(EXCEL_APP_NAME));
+  const handleAgentsAllowed = (allowed: boolean) => {
+    const others = serverSettings.computerUseAllowedApps.filter((app) => app !== EXCEL_APP_NAME);
+    updateServerSettings(
+      allowed
+        ? {
+            enableAgentComputerAccess: true,
+            computerUseAllowedApps: [...others, EXCEL_APP_NAME],
+          }
+        : { computerUseAllowedApps: others },
+    );
+  };
+
   const permissionsCmd = useAtomCommand(excelEnvironment.permissions, { reportFailure: false });
-  const [permissions, setPermissions] = useState<MacPermissionsStatus | null>(null);
+  const [permissionsState, setPermissionsState] = useState<{
+    readonly environmentId: EnvironmentId;
+    readonly status: MacPermissionsStatus;
+  } | null>(null);
   const [checkingPermissions, setCheckingPermissions] = useState(false);
-  const [permissionError, setPermissionError] = useState<string | null>(null);
+  const [permissionErrorState, setPermissionErrorState] = useState<{
+    readonly environmentId: EnvironmentId | null;
+    readonly message: string;
+  } | null>(null);
   const [copiedCommand, setCopiedCommand] = useState(false);
+
+  const permissions =
+    primaryEnvironmentId !== null && permissionsState?.environmentId === primaryEnvironmentId
+      ? permissionsState.status
+      : null;
+  const permissionError =
+    permissionErrorState !== null && permissionErrorState.environmentId === primaryEnvironmentId
+      ? permissionErrorState.message
+      : null;
 
   const [newName, setNewName] = useState("");
   const [newAppFilter, setNewAppFilter] = useState("");
@@ -143,40 +188,55 @@ export function ExcelSettingsPanel() {
 
   const handleCheckPermissions = async () => {
     if (!primaryEnvironmentId) {
-      setPermissionError(
-        gt`Connect to the local Cinderdeck environment to check macOS permissions.`,
-      );
+      setPermissionErrorState({
+        environmentId: null,
+        message: gt`Connect to the local Cinderdeck environment to check macOS permissions.`,
+      });
       return;
     }
+    const targetEnvId = primaryEnvironmentId;
     setCheckingPermissions(true);
-    setPermissionError(null);
+    setPermissionErrorState(null);
     const result = await permissionsCmd({
-      environmentId: primaryEnvironmentId,
+      environmentId: targetEnvId,
       input: {},
     });
     setCheckingPermissions(false);
     if (result._tag === "Failure") {
       const err = squashAtomCommandFailure(result);
-      setPermissionError(
-        (err instanceof Error ? errorDisplayMessage(err, m) : null) ??
+      setPermissionErrorState({
+        environmentId: targetEnvId,
+        message:
+          (err instanceof Error ? errorDisplayMessage(err, m) : null) ??
           gt`Could not check macOS capture permissions.`,
-      );
+      });
       return;
     }
-    setPermissions(result.value);
+    setPermissionsState({ environmentId: targetEnvId, status: result.value });
   };
 
   const openSystemSettingsPane = (pane: SystemSettingsPane) => {
-    setPermissionError(null);
+    setPermissionErrorState(null);
+    if (!isLocalEnvironment) {
+      setPermissionErrorState({
+        environmentId: primaryEnvironmentId,
+        message: gt`Open macOS System Settings -> Privacy & Security on the remote Mac running Excel.`,
+      });
+      return;
+    }
     const localApi = readLocalApi();
     if (!localApi) {
-      setPermissionError(gt`Open macOS System Settings -> Privacy & Security on your Mac.`);
+      setPermissionErrorState({
+        environmentId: primaryEnvironmentId,
+        message: gt`Open macOS System Settings -> Privacy & Security on your Mac.`,
+      });
       return;
     }
     void localApi.shell.openSystemSettings(pane).catch(() => {
-      setPermissionError(
-        gt`Couldn't open System Settings automatically. Open System Settings -> Privacy & Security on your Mac.`,
-      );
+      setPermissionErrorState({
+        environmentId: primaryEnvironmentId,
+        message: gt`Couldn't open System Settings automatically. Open System Settings -> Privacy & Security on your Mac.`,
+      });
     });
   };
 
@@ -200,6 +260,24 @@ export function ExcelSettingsPanel() {
               checked={excelProfile.enabled}
               onCheckedChange={(checked) => handleToggleProfile(excelProfile.id, checked)}
               aria-label={gt`Enable Excel integration`}
+            />
+          }
+        />
+
+        <SettingsRow
+          id="excel-agents"
+          title={gt`Let agents use open workbooks`}
+          description={
+            everyAppAllowed
+              ? gt`On, because Computer use allows every app.`
+              : gt`Agents can read and edit any workbook open in Excel. This turns on Computer use and adds Microsoft Excel to its allowed apps.`
+          }
+          control={
+            <Switch
+              checked={agentsAllowed}
+              disabled={everyAppAllowed}
+              onCheckedChange={handleAgentsAllowed}
+              aria-label={gt`Let agents use open workbooks`}
             />
           }
         />
@@ -327,79 +405,102 @@ export function ExcelSettingsPanel() {
           description={gt`Bundle or app filter: ${{ appFilter: excelProfile.applicationFilter }} · Inspector filter: ${{ inspectorFilter: excelProfile.inspectorFilter || disabledLabel }}`}
           devicePreference
           control={
-            <Switch
-              checked={excelProfile.enabled}
-              onCheckedChange={(checked) => handleToggleProfile(excelProfile.id, checked)}
-              aria-label={gt`Toggle Excel profile`}
-            />
+            <Badge variant={excelProfile.enabled ? "success" : "secondary"} size="sm">
+              {excelProfile.enabled ? <T>Enabled</T> : <T>Disabled</T>}
+            </Badge>
           }
         />
 
         {/* Custom profiles */}
-        {customProfiles.map((profile) => (
-          <SettingsRow
-            key={profile.id}
-            title={profile.name}
-            description={
-              profile.includeInspector
-                ? gt`Filter: ${{ appFilter: profile.applicationFilter }} · Inspector: ${{ inspectorFilter: profile.inspectorFilter || "Web Inspector" }}`
-                : gt`Filter: ${{ appFilter: profile.applicationFilter }}`
-            }
-            devicePreference
-            control={
-              <div className="flex items-center gap-2">
-                <Switch
-                  checked={profile.enabled}
-                  onCheckedChange={(checked) => handleToggleProfile(profile.id, checked)}
-                  aria-label={gt`Toggle ${{ name: profile.name }} profile`}
-                />
-                <Button
-                  size="icon-xs"
-                  variant="ghost-destructive"
-                  onClick={() => handleRemoveProfile(profile.id)}
-                  aria-label={gt`Remove ${{ name: profile.name }} profile`}
-                >
-                  <Trash2 className="size-3.5" />
-                </Button>
+        {customProfiles.map((profile) => {
+          const appFilterId = `${formIdPrefix}-${profile.id}-app`;
+          const inspectorFilterId = `${formIdPrefix}-${profile.id}-inspector`;
+          return (
+            <SettingsRow
+              key={profile.id}
+              title={profile.name}
+              description={
+                profile.includeInspector
+                  ? gt`Filter: ${{ appFilter: profile.applicationFilter }} · Inspector: ${{ inspectorFilter: profile.inspectorFilter || "Web Inspector" }}`
+                  : gt`Filter: ${{ appFilter: profile.applicationFilter }}`
+              }
+              devicePreference
+              control={
+                <div className="flex items-center gap-2">
+                  <Switch
+                    checked={profile.enabled}
+                    onCheckedChange={(checked) => handleToggleProfile(profile.id, checked)}
+                    aria-label={gt`Toggle ${{ name: profile.name }} profile`}
+                  />
+                  <Button
+                    size="icon-xs"
+                    variant="ghost-destructive"
+                    onClick={() => handleRemoveProfile(profile.id)}
+                    aria-label={gt`Remove ${{ name: profile.name }} profile`}
+                  >
+                    <Trash2 className="size-3.5" />
+                  </Button>
+                </div>
+              }
+            >
+              <div className="space-y-2 px-3 pb-3 sm:px-4">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <div className="space-y-1">
+                    <Label htmlFor={appFilterId}>
+                      <T>Bundle ID or App Name</T>
+                    </Label>
+                    <Input
+                      id={appFilterId}
+                      size="compact"
+                      dir="ltr"
+                      value={profile.applicationFilter}
+                      onChange={(event) =>
+                        handleUpdateProfileField(profile.id, {
+                          applicationFilter: event.currentTarget.value,
+                        })
+                      }
+                      aria-label={gt`${{ name: profile.name }} application filter`}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label htmlFor={inspectorFilterId}>
+                      <T>Inspector Window Filter</T>
+                    </Label>
+                    <Input
+                      id={inspectorFilterId}
+                      size="compact"
+                      value={profile.inspectorFilter}
+                      disabled={!profile.includeInspector}
+                      onChange={(event) =>
+                        handleUpdateProfileField(profile.id, {
+                          inspectorFilter: event.currentTarget.value,
+                        })
+                      }
+                      placeholder={gt`Web Inspector`}
+                      aria-label={gt`${{ name: profile.name }} inspector filter`}
+                    />
+                  </div>
+                </div>
+                <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+                  <Switch
+                    size="sm"
+                    checked={profile.includeInspector}
+                    onCheckedChange={(checked) =>
+                      handleUpdateProfileField(profile.id, {
+                        includeInspector: checked,
+                        inspectorFilter: checked ? profile.inspectorFilter || "Web Inspector" : "",
+                      })
+                    }
+                    aria-label={gt`Include undocked Web Inspector for ${{ name: profile.name }}`}
+                  />
+                  <span>
+                    <T>Include undocked Web Inspector window</T>
+                  </span>
+                </label>
               </div>
-            }
-          >
-            <div className="grid grid-cols-1 gap-2 px-3 pb-3 sm:grid-cols-2 sm:px-4">
-              <div className="space-y-1">
-                <span className="text-2xs text-muted-foreground">
-                  <T>Bundle ID or App Name</T>
-                </span>
-                <Input
-                  size="compact"
-                  value={profile.applicationFilter}
-                  onChange={(event) =>
-                    handleUpdateProfileField(profile.id, {
-                      applicationFilter: event.currentTarget.value,
-                    })
-                  }
-                  aria-label={gt`${{ name: profile.name }} application filter`}
-                />
-              </div>
-              <div className="space-y-1">
-                <span className="text-2xs text-muted-foreground">
-                  <T>Inspector Window Filter</T>
-                </span>
-                <Input
-                  size="compact"
-                  value={profile.inspectorFilter}
-                  disabled={!profile.includeInspector}
-                  onChange={(event) =>
-                    handleUpdateProfileField(profile.id, {
-                      inspectorFilter: event.currentTarget.value,
-                    })
-                  }
-                  placeholder={gt`Web Inspector`}
-                  aria-label={gt`${{ name: profile.name }} inspector filter`}
-                />
-              </div>
-            </div>
-          </SettingsRow>
-        ))}
+            </SettingsRow>
+          );
+        })}
 
         {/* Add new profile form */}
         <SettingsRow
@@ -410,10 +511,11 @@ export function ExcelSettingsPanel() {
           <div className="space-y-3 px-3 pb-3 sm:px-4">
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <div className="space-y-1">
-                <span className="text-2xs text-muted-foreground">
+                <Label htmlFor={`${formIdPrefix}-new-name`}>
                   <T>Display name</T>
-                </span>
+                </Label>
                 <Input
+                  id={`${formIdPrefix}-new-name`}
                   size="compact"
                   value={newName}
                   onChange={(event) => setNewName(event.currentTarget.value)}
@@ -421,11 +523,13 @@ export function ExcelSettingsPanel() {
                 />
               </div>
               <div className="space-y-1">
-                <span className="text-2xs text-muted-foreground">
+                <Label htmlFor={`${formIdPrefix}-new-filter`}>
                   <T>Bundle ID or app filter</T>
-                </span>
+                </Label>
                 <Input
+                  id={`${formIdPrefix}-new-filter`}
                   size="compact"
+                  dir="ltr"
                   value={newAppFilter}
                   onChange={(event) => setNewAppFilter(event.currentTarget.value)}
                   placeholder={gt`e.g. com.microsoft.Word`}

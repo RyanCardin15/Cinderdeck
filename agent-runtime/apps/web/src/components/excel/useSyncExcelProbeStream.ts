@@ -18,16 +18,18 @@ export function useSyncExcelProbeStream(
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- mirrors push-delivered WebSocket probe stream frames into the shared Excel Studio store
   useEffect(() => {
-    if (!enabled || !stream.state) return;
+    if (!enabled) return;
     const store = useExcelStudioStore.getState();
-    store.setProbeStatus(threadRef, stream.state.status);
+    store.setStreamError(threadRef, stream.error);
+    if (!stream.state) return;
     store.appendProbeEvents(
       threadRef,
       stream.state.events,
       stream.state.status.nextSequence,
       countUnreadErrors,
     );
-  }, [enabled, stream.state, threadRef, countUnreadErrors]);
+    store.setProbeStatus(threadRef, stream.state.status, stream.state.diagnostics ?? undefined);
+  }, [enabled, stream.error, stream.state, threadRef, countUnreadErrors]);
 
   return stream;
 }

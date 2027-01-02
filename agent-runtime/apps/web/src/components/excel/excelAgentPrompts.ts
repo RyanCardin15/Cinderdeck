@@ -1,6 +1,7 @@
 import type {
   BenchmarkReport,
   DoctorResult,
+  ExcelIssue,
   ProbeDebugInfo,
   ProbeFinding,
   WorkbookRangeData,
@@ -9,6 +10,7 @@ import type {
 import { type ComposerThreadTarget, useComposerDraftStore } from "~/composerDraftStore";
 
 import { formatRangeCsv } from "./analyzeOfficeBatching";
+import { quoteSheetName } from "./excelLiveLogic";
 
 export const PROBE_SETUP_PROMPT =
   "Set up the Cinderdeck Excel performance probe in this add-in project: run cinderdeck_excel_probe setup for the project root, apply the dev-server proxy and loader edits it returns, then tell me to restart the dev server and reload the task pane.";
@@ -25,6 +27,35 @@ export function stageExcelAgentPrompt(target: ComposerThreadTarget, prompt: stri
   if (existing.includes(trimmed)) return false;
   store.setPrompt(target, existing ? `${existing}\n\n${trimmed}` : trimmed);
   return true;
+}
+
+/**
+ * Inserts a short live workbook reference (such as `Model!B2:D9 in Budget.xlsx`) at the end
+ * of the composer draft so the agent reads the range live without pasting cell data.
+ */
+export function insertExcelRangeReference(
+  target: ComposerThreadTarget,
+  reference: string,
+): boolean {
+  const trimmed = reference.trim();
+  if (!trimmed) return false;
+  const store = useComposerDraftStore.getState();
+  const existing = store.getComposerDraft(target)?.prompt ?? "";
+  if (existing.includes(trimmed)) return false;
+  if (!existing.trim()) {
+    store.setPrompt(target, trimmed);
+    return true;
+  }
+  const separator = /\s$/.test(existing) ? "" : " ";
+  store.setPrompt(target, `${existing}${separator}${trimmed}`);
+  return true;
+}
+
+export function buildLiveIssueFixPrompt(book: string, issue: ExcelIssue): string {
+  const place = `${quoteSheetName(issue.sheet)}!${issue.address}`;
+  const countSuffix = issue.count > 1 ? ` (${issue.count} cells)` : "";
+  // oxlint-disable-next-line t3code/no-untranslated-copy -- agent prompt staged verbatim into chat
+  return `Fix the ${issue.kind} issue at ${place} in ${book}${countSuffix}: ${issue.detail}`;
 }
 
 export function buildFixErrorPrompt(input: {

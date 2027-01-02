@@ -1,36 +1,26 @@
+import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import {
-  EXCEL_EXTERNAL_APP,
-  resolveExternalAppProfiles,
-  type DebugConflict,
-  type DebugSession,
-  type DebugTarget,
-  type ExternalAppProfile,
-  type MacPermissionsStatus,
-} from "@t3tools/contracts/excel";
-import type { SystemSettingsPane } from "@t3tools/contracts/ipc";
+import { resolveExternalAppProfiles, type ExcelLiveBook } from "@t3tools/contracts/excel";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import {
-  Activity,
   AlertTriangle,
   AppWindow,
-  Bug,
-  Columns2,
   ExternalLink,
   FileSpreadsheet,
-  Layers,
+  History,
+  MoreHorizontal,
+  PauseCircle,
   Plug,
+  Puzzle,
   RefreshCw,
   ShieldAlert,
   Stethoscope,
   Table2,
-  Terminal,
-  Wrench,
 } from "lucide-react";
 import {
-  type MouseEvent as ReactMouseEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
   useEffect,
   useEffectEvent,
   useRef,
@@ -40,17 +30,7 @@ import {
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "~/components/ui/alert";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
-import {
-  Dialog,
-  DialogAction,
-  DialogClose,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogPanel,
-  DialogPopup,
-  DialogTitle,
-} from "~/components/ui/dialog";
+import { Menu, MenuItem, MenuPopup, MenuTrigger } from "~/components/ui/menu";
 import {
   Select,
   SelectItem,
@@ -59,38 +39,43 @@ import {
   SelectValue,
 } from "~/components/ui/select";
 import { Switch } from "~/components/ui/switch";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
 import type { DraftId } from "~/composerDraftStore";
 import { useClientSettings } from "~/hooks/useSettings";
-import { observeResize } from "~/lib/observeResize";
+import { useOwnerWindow } from "~/lib/ownerWindow";
 import { cn } from "~/lib/utils";
 import { readLocalApi } from "~/localApi";
-import { excelEnvironment, useExcelSessionsStream } from "~/state/excel";
+import {
+  excelEnvironment,
+  useExcelCanOperate,
+  useExcelLiveStream,
+  useIsLocalExcelEnvironment,
+} from "~/state/excel";
 import { useAtomCommand } from "~/state/use-atom-command";
 
-import { ExcelConsolePanel } from "./ExcelConsolePanel";
+import { ExcelAddinView } from "./ExcelAddinView";
+import { ExcelChangesView } from "./ExcelChangesView";
 import { ExcelDoctorSheet } from "./ExcelDoctorSheet";
-import {
-  classifyExcelTarget,
-  EXCEL_BUNDLE_ID,
-  type ExcelPanelTab,
-  MAC_LOCAL_ENDPOINT,
-  partitionExcelSessions,
-  pickUnambiguousInspector,
-} from "./excelHelpers";
-import { ExcelPerformanceDashboard } from "./ExcelPerformanceDashboard";
-import { ExcelProbeSetupWizard } from "./ExcelProbeSetupWizard";
-import { ExcelQuickStrip } from "./ExcelQuickStrip";
+import { EXCEL_BUNDLE_ID, type ExcelPanelTab, MAC_LOCAL_ENDPOINT } from "./excelHelpers";
+import { ExcelIssuesView } from "./ExcelIssuesView";
+import { resolveLiveBook } from "./excelLiveLogic";
+import { ExcelScreenView } from "./ExcelScreenView";
 import { selectThreadExcelUiState, useExcelSessionStore } from "./excelSessionStore";
-import studioStyles from "./excelStudio.module.css";
-import { ExcelTelemetryPanel } from "./ExcelTelemetryPanel";
-import { ExcelWindowViewport } from "./ExcelWindowViewport";
-import { ExcelWorkbookPanel } from "./ExcelWorkbookPanel";
+import { type ExcelSheetJumpTarget, ExcelSheetView } from "./ExcelSheetView";
 import { selectExcelStudioThread, useExcelStudioStore } from "./useExcelStudioStore";
 import { useSyncExcelProbeStream } from "./useSyncExcelProbeStream";
 
-interface PendingConflictState {
-  readonly target: DebugTarget;
-  readonly conflicts: ReadonlyArray<DebugConflict>;
+function ExcelProbeStreamBridge({
+  threadRef,
+  enabled,
+  countUnreadErrors,
+}: {
+  readonly threadRef: ScopedThreadRef;
+  readonly enabled: boolean;
+  readonly countUnreadErrors: boolean;
+}) {
+  useSyncExcelProbeStream(threadRef, enabled, countUnreadErrors);
+  return null;
 }
 
 export interface ExcelPanelProps {
@@ -104,138 +89,112 @@ export function ExcelPanel(props: ExcelPanelProps) {
   const { threadRef, composerDraftTarget, workspaceRoot, visible } = props;
   const gt = useGT();
   const resolve = useMessages();
+  const view = useOwnerWindow();
+  const threadKey = scopedThreadKey(threadRef);
+  const canOperate = useExcelCanOperate(threadRef.environmentId);
+  const isLocalEnvironment = useIsLocalExcelEnvironment(threadRef.environmentId);
   const externalAppProfiles = useClientSettings((settings) => settings.externalAppProfiles);
   const profiles = resolveExternalAppProfiles(externalAppProfiles);
-  const enabledProfiles = profiles.filter((profile) => profile.enabled);
+  const integrationEnabled = profiles.some((profile) => profile.enabled);
 
   const uiState = useExcelSessionStore((state) =>
     selectThreadExcelUiState(state.byThreadKey, threadRef),
   );
   const setActiveTab = useExcelSessionStore((state) => state.setActiveTab);
-  const setSelectedProfileId = useExcelSessionStore((state) => state.setSelectedProfileId);
-  const setShowAllMacWindows = useExcelSessionStore((state) => state.setShowAllMacWindows);
-  const setWorkbookSessionId = useExcelSessionStore((state) => state.setWorkbookSessionId);
-  const setInspectorSessionId = useExcelSessionStore((state) => state.setInspectorSessionId);
-  const setZoomMode = useExcelSessionStore((state) => state.setZoomMode);
+  const setAddinSubTab = useExcelSessionStore((state) => state.setAddinSubTab);
+  const setSelectedBook = useExcelSessionStore((state) => state.setSelectedBook);
 
-  const studio = useExcelStudioStore((state) => selectExcelStudioThread(state, threadRef));
+  const unreadErrors = useExcelStudioStore(
+    (state) => selectExcelStudioThread(state, threadRef).unreadErrors,
+  );
+  const probeActivated = useExcelStudioStore(
+    (state) => selectExcelStudioThread(state, threadRef).probeActivated,
+  );
+  const hasConnectedProbeClient = useExcelStudioStore((state) =>
+    Boolean(
+      selectExcelStudioThread(state, threadRef).status?.clients.some((client) => client.connected),
+    ),
+  );
+  const doctor = useExcelStudioStore((state) => selectExcelStudioThread(state, threadRef).doctor);
+  const doctorOpen = useExcelStudioStore(
+    (state) => selectExcelStudioThread(state, threadRef).doctorOpen,
+  );
 
-  const activeProfile: ExternalAppProfile =
-    enabledProfiles.find((profile) => profile.id === uiState.selectedProfileId) ??
-    enabledProfiles[0] ??
-    EXCEL_EXTERNAL_APP;
-  const isExcelProfile = activeProfile.id === EXCEL_EXTERNAL_APP.id;
+  const [docVisible, setDocVisible] = useState(() => {
+    const ownerDoc = view.document ?? (typeof document !== "undefined" ? document : undefined);
+    return ownerDoc?.visibilityState !== "hidden";
+  });
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [allowing, setAllowing] = useState(false);
+  const [launchingExcel, setLaunchingExcel] = useState(false);
+  const [togglingPause, setTogglingPause] = useState(false);
+  const [issueCount, setIssueCount] = useState<number | null>(null);
+  const [jumpTarget, setJumpTarget] = useState<ExcelSheetJumpTarget | null>(null);
+  const [lastKnownBooks, setLastKnownBooks] = useState<ReadonlyArray<ExcelLiveBook>>([]);
 
+  const [prevThreadKey, setPrevThreadKey] = useState(threadKey);
+  if (prevThreadKey !== threadKey) {
+    setPrevThreadKey(threadKey);
+    setActionError(null);
+    setAllowing(false);
+    setLaunchingExcel(false);
+    setTogglingPause(false);
+    setIssueCount(null);
+    setJumpTarget(null);
+    setLastKnownBooks([]);
+  }
+
+  const doctorFetchedKeyRef = useRef<string | null>(null);
+  const actionAbortRef = useRef<{
+    readonly key: string;
+    readonly controller: AbortController;
+  } | null>(null);
+
+  // Only subscribe to live Excel polling while the panel and owner document are visible.
+  const liveStreamEnabled = integrationEnabled && visible && docVisible;
   const {
-    sessions,
-    permissions: streamPermissions,
-    error: streamError,
-  } = useExcelSessionsStream(threadRef.environmentId, threadRef.threadId);
+    status: liveStatus,
+    loaded: liveLoaded,
+    error: liveStreamError,
+    refresh: refreshLiveStream,
+  } = useExcelLiveStream(threadRef.environmentId, threadRef.threadId, liveStreamEnabled);
 
-  const discoverCmd = useAtomCommand(excelEnvironment.discover, { reportFailure: false });
+  const liveCmd = useAtomCommand(excelEnvironment.live, { reportFailure: false });
   const openAppCmd = useAtomCommand(excelEnvironment.open, { reportFailure: false });
-  const attachCmd = useAtomCommand(excelEnvironment.attach, { reportFailure: false });
-  const conflictsCmd = useAtomCommand(excelEnvironment.conflicts, { reportFailure: false });
-  const detachCmd = useAtomCommand(excelEnvironment.detach, { reportFailure: false });
-  const commandCmd = useAtomCommand(excelEnvironment.command, { reportFailure: false });
-  const permissionsCmd = useAtomCommand(excelEnvironment.permissions, { reportFailure: false });
   const doctorCmd = useAtomCommand(excelEnvironment.doctor, { reportFailure: false });
 
-  const [polledPermissions, setPolledPermissions] = useState<MacPermissionsStatus | null>(null);
-  const [checkingPermissions, setCheckingPermissions] = useState(false);
-  const [discoveredTargets, setDiscoveredTargets] = useState<ReadonlyArray<DebugTarget>>([]);
-  const [pickerOpen, setPickerOpen] = useState(false);
-  const [connecting, setConnecting] = useState(false);
-  const [statusMessage, setStatusMessage] = useState<string | null>(null);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [pendingConflict, setPendingConflict] = useState<PendingConflictState | null>(null);
-  const [resolvingConflict, setResolvingConflict] = useState(false);
-  const [splitRatio, setSplitRatio] = useState(0.6);
-  const [isWideSplit, setIsWideSplit] = useState(true);
-  const [splitEl, setSplitEl] = useState<HTMLDivElement | null>(null);
-
-  const workbookImageRef = useRef<string | null>(null);
-  const doctorFetchedRef = useRef(false);
-
-  const permissions = streamPermissions ?? polledPermissions;
-
-  const connectedSessions = sessions.filter((session) => session.state === "connected");
-  const { workbooks, inspectors, others } = partitionExcelSessions(
-    connectedSessions,
-    activeProfile,
-  );
-  const primaryWorkbooks = workbooks.length > 0 ? workbooks : others;
-
-  const activeWorkbook: DebugSession | null =
-    primaryWorkbooks.find((session) => session.sessionId === uiState.workbookSessionId) ??
-    primaryWorkbooks[0] ??
-    null;
-  const activeInspector: DebugSession | null =
-    inspectors.find((session) => session.sessionId === uiState.inspectorSessionId) ??
-    inspectors[0] ??
-    null;
-
-  // Derive the effective tab without mutating state during render.
-  let activeTab: ExcelPanelTab = uiState.activeTab;
-  if (activeTab === "inspector" && !activeInspector) {
-    activeTab = "window";
-  }
-  if (activeTab === "split" && (!activeWorkbook || !activeInspector)) {
-    activeTab = activeWorkbook ? "window" : activeInspector ? "inspector" : "window";
-  }
-
-  // Strictly lazy WebSocket push probe subscription: NEVER active on initial Window mount!
-  const probeTabActive =
-    activeTab === "console" || activeTab === "telemetry" || activeTab === "performance";
-  useSyncExcelProbeStream(
-    threadRef,
-    visible && isExcelProfile && (probeTabActive || studio.probeActivated),
-    activeTab !== "console",
-  );
-
-  // Track responsive split orientation (>= 720px side-by-side, < 720px stacked).
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks split container width to switch between horizontal and vertical layout
+  // Track owner document visibility so Excel polling pauses when hidden.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to owner document visibilitychange to stop live polling while hidden
   useEffect(() => {
-    if (!splitEl) return;
-    return observeResize(splitEl, (entries) => {
-      const width = entries[0]?.contentRect.width ?? 0;
-      setIsWideSplit(width >= 720);
-    });
-  }, [splitEl]);
+    const ownerDoc = view.document ?? (typeof document !== "undefined" ? document : undefined);
+    if (!ownerDoc) return;
+    const syncVisibility = () => {
+      setDocVisible(ownerDoc.visibilityState !== "hidden");
+    };
+    syncVisibility();
+    ownerDoc.addEventListener("visibilitychange", syncVisibility);
+    return () => ownerDoc.removeEventListener("visibilitychange", syncVisibility);
+  }, [view]);
 
-  const invokePermissionsCheck = useEffectEvent(
-    (environmentId: ScopedThreadRef["environmentId"], signal?: AbortSignal) =>
-      permissionsCmd(
-        {
-          environmentId,
-          input: {},
-        },
-        signal ? { signal } : undefined,
-      ),
-  );
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- checks macOS permissions on initial mount if the stream has not delivered them yet
+  // Abort in-flight commands on unmount or thread switch.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- manages thread-scoped AbortController for panel commands
   useEffect(() => {
-    if (streamPermissions !== null) return;
-    const controller = new AbortController();
-    void invokePermissionsCheck(threadRef.environmentId, controller.signal).then((result) => {
-      if (controller.signal.aborted) return;
-      setCheckingPermissions(false);
-      if (result._tag === "Success") {
-        setPolledPermissions(result.value);
-      }
-    });
-    return () => controller.abort();
-  }, [threadRef.environmentId, streamPermissions]);
+    const entry = { key: threadKey, controller: new AbortController() };
+    actionAbortRef.current = entry;
+    return () => {
+      entry.controller.abort();
+      if (actionAbortRef.current === entry) actionAbortRef.current = null;
+    };
+  }, [threadKey]);
 
-  // Passive Doctor check on disconnected Excel state (StrictMode-safe cleanup, zero excelProbe calls).
-  const invokePassiveDoctor = useEffectEvent((root: string | undefined, signal: AbortSignal) =>
+  // One-shot passive manifest detection so the Add-in tab shows automatically in add-in repos.
+  const invokeManifestCheck = useEffectEvent((root: string, signal: AbortSignal) =>
     doctorCmd(
       {
         environmentId: threadRef.environmentId,
         input: {
           action: "check",
-          ...(root ? { projectRoot: root } : {}),
+          projectRoot: root,
           threadId: threadRef.threadId,
         },
       },
@@ -243,15 +202,15 @@ export function ExcelPanel(props: ExcelPanelProps) {
     ),
   );
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- runs one passive Doctor environment check on the disconnected Excel connect card
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- performs one passive Doctor check per thread when workspaceRoot is present to detect Office manifests
   useEffect(() => {
-    if (!isExcelProfile || !visible || activeWorkbook !== null || studio.doctor !== null) {
+    if (!integrationEnabled || !visible || !canOperate || !workspaceRoot || doctor !== null) {
       return;
     }
-    if (doctorFetchedRef.current) return;
-    doctorFetchedRef.current = true;
+    if (doctorFetchedKeyRef.current === threadKey) return;
+    doctorFetchedKeyRef.current = threadKey;
     const controller = new AbortController();
-    void invokePassiveDoctor(workspaceRoot, controller.signal).then((result) => {
+    void invokeManifestCheck(workspaceRoot, controller.signal).then((result) => {
       if (!controller.signal.aborted && result._tag === "Success") {
         useExcelStudioStore.getState().setDoctorResult(threadRef, result.value);
       }
@@ -259,974 +218,726 @@ export function ExcelPanel(props: ExcelPanelProps) {
     return () => {
       controller.abort();
       if (!selectExcelStudioThread(useExcelStudioStore.getState(), threadRef).doctor) {
-        doctorFetchedRef.current = false;
+        if (doctorFetchedKeyRef.current === threadKey) doctorFetchedKeyRef.current = null;
       }
     };
-  }, [isExcelProfile, visible, activeWorkbook, studio.doctor, threadRef, workspaceRoot]);
+  }, [integrationEnabled, visible, canOperate, workspaceRoot, doctor, threadRef, threadKey]);
 
-  const handleRecheckPermissions = () => {
-    setCheckingPermissions(true);
-    void invokePermissionsCheck(threadRef.environmentId).then((result) => {
-      setCheckingPermissions(false);
-      if (result._tag === "Success") {
-        setPolledPermissions(result.value);
-      }
-    });
-  };
+  const hasManifest = (doctor?.projectManifests.length ?? 0) > 0;
+  const showAddinTab = hasManifest || hasConnectedProbeClient || uiState.addinUsed;
 
-  // Auto-pause capture when hidden, unmounted, or viewing non-window tabs.
-  const pauseStateBySessionRef = useRef<Map<string, boolean>>(new Map());
-  const connectedSessionIdsRef = useRef<ReadonlyArray<string>>([]);
+  let activeTab: ExcelPanelTab = uiState.activeTab;
+  if (activeTab === "addin" && !showAddinTab) {
+    activeTab = "sheet";
+  }
 
-  const syncCapturePause = useEffectEvent((sessionId: string, shouldPause: boolean) => {
-    const previous = pauseStateBySessionRef.current.get(sessionId);
-    if (previous === shouldPause) return;
-    pauseStateBySessionRef.current.set(sessionId, shouldPause);
-    void commandCmd({
-      environmentId: threadRef.environmentId,
-      input: {
-        sessionId,
-        action: shouldPause ? "pauseCapture" : "resumeCapture",
-        threadId: threadRef.threadId,
-      },
-    });
-  });
+  const probeStreamEnabled =
+    integrationEnabled &&
+    visible &&
+    docVisible &&
+    (activeTab === "addin" || hasManifest || uiState.addinUsed || probeActivated);
 
-  const pauseAllOnUnmount = useEffectEvent(
-    (environmentId: ScopedThreadRef["environmentId"], threadId: ScopedThreadRef["threadId"]) => {
-      for (const sessionId of connectedSessionIdsRef.current) {
-        if (pauseStateBySessionRef.current.get(sessionId) !== true) {
-          pauseStateBySessionRef.current.set(sessionId, true);
-          void commandCmd({
-            environmentId,
-            input: {
-              sessionId,
-              action: "pauseCapture",
-              threadId,
-            },
-          });
-        }
-      }
-    },
+  const rawBooks = liveStatus?.books ?? [];
+  if (rawBooks.length > 0 && rawBooks !== lastKnownBooks) {
+    setLastKnownBooks(rawBooks);
+  } else if (
+    liveStatus !== null &&
+    liveStatus.problem === null &&
+    rawBooks.length === 0 &&
+    lastKnownBooks.length > 0
+  ) {
+    setLastKnownBooks([]);
+  }
+  const books = rawBooks.length > 0 ? rawBooks : liveStatus?.problem !== null ? lastKnownBooks : [];
+  const activeBook = resolveLiveBook(
+    books,
+    uiState.selectedBook,
+    liveStatus?.selection?.book ?? null,
   );
-
-  const workbookVisible =
-    visible && activeWorkbook !== null && (activeTab === "window" || activeTab === "split");
-  const inspectorVisible =
-    visible && activeInspector !== null && (activeTab === "inspector" || activeTab === "split");
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- dispatches pauseCapture/resumeCapture commands to the Mac helper when visibility or active tab changes
-  useEffect(() => {
-    const activeIdsList = connectedSessions.map((session) => session.sessionId);
-    connectedSessionIdsRef.current = activeIdsList;
-    const activeIds = new Set(activeIdsList);
-    for (const key of pauseStateBySessionRef.current.keys()) {
-      if (!activeIds.has(key)) {
-        pauseStateBySessionRef.current.delete(key);
-      }
-    }
-    for (const session of connectedSessions) {
-      const isShown =
-        (activeWorkbook?.sessionId === session.sessionId && workbookVisible) ||
-        (activeInspector?.sessionId === session.sessionId && inspectorVisible);
-      syncCapturePause(session.sessionId, !isShown);
-    }
-  }, [
-    connectedSessions,
-    activeWorkbook?.sessionId,
-    activeInspector?.sessionId,
-    workbookVisible,
-    inspectorVisible,
-  ]);
-
-  // Pause capture for any attached sessions when the panel unmounts.
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pauses active Mac helper capture on unmount to keep idle CPU near zero
-  useEffect(() => {
-    const environmentId = threadRef.environmentId;
-    const threadId = threadRef.threadId;
-    return () => {
-      pauseAllOnUnmount(environmentId, threadId);
-    };
-  }, [threadRef.environmentId, threadRef.threadId]);
-
-  const handleSelectTab = (tab: ExcelPanelTab) => {
-    setActiveTab(threadRef, tab);
-    if (tab === "console" || tab === "telemetry" || tab === "performance") {
-      useExcelStudioStore.getState().activateProbe(threadRef);
-    }
-    if (tab === "console") {
-      useExcelStudioStore.getState().clearUnreadErrors(threadRef);
-    }
-  };
+  const changes = liveStatus?.changes ?? [];
+  const hasRiskyChange = changes.some(
+    (entry) => entry.state === "applied" && (entry.newErrors > 0 || entry.replacedFormulas > 0),
+  );
 
   const openDoctor = () => {
     useExcelStudioStore.getState().setDoctorOpen(threadRef, true);
   };
 
-  const startSplitDrag = (event: ReactMouseEvent<HTMLDivElement>) => {
-    if (!splitEl) return;
-    event.preventDefault();
-    const rect = splitEl.getBoundingClientRect();
-    const horizontal = isWideSplit;
-
-    const onMove = (moveEvent: MouseEvent) => {
-      const size = horizontal ? rect.width : rect.height;
-      if (size <= 0) return;
-      const offset = horizontal ? moveEvent.clientX - rect.left : moveEvent.clientY - rect.top;
-      const next = Math.max(0.2, Math.min(0.8, offset / size));
-      setSplitRatio(next);
-    };
-    const onUp = () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-    };
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+  const handleSelectTab = (tab: ExcelPanelTab) => {
+    // Opening the sheet by its tab follows Excel again, instead of repeating the last jump.
+    setJumpTarget(null);
+    setActiveTab(threadRef, tab);
+    if (tab === "addin") {
+      useExcelStudioStore.getState().activateProbe(threadRef);
+      if (uiState.addinSubTab === "console") {
+        useExcelStudioStore.getState().clearUnreadErrors(threadRef);
+      }
+    }
   };
 
-  const attachTarget = async (
-    target: DebugTarget,
-    allowConflictPrompt = true,
-  ): Promise<boolean> => {
-    setErrorMessage(null);
-    const result = await attachCmd({
-      environmentId: threadRef.environmentId,
-      input: {
-        endpoint: MAC_LOCAL_ENDPOINT,
-        targetId: target.id,
-        threadId: threadRef.threadId,
+  const handleJumpToPlace = (book: string, sheet: string, address: string) => {
+    setSelectedBook(threadRef, book);
+    setActiveTab(threadRef, "sheet");
+    setJumpTarget((prev) => ({
+      book,
+      sheet,
+      address,
+      seq: (prev?.seq ?? 0) + 1,
+    }));
+  };
+
+  const handleAllowAutomation = async () => {
+    if (!canOperate || allowing) return;
+    const signal = actionAbortRef.current?.controller.signal;
+    setAllowing(true);
+    setActionError(null);
+    const result = await liveCmd(
+      {
+        environmentId: threadRef.environmentId,
+        input: { action: "allow", threadId: threadRef.threadId },
       },
-    });
-    if (result._tag === "Success") {
-      const role = classifyExcelTarget(result.value.target, activeProfile);
-      if (role === "inspector") {
-        setInspectorSessionId(threadRef, result.value.sessionId);
-      } else {
-        setWorkbookSessionId(threadRef, result.value.sessionId);
-      }
-      return true;
-    }
-
-    const err = squashAtomCommandFailure(result);
-    if (allowConflictPrompt) {
-      const conflictResult = await conflictsCmd({
-        environmentId: threadRef.environmentId,
-        input: {
-          endpoint: MAC_LOCAL_ENDPOINT,
-          targetId: target.id,
-          threadId: threadRef.threadId,
-        },
-      });
-      if (conflictResult._tag === "Success" && conflictResult.value.length > 0) {
-        setPendingConflict({ target, conflicts: conflictResult.value });
-        return false;
-      }
-    }
-    setErrorMessage(
-      (err instanceof Error ? errorDisplayMessage(err, resolve) : null) ??
-        gt`Failed to attach to "${{ title: target.title }}".`,
+      signal ? { signal } : undefined,
     );
-    return false;
-  };
-
-  const handleResolveConflict = async () => {
-    if (!pendingConflict || resolvingConflict) return;
-    setResolvingConflict(true);
-    setErrorMessage(null);
-    for (const conflict of pendingConflict.conflicts) {
-      await detachCmd({
-        environmentId: threadRef.environmentId,
-        input: {
-          sessionId: conflict.session.sessionId,
-          ...(conflict.threadId ? { threadId: conflict.threadId } : {}),
-        },
-      });
-    }
-    const target = pendingConflict.target;
-    setPendingConflict(null);
-    await attachTarget(target, false);
-    setResolvingConflict(false);
-  };
-
-  const handleOneClickConnect = async () => {
-    setConnecting(true);
-    setErrorMessage(null);
-    setStatusMessage(gt`Discovering Mac windows...`);
-
-    const discoverResult = await discoverCmd({
-      environmentId: threadRef.environmentId,
-      input: { endpoint: MAC_LOCAL_ENDPOINT },
-    });
-
-    if (discoverResult._tag === "Failure") {
-      const err = squashAtomCommandFailure(discoverResult);
-      setConnecting(false);
-      setStatusMessage(null);
-      setErrorMessage(
-        (err instanceof Error ? errorDisplayMessage(err, resolve) : null) ??
-          gt`Could not discover Mac windows. Check macOS permissions and helper availability.`,
-      );
-      return;
-    }
-
-    let targets = discoverResult.value;
-    setDiscoveredTargets(targets);
-
-    let workbookTargets = targets.filter(
-      (target) => classifyExcelTarget(target, activeProfile) === "workbook",
-    );
-
-    if (workbookTargets.length === 0 && isExcelProfile) {
-      setStatusMessage(gt`Launching Microsoft Excel...`);
-      const openResult = await openAppCmd({
-        environmentId: threadRef.environmentId,
-        input: {
-          endpoint: MAC_LOCAL_ENDPOINT,
-          bundleId: activeProfile.applicationFilter || EXCEL_BUNDLE_ID,
-          threadId: threadRef.threadId,
-        },
-      });
-      if (openResult._tag === "Failure") {
-        const err = squashAtomCommandFailure(openResult);
-        setConnecting(false);
-        setStatusMessage(null);
-        setErrorMessage(
-          (err instanceof Error ? errorDisplayMessage(err, resolve) : null) ??
-            gt`Could not launch Microsoft Excel.`,
-        );
-        return;
-      }
-      targets = openResult.value.targets;
-      setDiscoveredTargets(targets);
-      workbookTargets = targets.filter(
-        (target) => classifyExcelTarget(target, activeProfile) === "workbook",
-      );
-    }
-
-    if (workbookTargets.length === 1 && workbookTargets[0]) {
-      setStatusMessage(gt`Attaching to ${{ title: workbookTargets[0].title }}...`);
-      const attached = await attachTarget(workbookTargets[0]);
-      if (attached) {
-        const inspector = pickUnambiguousInspector(targets, activeProfile);
-        if (inspector) {
-          setStatusMessage(gt`Attaching to Excel Web Inspector...`);
-          await attachTarget(inspector);
-        }
-        setPickerOpen(false);
-        setActiveTab(threadRef, "window");
-      }
-      setConnecting(false);
-      setStatusMessage(null);
-      return;
-    }
-
-    setConnecting(false);
-    setStatusMessage(null);
-    setPickerOpen(true);
-  };
-
-  const handleRefreshWindows = async () => {
-    setConnecting(true);
-    setErrorMessage(null);
-    const result = await discoverCmd({
-      environmentId: threadRef.environmentId,
-      input: { endpoint: MAC_LOCAL_ENDPOINT },
-    });
-    setConnecting(false);
+    if (signal?.aborted) return;
+    setAllowing(false);
     if (result._tag === "Failure") {
       const err = squashAtomCommandFailure(result);
-      setErrorMessage(
+      setActionError(
         (err instanceof Error ? errorDisplayMessage(err, resolve) : null) ??
-          gt`Failed to refresh Mac windows.`,
+          gt`Could not request Excel Automation permission.`,
       );
       return;
     }
-    setDiscoveredTargets(result.value);
-    setPickerOpen(true);
+    refreshLiveStream();
   };
 
-  const handleDetach = async (sessionId: string) => {
-    setErrorMessage(null);
-    const result = await detachCmd({
-      environmentId: threadRef.environmentId,
-      input: {
-        sessionId,
-        threadId: threadRef.threadId,
-      },
-    });
-    if (result._tag === "Failure") {
-      const err = squashAtomCommandFailure(result);
-      setErrorMessage(
-        (err instanceof Error ? errorDisplayMessage(err, resolve) : null) ??
-          gt`Failed to detach window session.`,
+  const handleOpenAutomationSettings = () => {
+    setActionError(null);
+    if (!isLocalEnvironment) {
+      setActionError(
+        gt`This session runs on a remote Mac. Open System Settings -> Privacy & Security -> Automation on that Mac.`,
       );
+      return;
     }
-  };
-
-  const openSystemSettingsPane = (pane: SystemSettingsPane) => {
-    setErrorMessage(null);
     const localApi = readLocalApi();
     if (!localApi) {
-      setErrorMessage(gt`Open macOS System Settings -> Privacy & Security on your Mac.`);
+      setActionError(
+        gt`Open macOS System Settings -> Privacy & Security -> Automation on your Mac and enable Microsoft Excel.`,
+      );
       return;
     }
-    void localApi.shell.openSystemSettings(pane).catch(() => {
-      setErrorMessage(
-        gt`Couldn't open System Settings automatically. Open System Settings -> Privacy & Security on your Mac.`,
+    void localApi.shell.openSystemSettings("automation").catch(() => {
+      setActionError(
+        gt`Couldn't open System Settings automatically. Open System Settings -> Privacy & Security -> Automation on your Mac.`,
       );
     });
   };
 
-  const filteredDiscoveredTargets = uiState.showAllMacWindows
-    ? discoveredTargets
-    : discoveredTargets.filter((target) => classifyExcelTarget(target, activeProfile) !== "other");
+  const handleOpenExcel = async () => {
+    if (!canOperate || launchingExcel) return;
+    const signal = actionAbortRef.current?.controller.signal;
+    setLaunchingExcel(true);
+    setActionError(null);
+    const result = await openAppCmd(
+      {
+        environmentId: threadRef.environmentId,
+        input: {
+          endpoint: MAC_LOCAL_ENDPOINT,
+          bundleId: EXCEL_BUNDLE_ID,
+          threadId: threadRef.threadId,
+        },
+      },
+      signal ? { signal } : undefined,
+    );
+    if (signal?.aborted) return;
+    setLaunchingExcel(false);
+    if (result._tag === "Failure") {
+      const err = squashAtomCommandFailure(result);
+      setActionError(
+        (err instanceof Error ? errorDisplayMessage(err, resolve) : null) ??
+          gt`Could not launch Microsoft Excel.`,
+      );
+      return;
+    }
+    refreshLiveStream();
+  };
 
-  const hasPermissionIssue =
-    permissions !== null &&
-    (!permissions.helperAvailable || !permissions.screenRecording || !permissions.accessibility);
-
-  const hasTelemetryIssue = Boolean(
-    studio.diagnostics?.findings.some((f) => f.severity === "error" || f.severity === "warning"),
-  );
+  const handleTogglePause = async (nextPaused: boolean) => {
+    if (!canOperate || togglingPause) return;
+    const signal = actionAbortRef.current?.controller.signal;
+    setTogglingPause(true);
+    setActionError(null);
+    const result = await liveCmd(
+      {
+        environmentId: threadRef.environmentId,
+        input: { action: "pause", paused: nextPaused, threadId: threadRef.threadId },
+      },
+      signal ? { signal } : undefined,
+    );
+    if (signal?.aborted) return;
+    setTogglingPause(false);
+    if (result._tag === "Failure") {
+      const err = squashAtomCommandFailure(result);
+      setActionError(
+        (err instanceof Error ? errorDisplayMessage(err, resolve) : null) ??
+          gt`Could not update Excel pause state.`,
+      );
+    }
+  };
 
   const tabs: Array<{
     readonly id: ExcelPanelTab;
     readonly label: string;
-    readonly icon: typeof AppWindow;
+    readonly icon: typeof Table2;
   }> = [
-    { id: "window", label: msg("Window"), icon: AppWindow },
-    ...(activeInspector ? [{ id: "inspector" as const, label: msg("Inspector"), icon: Bug }] : []),
-    ...(activeWorkbook && activeInspector
-      ? [{ id: "split" as const, label: msg("Split"), icon: Columns2 }]
-      : []),
-    ...(isExcelProfile
-      ? [
-          { id: "workbook" as const, label: msg("Workbook"), icon: Table2 },
-          { id: "console" as const, label: msg("Console"), icon: Terminal },
-          { id: "telemetry" as const, label: msg("Office & Net"), icon: Layers },
-        ]
-      : []),
-    { id: "performance", label: msg("Performance"), icon: Activity },
-    { id: "setup", label: msg("Probe Setup"), icon: Wrench },
+    { id: "sheet", label: msg("Sheet"), icon: Table2 },
+    { id: "changes", label: msg("Changes"), icon: History },
+    { id: "issues", label: msg("Issues"), icon: AlertTriangle },
+    { id: "screen", label: msg("Screen"), icon: AppWindow },
+    ...(showAddinTab ? [{ id: "addin" as const, label: msg("Add-in"), icon: Puzzle }] : []),
   ];
 
-  const inspectorViewportLabel = activeInspector
-    ? gt`Inspector · ${{ title: activeInspector.target.title }}`
-    : undefined;
+  const handleTabKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>, index: number) => {
+    let nextIndex = -1;
+    if (event.key === "ArrowRight") nextIndex = (index + 1) % tabs.length;
+    else if (event.key === "ArrowLeft") nextIndex = (index - 1 + tabs.length) % tabs.length;
+    else if (event.key === "Home") nextIndex = 0;
+    else if (event.key === "End") nextIndex = tabs.length - 1;
+    if (nextIndex < 0) return;
+    const nextTab = tabs[nextIndex];
+    if (!nextTab) return;
+    event.preventDefault();
+    handleSelectTab(nextTab.id);
+    const tabEls =
+      event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+    tabEls?.[nextIndex]?.focus();
+  };
 
-  const workbookQuickStrip =
-    isExcelProfile && activeWorkbook ? (
-      <ExcelQuickStrip
-        threadRef={threadRef}
-        composerDraftTarget={composerDraftTarget}
-        sessionId={activeWorkbook.sessionId}
-        latestImageRef={workbookImageRef}
-        onOpenDoctor={openDoctor}
-      />
-    ) : undefined;
+  if (!integrationEnabled) {
+    return (
+      <div className="flex min-h-0 flex-1 flex-col items-center justify-center bg-background p-6 text-center text-foreground">
+        <ExcelProbeStreamBridge threadRef={threadRef} enabled={false} countUnreadErrors={false} />
+        <div className="w-full max-w-sm space-y-3 rounded-xl border border-border bg-card p-5">
+          <div className="mx-auto flex size-10 items-center justify-center rounded-xl bg-muted text-muted-foreground">
+            <FileSpreadsheet className="size-5" />
+          </div>
+          <div className="space-y-1">
+            <h3 className="text-sm font-semibold text-foreground">
+              <T>Excel integration is disabled</T>
+            </h3>
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              <T>
+                Enable Microsoft Excel in Settings to inspect live workbooks, review agent edits,
+                and mirror Excel windows.
+              </T>
+            </p>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
-  const primarySplitBasis = `${Math.round(splitRatio * 1000) / 10}%`;
-  const secondarySplitBasis = `${Math.round((1 - splitRatio) * 1000) / 10}%`;
+  // Determine whether Sheet/Issues should show a live availability/permission gate card.
+  const renderLiveGateCard = () => {
+    if (!liveLoaded || !liveStatus) {
+      return (
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center p-6 text-center">
+          <div className="w-full max-w-sm space-y-2 rounded-xl border border-border bg-card p-5">
+            <FileSpreadsheet className="mx-auto size-6 text-muted-foreground" />
+            <h3 className="text-sm font-semibold text-foreground">
+              <T>Connecting to Excel...</T>
+            </h3>
+            <p className="text-xs text-muted-foreground">
+              <T>Checking open workbooks in Microsoft Excel.</T>
+            </p>
+          </div>
+        </div>
+      );
+    }
+
+    if (!liveStatus.running) {
+      return (
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center p-6 text-center">
+          <div className="w-full max-w-sm space-y-3 rounded-xl border border-border bg-card p-5">
+            <FileSpreadsheet className="mx-auto size-6 text-muted-foreground" />
+            <div className="space-y-1">
+              <h3 className="text-sm font-semibold text-foreground">
+                <T>Microsoft Excel is not running</T>
+              </h3>
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                <T>
+                  Open a workbook in Microsoft Excel to browse sheets, check formula issues, and let
+                  agents read or edit live cells with no add-in.
+                </T>
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+              <Button
+                size="sm"
+                variant="default"
+                disabled={!canOperate || launchingExcel}
+                onClick={() => void handleOpenExcel()}
+              >
+                <Plug className="size-3.5" />
+                {launchingExcel ? <T>Opening Excel...</T> : <T>Open Excel</T>}
+              </Button>
+              <Button size="sm" variant="outline" onClick={refreshLiveStream}>
+                <RefreshCw className="size-3.5" />
+                <T>Refresh</T>
+              </Button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    if (liveStatus.automation === "undetermined") {
+      return (
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center p-6 text-center">
+          <div className="w-full max-w-sm space-y-3 rounded-xl border border-border bg-card p-5">
+            <ShieldAlert className="mx-auto size-6 text-warning-foreground" />
+            <div className="space-y-1">
+              <h3 className="text-sm font-semibold text-foreground">
+                <T>Allow Excel Automation</T>
+              </h3>
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                <T>
+                  macOS asks once before Cinderdeck can read and edit open workbooks in Microsoft
+                  Excel.
+                </T>
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+              <Button
+                size="sm"
+                variant="default"
+                disabled={!canOperate || allowing}
+                onClick={() => void handleAllowAutomation()}
+              >
+                {allowing ? <T>Requesting...</T> : <T>Allow</T>}
+              </Button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    if (liveStatus.automation === "denied") {
+      return (
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center p-6 text-center">
+          <div className="w-full max-w-sm space-y-3 rounded-xl border border-border bg-card p-5">
+            <ShieldAlert className="mx-auto size-6 text-warning-foreground" />
+            <div className="space-y-1">
+              <h3 className="text-sm font-semibold text-foreground">
+                <T>Automation permission is off</T>
+              </h3>
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                <T>
+                  Enable Microsoft Excel under System Settings &gt; Privacy &amp; Security &gt;
+                  Automation so Cinderdeck can read open workbooks.
+                </T>
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+              <Button size="sm" variant="default" onClick={handleOpenAutomationSettings}>
+                <ExternalLink className="size-3.5" />
+                <T>Open Automation Settings</T>
+              </Button>
+              <Button size="sm" variant="outline" onClick={refreshLiveStream}>
+                <RefreshCw className="size-3.5" />
+                <T>Recheck</T>
+              </Button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    if (liveStatus.automation === "unknown") {
+      return (
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center p-6 text-center">
+          <div className="w-full max-w-sm space-y-3 rounded-xl border border-border bg-card p-5">
+            <ShieldAlert className="mx-auto size-6 text-muted-foreground" />
+            <div className="space-y-1">
+              <h3 className="text-sm font-semibold text-foreground">
+                <T>Live workbook access unavailable</T>
+              </h3>
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                <T>
+                  Could not check macOS Automation permission for Microsoft Excel on this
+                  environment.
+                </T>
+              </p>
+            </div>
+            <div className="flex justify-center pt-1">
+              <Button size="sm" variant="outline" onClick={refreshLiveStream}>
+                <RefreshCw className="size-3.5" />
+                <T>Retry</T>
+              </Button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    if (books.length === 0 || !activeBook) {
+      return (
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center p-6 text-center">
+          <div className="w-full max-w-sm space-y-3 rounded-xl border border-border bg-card p-5">
+            <FileSpreadsheet className="mx-auto size-6 text-muted-foreground" />
+            <div className="space-y-1">
+              <h3 className="text-sm font-semibold text-foreground">
+                <T>No workbook open</T>
+              </h3>
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                <T>
+                  Open or create a workbook in Microsoft Excel and it will appear here
+                  automatically.
+                </T>
+              </p>
+            </div>
+            <div className="flex justify-center pt-1">
+              <Button size="sm" variant="outline" onClick={refreshLiveStream}>
+                <RefreshCw className="size-3.5" />
+                <T>Refresh</T>
+              </Button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    return null;
+  };
+
+  const liveGateCard = renderLiveGateCard();
 
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-background text-foreground">
-      {/* Panel header & navigation tabs */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-card/50 px-3 py-2">
-        <div className="flex min-w-0 items-center gap-2">
+      <ExcelProbeStreamBridge
+        threadRef={threadRef}
+        enabled={probeStreamEnabled}
+        countUnreadErrors={!(activeTab === "addin" && uiState.addinSubTab === "console")}
+      />
+
+      {/* Top row: Workbook picker, Pause switch, and Overflow menu (fits cleanly at 320 px) */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-card/50 px-2.5 py-2">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
           <FileSpreadsheet className="size-4 shrink-0 text-success" />
-          <span className="truncate text-xs font-semibold text-foreground">
-            <T>
-              Cinderdeck <Var>{activeProfile.name}</Var>
-            </T>
-          </span>
-          {enabledProfiles.length > 1 ? (
-            <div className="w-32">
+          {books.length > 0 && activeBook ? (
+            <div className="min-w-0 max-w-full flex-1">
               <Select
-                value={activeProfile.id}
+                value={activeBook.name}
                 onValueChange={(value) => {
-                  if (value) setSelectedProfileId(threadRef, value);
+                  if (value) setSelectedBook(threadRef, value);
                 }}
               >
-                <SelectTrigger size="xs" aria-label={gt`External app profile`}>
-                  <SelectValue>{activeProfile.name}</SelectValue>
+                <SelectTrigger size="xs" aria-label={gt`Open workbook`}>
+                  <SelectValue>
+                    <span className="truncate" dir="auto">
+                      {activeBook.name}
+                      {activeBook.saved === false ? " •" : ""}
+                    </span>
+                  </SelectValue>
                 </SelectTrigger>
                 <SelectPopup>
-                  {enabledProfiles.map((profile) => (
-                    <SelectItem key={profile.id} value={profile.id}>
-                      {profile.name}
+                  {books.map((book) => (
+                    <SelectItem key={book.name} value={book.name}>
+                      <span dir="auto">
+                        {book.name}
+                        {book.saved === false ? " •" : ""}
+                        {book.readOnly ? ` (${gt`Read-only`})` : ""}
+                      </span>
                     </SelectItem>
                   ))}
                 </SelectPopup>
               </Select>
             </div>
-          ) : null}
+          ) : (
+            <span className="truncate text-xs font-semibold text-foreground">
+              <T>Excel</T>
+            </span>
+          )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
-          {/* Tab strip */}
-          <div
-            role="tablist"
-            aria-label={gt`Excel panel views`}
-            className="inline-flex flex-wrap items-center rounded-md border border-border bg-muted/40 p-0.5"
-          >
-            {tabs.map((tab) => {
-              const Icon = tab.icon;
-              const isActive = activeTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  role="tab"
-                  type="button"
-                  aria-selected={isActive}
-                  onClick={() => handleSelectTab(tab.id)}
-                  className={cn(
-                    "inline-flex cursor-pointer items-center gap-1 rounded-sm px-2 py-0.5 text-xs font-medium transition-colors",
-                    isActive
-                      ? "bg-background text-foreground shadow-xs"
-                      : "text-muted-foreground hover:text-foreground",
-                  )}
-                >
-                  <Icon className="size-3" />
-                  <span>{resolve(tab.label)}</span>
-                  {tab.id === "console" && studio.unreadErrors > 0 ? (
-                    <Badge variant="error" size="sm">
-                      {studio.unreadErrors > 99 ? "99+" : studio.unreadErrors}
-                    </Badge>
-                  ) : null}
-                  {tab.id === "telemetry" && hasTelemetryIssue ? (
-                    <span className="size-1.5 rounded-full bg-warning" aria-hidden />
-                  ) : null}
-                  {tab.id === "performance" && studio.status?.armed ? (
-                    <span className="size-1.5 rounded-full bg-success" aria-hidden />
-                  ) : null}
-                </button>
-              );
-            })}
-          </div>
-
-          {isExcelProfile ? (
-            <Button
-              size="xs"
-              variant="ghost"
-              aria-label={gt`Excel Setup Doctor`}
-              onClick={openDoctor}
+        <div className="flex shrink-0 items-center gap-1.5">
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-border bg-muted/30 px-2 py-0.5 text-xs" />
+              }
             >
-              <Stethoscope className="size-3" />
-              <T>Doctor</T>
-            </Button>
-          ) : null}
+              <Switch
+                size="sm"
+                checked={liveStatus?.paused ?? false}
+                disabled={!canOperate || !liveLoaded || togglingPause}
+                onCheckedChange={(checked) => void handleTogglePause(checked)}
+                aria-label={gt`Pause agent edits`}
+              />
+              <span
+                className={cn(
+                  "text-2xs font-medium",
+                  liveStatus?.paused ? "text-warning-foreground" : "text-muted-foreground",
+                )}
+              >
+                {liveStatus?.paused ? <T>Paused</T> : <T>Pause</T>}
+              </span>
+            </TooltipTrigger>
+            <TooltipPopup>
+              <T>Stop agents from editing Excel workbooks until resumed.</T>
+            </TooltipPopup>
+          </Tooltip>
 
-          <Button
-            size="xs"
-            variant="outline"
-            disabled={connecting}
-            onClick={() => void handleRefreshWindows()}
-            aria-label={gt`Pick or switch Mac window`}
-          >
-            <RefreshCw className={cn("size-3", connecting && "animate-spin")} />
-            <T>Windows</T>
-          </Button>
+          <Menu>
+            <MenuTrigger
+              render={
+                <Button size="icon-xs" variant="ghost-muted" aria-label={gt`More Excel options`} />
+              }
+            >
+              <MoreHorizontal className="size-3.5" />
+            </MenuTrigger>
+            <MenuPopup align="end">
+              <MenuItem onClick={() => handleSelectTab("addin")}>
+                <Puzzle />
+                <T>Add-in tools</T>
+              </MenuItem>
+              <MenuItem onClick={openDoctor}>
+                <Stethoscope />
+                <T>Setup Doctor</T>
+              </MenuItem>
+              <MenuItem onClick={refreshLiveStream}>
+                <RefreshCw />
+                <T>Refresh live status</T>
+              </MenuItem>
+            </MenuPopup>
+          </Menu>
         </div>
       </div>
 
-      {/* macOS Permission Diagnostics Banner */}
-      {hasPermissionIssue && permissions ? (
-        <div className="border-b border-border/60 p-2.5">
-          <Alert variant="warning" size="compact">
-            <ShieldAlert className="size-4" />
-            <AlertTitle>
-              <T>macOS permissions needed for Cinderdeck Excel capture</T>
-            </AlertTitle>
-            <AlertDescription>
-              {!permissions.helperAvailable ? (
-                <p>
-                  {permissions.helperError ? (
-                    <T>
-                      Native Mac capture helper is unavailable: <Var>{permissions.helperError}</Var>
-                    </T>
-                  ) : (
-                    <T>Native Mac capture helper is unavailable.</T>
-                  )}
-                </p>
-              ) : (
-                <div className="flex flex-wrap items-center gap-2">
-                  <Badge variant={permissions.screenRecording ? "success" : "warning"} size="sm">
-                    {permissions.screenRecording ? (
-                      <T>Screen Recording: Granted</T>
-                    ) : (
-                      <T>Screen Recording: Required</T>
-                    )}
-                  </Badge>
-                  <Badge variant={permissions.accessibility ? "success" : "warning"} size="sm">
-                    {permissions.accessibility ? (
-                      <T>Accessibility: Granted</T>
-                    ) : (
-                      <T>Accessibility: Required</T>
-                    )}
-                  </Badge>
-                </div>
-              )}
-              <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                {!permissions.screenRecording ? (
-                  <Button
-                    size="micro"
-                    variant="warning-outline"
-                    onClick={() => openSystemSettingsPane("screen-recording")}
-                  >
-                    <ExternalLink className="size-3" />
-                    <T>Open Screen Recording Settings</T>
-                  </Button>
-                ) : null}
-                {!permissions.accessibility ? (
-                  <Button
-                    size="micro"
-                    variant="warning-outline"
-                    onClick={() => openSystemSettingsPane("accessibility")}
-                  >
-                    <ExternalLink className="size-3" />
-                    <T>Open Accessibility Settings</T>
-                  </Button>
-                ) : null}
-              </div>
-            </AlertDescription>
-            <AlertAction>
-              <Button
-                size="xs"
-                variant="outline"
-                disabled={checkingPermissions}
-                onClick={handleRecheckPermissions}
+      {/* Primary tab bar: Sheet | Changes | Issues | Screen | Add-in (conditional) */}
+      <div className="flex items-center border-b border-border bg-card/30 px-2.5 py-1.5">
+        <div
+          role="tablist"
+          aria-label={gt`Excel panel views`}
+          className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto"
+        >
+          {tabs.map((tab, index) => {
+            const Icon = tab.icon;
+            const isActive = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                id={`excel-tab-${tab.id}`}
+                role="tab"
+                type="button"
+                tabIndex={isActive ? 0 : -1}
+                aria-selected={isActive}
+                aria-controls={`excel-tabpanel-${tab.id}`}
+                onClick={() => handleSelectTab(tab.id)}
+                onKeyDown={(event) => handleTabKeyDown(event, index)}
+                className={cn(
+                  "inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-sm px-2 py-0.5 text-xs font-medium transition-colors",
+                  isActive
+                    ? "bg-background text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
               >
-                <RefreshCw className={cn("size-3", checkingPermissions && "animate-spin")} />
-                <T>Recheck</T>
-              </Button>
+                <Icon className="size-3" />
+                <span>{resolve(tab.label)}</span>
+                {tab.id === "changes" && changes.length > 0 ? (
+                  <Badge variant={hasRiskyChange ? "warning" : "secondary"} size="sm">
+                    {changes.length > 99 ? "99+" : changes.length}
+                  </Badge>
+                ) : null}
+                {tab.id === "issues" && issueCount !== null && issueCount > 0 ? (
+                  <Badge variant="warning" size="sm">
+                    {issueCount > 99 ? "99+" : issueCount}
+                  </Badge>
+                ) : null}
+                {tab.id === "addin" && unreadErrors > 0 ? (
+                  <Badge variant="error" size="sm">
+                    {unreadErrors > 99 ? "99+" : unreadErrors}
+                  </Badge>
+                ) : null}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Quiet status strips */}
+      {liveStatus?.paused ? (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-warning/30 bg-warning-surface px-3 py-1.5 text-xs text-warning-foreground"
+        >
+          <span className="flex items-center gap-1.5">
+            <PauseCircle className="size-3.5 shrink-0" />
+            <T>Agent edits to Excel are paused.</T>
+          </span>
+          {canOperate ? (
+            <Button
+              size="micro"
+              variant="warning-outline"
+              disabled={togglingPause}
+              onClick={() => void handleTogglePause(false)}
+            >
+              <T>Resume</T>
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {liveStatus?.problem ? (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/40 px-3 py-1.5 text-2xs text-muted-foreground"
+        >
+          <span className="min-w-0 truncate">
+            <T>
+              Excel is busy (showing last content): <Var>{liveStatus.problem}</Var>
+            </T>
+          </span>
+          <Button size="micro" variant="ghost-muted" onClick={refreshLiveStream}>
+            <T>Retry</T>
+          </Button>
+        </div>
+      ) : null}
+
+      {!canOperate && liveLoaded ? (
+        <div
+          role="status"
+          className="border-b border-border bg-muted/25 px-3 py-1 text-2xs text-muted-foreground"
+        >
+          <T>
+            Read-only access: live status updates stream automatically, while actions are disabled.
+          </T>
+        </div>
+      ) : null}
+
+      {actionError || liveStreamError ? (
+        <div className="border-b border-border/60 p-2.5">
+          <Alert variant="error" size="compact">
+            <AlertTriangle className="size-4" />
+            <AlertTitle>
+              <T>Excel error</T>
+            </AlertTitle>
+            <AlertDescription>{actionError ?? liveStreamError}</AlertDescription>
+            <AlertAction>
+              {liveStreamError ? (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  onClick={() => {
+                    setActionError(null);
+                    refreshLiveStream();
+                  }}
+                >
+                  <RefreshCw className="size-3" />
+                  <T>Retry</T>
+                </Button>
+              ) : null}
+              {actionError ? (
+                <Button size="xs" variant="ghost-muted" onClick={() => setActionError(null)}>
+                  <T>Dismiss</T>
+                </Button>
+              ) : null}
             </AlertAction>
           </Alert>
         </div>
       ) : null}
 
-      {/* Error alert */}
-      {errorMessage || streamError ? (
-        <div className="border-b border-border/60 p-2.5">
-          <Alert variant="error" size="compact">
-            <AlertTriangle className="size-4" />
-            <AlertTitle>
-              <T>Excel session error</T>
-            </AlertTitle>
-            <AlertDescription>{errorMessage ?? streamError}</AlertDescription>
-          </Alert>
-        </div>
-      ) : null}
-
       {/* Main view area */}
-      {activeTab === "workbook" ? (
-        <ExcelWorkbookPanel
-          threadRef={threadRef}
-          composerDraftTarget={composerDraftTarget}
-          visible={visible && activeTab === "workbook"}
-          onOpenDoctor={openDoctor}
-        />
-      ) : activeTab === "console" ? (
-        <ExcelConsolePanel
-          threadRef={threadRef}
-          composerDraftTarget={composerDraftTarget}
-          visible={visible && activeTab === "console"}
-          onOpenDoctor={openDoctor}
-        />
-      ) : activeTab === "telemetry" ? (
-        <ExcelTelemetryPanel
-          threadRef={threadRef}
-          composerDraftTarget={composerDraftTarget}
-          visible={visible && activeTab === "telemetry"}
-          onOpenDoctor={openDoctor}
-        />
-      ) : activeTab === "performance" ? (
-        <ExcelPerformanceDashboard
-          threadRef={threadRef}
-          composerDraftTarget={composerDraftTarget}
-          visible={visible && activeTab === "performance"}
-          sessionId={activeWorkbook?.sessionId}
-          workspaceRoot={workspaceRoot}
-          onOpenSetup={() => setActiveTab(threadRef, "setup")}
-        />
-      ) : activeTab === "setup" ? (
-        <ExcelProbeSetupWizard
-          threadRef={threadRef}
-          composerDraftTarget={composerDraftTarget}
-          workspaceRoot={workspaceRoot}
-          onSetupComplete={() => handleSelectTab("performance")}
-        />
-      ) : activeTab === "split" && activeWorkbook && activeInspector ? (
+      {activeTab === "screen" ? (
         <div
-          ref={setSplitEl}
-          className={studioStyles.splitContainer}
-          data-orientation={isWideSplit ? "horizontal" : "vertical"}
+          id="excel-tabpanel-screen"
+          role="tabpanel"
+          aria-labelledby="excel-tab-screen"
+          className="flex min-h-0 flex-1 flex-col"
         >
-          <div
-            className={studioStyles.splitPane}
-            style={{ flex: `0 0 calc(${primarySplitBasis} - 3px)` }}
-          >
-            <ExcelWindowViewport
-              key={activeWorkbook.sessionId}
-              threadRef={threadRef}
-              session={activeWorkbook}
-              visible={workbookVisible}
-              capturePaused={!workbookVisible}
-              zoomMode={uiState.zoomMode}
-              onZoomModeChange={(mode) => setZoomMode(threadRef, mode)}
-              onDetach={(id) => void handleDetach(id)}
-              latestImageRef={workbookImageRef}
-              quickActions={workbookQuickStrip}
-              compact
-            />
-          </div>
-          <div
-            role="separator"
-            aria-orientation={isWideSplit ? "vertical" : "horizontal"}
-            aria-label={gt`Resize split view`}
-            aria-valuenow={Math.round(splitRatio * 100)}
-            aria-valuemin={20}
-            aria-valuemax={80}
-            tabIndex={0}
-            className={studioStyles.splitDivider}
-            onMouseDown={startSplitDrag}
-            onDoubleClick={() => setSplitRatio(0.6)}
-            onKeyDown={(event) => {
-              if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
-                event.preventDefault();
-                setSplitRatio((r) => Math.max(0.2, Number((r - 0.05).toFixed(2))));
-              } else if (event.key === "ArrowRight" || event.key === "ArrowDown") {
-                event.preventDefault();
-                setSplitRatio((r) => Math.min(0.8, Number((r + 0.05).toFixed(2))));
-              } else if (event.key === "Home") {
-                event.preventDefault();
-                setSplitRatio(0.6);
-              }
-            }}
+          <ExcelScreenView
+            threadRef={threadRef}
+            composerDraftTarget={composerDraftTarget}
+            visible={visible && docVisible && activeTab === "screen"}
+            onOpenDoctor={openDoctor}
           />
-          <div
-            className={studioStyles.splitPane}
-            style={{ flex: `0 0 calc(${secondarySplitBasis} - 3px)` }}
-          >
-            <ExcelWindowViewport
-              key={activeInspector.sessionId}
-              threadRef={threadRef}
-              session={activeInspector}
-              {...(inspectorViewportLabel ? { label: inspectorViewportLabel } : {})}
-              visible={inspectorVisible}
-              capturePaused={!inspectorVisible}
-              zoomMode={uiState.zoomMode}
-              onZoomModeChange={(mode) => setZoomMode(threadRef, mode)}
-              onDetach={(id) => void handleDetach(id)}
-              compact
-            />
-          </div>
         </div>
-      ) : activeTab === "inspector" && activeInspector ? (
-        <ExcelWindowViewport
-          key={activeInspector.sessionId}
-          threadRef={threadRef}
-          session={activeInspector}
-          {...(inspectorViewportLabel ? { label: inspectorViewportLabel } : {})}
-          visible={inspectorVisible}
-          capturePaused={!inspectorVisible}
-          zoomMode={uiState.zoomMode}
-          onZoomModeChange={(mode) => setZoomMode(threadRef, mode)}
-          onDetach={(id) => void handleDetach(id)}
-        />
-      ) : activeWorkbook && !pickerOpen ? (
-        <ExcelWindowViewport
-          key={activeWorkbook.sessionId}
-          threadRef={threadRef}
-          session={activeWorkbook}
-          visible={workbookVisible}
-          capturePaused={!workbookVisible}
-          zoomMode={uiState.zoomMode}
-          onZoomModeChange={(mode) => setZoomMode(threadRef, mode)}
-          onDetach={(id) => void handleDetach(id)}
-          latestImageRef={workbookImageRef}
-          quickActions={workbookQuickStrip}
-        />
+      ) : activeTab === "addin" ? (
+        <div
+          id="excel-tabpanel-addin"
+          role="tabpanel"
+          aria-labelledby="excel-tab-addin"
+          className="flex min-h-0 flex-1 flex-col"
+        >
+          <ExcelAddinView
+            threadRef={threadRef}
+            composerDraftTarget={composerDraftTarget}
+            workspaceRoot={workspaceRoot}
+            visible={visible && docVisible && activeTab === "addin"}
+            activeSubTab={uiState.addinSubTab}
+            sessionId={uiState.workbookSessionId ?? undefined}
+            onSelectSubTab={(subTab) => setAddinSubTab(threadRef, subTab)}
+            onOpenDoctor={openDoctor}
+          />
+        </div>
+      ) : activeTab === "changes" ? (
+        <div id="excel-tabpanel-changes" className="flex min-h-0 flex-1 flex-col">
+          {liveGateCard && changes.length === 0 ? (
+            liveGateCard
+          ) : (
+            <ExcelChangesView
+              threadRef={threadRef}
+              status={liveStatus}
+              canOperate={canOperate}
+              onJumpToPlace={handleJumpToPlace}
+            />
+          )}
+        </div>
+      ) : activeTab === "issues" ? (
+        <div id="excel-tabpanel-issues" className="flex min-h-0 flex-1 flex-col">
+          {liveGateCard ? (
+            liveGateCard
+          ) : (
+            <ExcelIssuesView
+              threadRef={threadRef}
+              composerDraftTarget={composerDraftTarget}
+              visible={visible && docVisible && activeTab === "issues"}
+              book={activeBook}
+              canOperate={canOperate}
+              onJumpToPlace={handleJumpToPlace}
+              onIssueCountChange={setIssueCount}
+            />
+          )}
+        </div>
       ) : (
-        /* Empty / Connect / Workbook Picker view */
-        <div className="scrollbar-gutter-both flex min-h-0 flex-1 flex-col items-center justify-center gap-4 overflow-y-auto p-6">
-          <div className="w-full max-w-md space-y-4">
-            <div className="space-y-3 rounded-xl border border-border bg-card p-5 text-center">
-              <div className="mx-auto flex size-10 items-center justify-center rounded-xl bg-success/10 text-success">
-                <FileSpreadsheet className="size-5" />
-              </div>
-              <div className="space-y-1">
-                <h3 className="text-sm font-semibold text-foreground">
-                  <T>
-                    Connect <Var>{activeProfile.name}</Var> to Cinderdeck
-                  </T>
-                </h3>
-                <p className="text-xs leading-relaxed text-muted-foreground">
-                  <T>
-                    Mirror your workbook and undocked Web Inspector side by side, inspect live
-                    workbook ranges and Office.js telemetry, and run repeatable performance
-                    benchmarks.
-                  </T>
-                </p>
-              </div>
-
-              {isExcelProfile && studio.doctor ? (
-                <div
-                  className="flex flex-wrap items-center justify-center gap-1.5"
-                  aria-label={gt`Excel environment health`}
-                >
-                  <Badge variant={studio.doctor.excel.installed ? "success" : "error"} size="sm">
-                    {studio.doctor.excel.version ? (
-                      <T>
-                        Excel <Var>{studio.doctor.excel.version}</Var>
-                      </T>
-                    ) : studio.doctor.excel.installed ? (
-                      <T>Excel OK</T>
-                    ) : (
-                      <T>Excel Missing</T>
-                    )}
-                  </Badge>
-                  <Badge
-                    variant={
-                      studio.doctor.permissions.screenRecording === true
-                        ? "success"
-                        : studio.doctor.permissions.screenRecording === false
-                          ? "error"
-                          : "secondary"
-                    }
-                    size="sm"
-                  >
-                    {studio.doctor.permissions.screenRecording === true ? (
-                      <T>Screen OK</T>
-                    ) : studio.doctor.permissions.screenRecording === false ? (
-                      <T>Screen Needed</T>
-                    ) : (
-                      <T>Screen ?</T>
-                    )}
-                  </Badge>
-                  <Badge
-                    variant={studio.doctor.excel.developerExtras ? "success" : "warning"}
-                    size="sm"
-                  >
-                    {studio.doctor.excel.developerExtras ? (
-                      <T>Inspector On</T>
-                    ) : (
-                      <T>Inspector Off</T>
-                    )}
-                  </Badge>
-                  {studio.doctor.sideloads.length > 0 ? (
-                    <Badge variant="success" size="sm">
-                      <T>
-                        <Var>{studio.doctor.sideloads.length}</Var> sideload(s)
-                      </T>
-                    </Badge>
-                  ) : null}
-                </div>
-              ) : null}
-
-              <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                <Button
-                  size="sm"
-                  variant="default"
-                  disabled={connecting}
-                  onClick={() => void handleOneClickConnect()}
-                >
-                  {connecting ? (
-                    <RefreshCw className="size-3.5 animate-spin" />
-                  ) : (
-                    <Plug className="size-3.5" />
-                  )}
-                  {statusMessage ?? (
-                    <T>
-                      Connect <Var>{activeProfile.name}</Var>
-                    </T>
-                  )}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={connecting}
-                  onClick={() => void handleRefreshWindows()}
-                >
-                  <T>Pick Window</T>
-                </Button>
-                {isExcelProfile ? (
-                  <Button size="sm" variant="outline" onClick={openDoctor}>
-                    <Stethoscope className="size-3.5" />
-                    <T>Run Setup Doctor</T>
-                  </Button>
-                ) : null}
-              </div>
-            </div>
-
-            {pickerOpen ? (
-              <div className="overflow-hidden rounded-xl border border-border bg-card">
-                <div className="flex items-center justify-between gap-2 border-b border-border/70 px-3.5 py-2.5">
-                  <span className="text-xs font-semibold text-foreground">
-                    <T>
-                      Select Mac Window (<Var>{filteredDiscoveredTargets.length}</Var>)
-                    </T>
-                  </span>
-                  <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
-                    <Switch
-                      size="sm"
-                      checked={uiState.showAllMacWindows}
-                      onCheckedChange={(checked) => setShowAllMacWindows(threadRef, checked)}
-                    />
-                    <span>
-                      <T>Show all Mac windows</T>
-                    </span>
-                  </label>
-                </div>
-
-                {filteredDiscoveredTargets.length === 0 ? (
-                  <div className="space-y-2 px-4 py-6 text-center text-xs text-muted-foreground">
-                    <p>
-                      {uiState.showAllMacWindows ? (
-                        <T>No open Mac windows were found.</T>
-                      ) : (
-                        <T>
-                          No open <Var>{activeProfile.name}</Var> windows were found.
-                        </T>
-                      )}
-                    </p>
-                    <p>
-                      <T>
-                        Open a workbook or toggle{" "}
-                        <span className="font-medium text-foreground">Show all Mac windows</span> to
-                        inspect other apps.
-                      </T>
-                    </p>
-                  </div>
-                ) : (
-                  <div className="max-h-64 divide-y divide-border/50 overflow-y-auto">
-                    {filteredDiscoveredTargets.map((target) => {
-                      const role = classifyExcelTarget(target, activeProfile);
-                      const alreadyAttached = connectedSessions.some(
-                        (session) => session.target.id === target.id,
-                      );
-                      return (
-                        <div
-                          key={target.id}
-                          className="flex items-center justify-between gap-2 px-3.5 py-2 hover:bg-muted/25"
-                        >
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-1.5">
-                              <span className="truncate text-xs font-medium text-foreground">
-                                {target.title || <T>(Untitled window)</T>}
-                              </span>
-                              {role === "inspector" ? (
-                                <Badge variant="info" size="sm">
-                                  <T>Inspector</T>
-                                </Badge>
-                              ) : null}
-                            </div>
-                            <div className="truncate text-2xs text-muted-foreground">
-                              {target.app ?? target.bundleId ?? target.type}
-                              {target.width && target.height
-                                ? ` · ${target.width}×${target.height}`
-                                : ""}
-                            </div>
-                          </div>
-                          <Button
-                            size="xs"
-                            variant={alreadyAttached ? "secondary" : "outline"}
-                            disabled={connecting}
-                            onClick={async () => {
-                              const ok = await attachTarget(target);
-                              if (ok) setPickerOpen(false);
-                            }}
-                          >
-                            {alreadyAttached ? <T>Focus</T> : <T>Attach</T>}
-                          </Button>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {activeWorkbook ? (
-                  <div className="flex justify-end border-t border-border/70 bg-muted/20 px-3 py-2">
-                    <Button size="xs" variant="ghost-muted" onClick={() => setPickerOpen(false)}>
-                      <T>Back to attached window</T>
-                    </Button>
-                  </div>
-                ) : null}
-              </div>
-            ) : null}
-          </div>
+        <div id="excel-tabpanel-sheet" className="flex min-h-0 flex-1 flex-col">
+          {liveGateCard || !activeBook || !liveStatus ? (
+            liveGateCard
+          ) : (
+            <ExcelSheetView
+              threadRef={threadRef}
+              composerDraftTarget={composerDraftTarget}
+              visible={visible && docVisible && activeTab === "sheet"}
+              book={activeBook}
+              status={liveStatus}
+              canOperate={canOperate}
+              jumpTarget={jumpTarget}
+              onFollowExcel={() => setSelectedBook(threadRef, null)}
+            />
+          )}
         </div>
       )}
 
       {/* Excel Setup & Doctor Dialog */}
-      {isExcelProfile ? (
-        <ExcelDoctorSheet
-          open={studio.doctorOpen}
-          onOpenChange={(isOpen) => useExcelStudioStore.getState().setDoctorOpen(threadRef, isOpen)}
-          threadRef={threadRef}
-          composerDraftTarget={composerDraftTarget}
-          workspaceRoot={workspaceRoot}
-        />
-      ) : null}
-
-      {/* Resolve Window Conflict Modal */}
-      <Dialog
-        open={pendingConflict !== null}
-        onOpenChange={(open) => {
-          if (!open) setPendingConflict(null);
-        }}
-      >
-        <DialogPopup>
-          <DialogHeader>
-            <DialogTitle>
-              <T>Resolve Window Conflict</T>
-            </DialogTitle>
-            <DialogDescription>
-              <T>
-                <span className="font-medium text-foreground">
-                  <Var>{pendingConflict?.target.title ?? gt`This window`}</Var>
-                </span>{" "}
-                is currently attached to another Cinderdeck thread.
-              </T>
-            </DialogDescription>
-          </DialogHeader>
-          <DialogPanel>
-            <div className="space-y-2">
-              {pendingConflict?.conflicts.map((conflict) => (
-                <div
-                  key={conflict.session.sessionId}
-                  className="rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs"
-                >
-                  <div className="font-medium text-foreground">
-                    {conflict.threadTitle ?? conflict.threadId ?? <T>Another thread</T>}
-                  </div>
-                  <div className="text-muted-foreground">
-                    <T>
-                      Session <Var>{conflict.session.sessionId}</Var> ·{" "}
-                      <Var>{conflict.session.target.title}</Var>
-                    </T>
-                  </div>
-                </div>
-              ))}
-              <p className="text-xs text-muted-foreground">
-                <T>Taking over will detach the window from the other thread and attach it here.</T>
-              </p>
-            </div>
-          </DialogPanel>
-          <DialogFooter>
-            <DialogClose render={<Button size="sm" variant="outline" />}>
-              <T>Cancel</T>
-            </DialogClose>
-            <DialogAction
-              size="sm"
-              variant="default"
-              disabled={resolvingConflict}
-              onClick={() => void handleResolveConflict()}
-            >
-              {resolvingConflict ? <T>Switching...</T> : <T>Take Over Window</T>}
-            </DialogAction>
-          </DialogFooter>
-        </DialogPopup>
-      </Dialog>
+      <ExcelDoctorSheet
+        open={doctorOpen}
+        onOpenChange={(isOpen) => useExcelStudioStore.getState().setDoctorOpen(threadRef, isOpen)}
+        threadRef={threadRef}
+        composerDraftTarget={composerDraftTarget}
+        workspaceRoot={workspaceRoot}
+      />
     </div>
   );
 }

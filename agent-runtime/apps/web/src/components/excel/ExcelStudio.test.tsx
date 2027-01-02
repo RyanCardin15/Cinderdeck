@@ -1,13 +1,11 @@
-import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import {
-  EnvironmentId,
-  ThreadId,
-} from "@t3tools/contracts/baseSchemas";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   EXCEL_EXTERNAL_APP,
   type BenchmarkReport,
   type DebugSession,
   type DoctorResult,
+  type ExcelLiveStatus,
   type MacPermissionsStatus,
   type ProbeEvent,
   type ProbeStatus,
@@ -411,9 +409,58 @@ vi.mock("~/components/ui/dialog", () => ({
   }),
 }));
 
+vi.mock("~/components/ui/menu", () => ({
+  Menu: ({ children }: { children?: ReactNode }) => children ?? null,
+  MenuTrigger: ({
+    children,
+    render,
+  }: {
+    children?: ReactNode;
+    render?: ReactElement<Record<string, unknown>>;
+  }) => {
+    if (render && isValidElement(render)) {
+      return {
+        ...render,
+        props: { ...(render.props as Record<string, unknown>), children },
+      };
+    }
+    return children ?? null;
+  },
+  MenuPopup: ({ children }: { children?: ReactNode }) => ({
+    $$typeof: Symbol.for("react.transitional.element"),
+    type: "div",
+    key: null,
+    props: { role: "menu", children },
+  }),
+  MenuItem: ({ children, ...props }: Record<string, unknown>) => ({
+    $$typeof: Symbol.for("react.transitional.element"),
+    type: "button",
+    key: null,
+    props: { role: "menuitem", ...props, children },
+  }),
+}));
+
 vi.mock("~/components/ui/select", () => ({
-  Select: ({ children }: { children?: ReactNode }) => children ?? null,
-  SelectTrigger: ({ children }: { children?: ReactNode }) => children ?? null,
+  Select: ({
+    children,
+    value,
+    onValueChange,
+  }: {
+    children?: ReactNode;
+    value?: unknown;
+    onValueChange?: (value: unknown) => void;
+  }) => ({
+    $$typeof: Symbol.for("react.transitional.element"),
+    type: "div",
+    key: null,
+    props: { "data-select": true, value, onValueChange, children },
+  }),
+  SelectTrigger: ({ children, ...props }: Record<string, unknown>) => ({
+    $$typeof: Symbol.for("react.transitional.element"),
+    type: "button",
+    key: null,
+    props: { ...props, children },
+  }),
   SelectValue: ({ children }: { children?: ReactNode }) => children ?? null,
   SelectPopup: ({ children }: { children?: ReactNode }) => children ?? null,
   SelectItem: ({ children }: { children?: ReactNode }) => children ?? null,
@@ -463,7 +510,27 @@ const mocks = vi.hoisted(() => ({
   permissions: vi.fn<(request: RpcRequest) => Promise<unknown>>(),
   workbook: vi.fn<(request: RpcRequest) => Promise<unknown>>(),
   doctor: vi.fn<(request: RpcRequest) => Promise<unknown>>(),
+  live: vi.fn<(request: RpcRequest) => Promise<unknown>>(),
   openSystemSettings: vi.fn<(pane: string) => Promise<void>>(),
+  liveStreamCalls: [] as Array<{
+    readonly environmentId: string | null;
+    readonly threadId: string | null;
+    readonly enabled: boolean;
+  }>,
+  liveStreamData: {
+    status: {
+      running: true,
+      automation: "granted",
+      books: [{ name: "Budget.xlsx", path: "/tmp/Budget.xlsx", saved: true, readOnly: false }],
+      selection: { book: "Budget.xlsx", sheet: "Model", address: "B2" },
+      paused: false,
+      changes: [],
+      problem: null,
+    } as ExcelLiveStatus | null,
+    loaded: true,
+    error: null as string | null,
+    refresh: vi.fn(),
+  },
   sessionsStreamData: {
     sessions: [] as ReadonlyArray<DebugSession>,
     permissions: {
@@ -485,6 +552,9 @@ const mocks = vi.hoisted(() => ({
     readonly status: ProbeStatus;
     readonly events: ReadonlyArray<ProbeEvent>;
   } | null,
+  canOperate: true,
+  isLocalEnvironment: true,
+  externalAppProfiles: null as unknown[] | null,
 }));
 
 vi.mock("~/state/excel", () => ({
@@ -502,6 +572,25 @@ vi.mock("~/state/excel", () => ({
     permissions: "permissions",
     workbook: "workbook",
     doctor: "doctor",
+    live: "live",
+  },
+  useExcelCanOperate: () => mocks.canOperate,
+  useIsLocalExcelEnvironment: () => mocks.isLocalEnvironment,
+  useExcelLiveStream: (
+    environmentId: string | null,
+    threadId: string | null = null,
+    enabled = true,
+  ) => {
+    mocks.liveStreamCalls.push({ environmentId, threadId, enabled });
+    if (!enabled) {
+      return {
+        status: null,
+        loaded: false,
+        error: null,
+        refresh: mocks.liveStreamData.refresh,
+      };
+    }
+    return mocks.liveStreamData;
   },
   useExcelSessionsStream: () => mocks.sessionsStreamData,
   useExcelProbeStream: (
@@ -515,6 +604,7 @@ vi.mock("~/state/excel", () => ({
         state: null,
         status: null,
         events: [],
+        diagnostics: null,
         loaded: false,
         error: null,
         refresh: () => {},
@@ -524,6 +614,7 @@ vi.mock("~/state/excel", () => ({
       state: mocks.probeStreamState,
       status: mocks.probeStreamState.status,
       events: mocks.probeStreamState.events,
+      diagnostics: null,
       loaded: true,
       error: null,
       refresh: () => {},
@@ -546,7 +637,8 @@ vi.mock("~/state/use-atom-command", () => ({
       | "benchmark"
       | "permissions"
       | "workbook"
-      | "doctor",
+      | "doctor"
+      | "live",
   ) => mocks[name],
 }));
 
@@ -566,7 +658,9 @@ vi.mock("~/localApi", () => ({
 
 vi.mock("~/hooks/useSettings", () => ({
   useClientSettings: (selector?: (s: { externalAppProfiles: unknown[] }) => unknown) => {
-    const state = { externalAppProfiles: [{ ...EXCEL_EXTERNAL_APP, enabled: true }] };
+    const state = {
+      externalAppProfiles: mocks.externalAppProfiles ?? [{ ...EXCEL_EXTERNAL_APP, enabled: true }],
+    };
     return selector ? selector(state) : state;
   },
 }));
@@ -585,7 +679,8 @@ import { ExcelConsolePanel } from "./ExcelConsolePanel";
 import { ExcelDoctorSheet, settingsPaneForUrl, snippetTargetFromSetup } from "./ExcelDoctorSheet";
 import { ExcelPanel } from "./ExcelPanel";
 import { ExcelPerformanceDashboard } from "./ExcelPerformanceDashboard";
-import { useExcelSessionStore } from "./excelSessionStore";
+import { ExcelProbeSetupWizard } from "./ExcelProbeSetupWizard";
+import { selectThreadExcelUiState, useExcelSessionStore } from "./excelSessionStore";
 import { ExcelTelemetryPanel } from "./ExcelTelemetryPanel";
 import {
   computeNextPollDelay,
@@ -1052,8 +1147,58 @@ beforeEach(() => {
     .mockReset()
     .mockResolvedValue(success({ ok: true, clientId: "c1", durationMs: 12, clients: [] }));
   mocks.doctor.mockReset().mockResolvedValue(success(sampleDoctor));
+  mocks.live.mockReset().mockImplementation(async ({ input }) => {
+    if (input.action === "sheets") {
+      return success({
+        sheets: [
+          { name: "Model", used: "A1:D10", visible: true, protected: false },
+          { name: "Assumptions", used: "A1:C5", visible: true, protected: false },
+        ],
+      });
+    }
+    if (input.action === "range") {
+      return success({
+        range: {
+          book: String(input.book ?? "Budget.xlsx"),
+          sheet: String(input.sheet ?? "Model"),
+          address: "A1:D10",
+          row: Number(input.row ?? 1),
+          column: Number(input.column ?? 1),
+          cells: [
+            ["Metric", "FY26", "FY27"],
+            ["Revenue", "=C2*0.9", 1000],
+            ["Costs", 400, 450],
+          ],
+          values: [
+            ["Metric", "FY26", "FY27"],
+            ["Revenue", 900, 1000],
+            ["Costs", 400, 450],
+          ],
+          text: [
+            ["Metric", "FY26", "FY27"],
+            ["Revenue", "$900", "$1,000"],
+            ["Costs", "$400", "$450"],
+          ],
+        },
+      });
+    }
+    return success({});
+  });
   mocks.command.mockReset().mockResolvedValue(success({ ok: true, text: "[e1] Button Recalc" }));
   mocks.openSystemSettings.mockReset().mockResolvedValue(undefined);
+  mocks.liveStreamCalls.length = 0;
+  mocks.liveStreamData.status = {
+    running: true,
+    automation: "granted",
+    books: [{ name: "Budget.xlsx", path: "/tmp/Budget.xlsx", saved: true, readOnly: false }],
+    selection: { book: "Budget.xlsx", sheet: "Model", address: "B2" },
+    paused: false,
+    changes: [],
+    problem: null,
+  };
+  mocks.liveStreamData.loaded = true;
+  mocks.liveStreamData.error = null;
+  mocks.liveStreamData.refresh.mockReset();
   mocks.read.mockReset().mockResolvedValue(
     success({
       session: {
@@ -1089,6 +1234,9 @@ beforeEach(() => {
   mocks.sessionsStreamData.error = null;
   mocks.probeStreamCalls.length = 0;
   mocks.probeStreamState = null;
+  mocks.canOperate = true;
+  mocks.isLocalEnvironment = true;
+  mocks.externalAppProfiles = null;
 });
 
 afterEach(() => {
@@ -1182,14 +1330,16 @@ describe("Excel Studio panels", () => {
 
     // Client switcher selects c2 then reverts to Auto client ("") -> null without clientId
     const clientSelect = activeMount.findAll(
-      (n) => n.tag === "select" && n.props["aria-label"] === "Add-in client",
+      (n) =>
+        n.props["data-select"] === true &&
+        activeMount!.findAll((c) => c.props["aria-label"] === "Add-in client", n).length > 0,
     )[0]!;
-    const onChange = clientSelect.props.onChange as (e: { target: { value: string } }) => void;
-    onChange({ target: { value: "c2" } });
+    const onValueChange = clientSelect.props.onValueChange as (value: string) => void;
+    onValueChange("c2");
     await activeMount.flush();
     expect(mocks.workbook.mock.calls.at(-1)?.[0].input.clientId).toBe("c2");
 
-    onChange({ target: { value: "" } });
+    onValueChange("");
     await activeMount.flush();
     expect(mocks.workbook.mock.calls.at(-1)?.[0].input).not.toHaveProperty("clientId");
 
@@ -1676,8 +1826,9 @@ describe("Excel Studio panels", () => {
     expect(activeMount.text).toContain(".proxyrc.json");
   });
 
-  it("ExcelPanel mounts Window with zero eager excelProbe calls, runs passive Doctor check, renders QuickStrip & Split separator, and opens Doctor sheet", async () => {
-    // 1. Disconnected Excel state: runs passive Doctor check, zero probe calls!
+  it("ExcelPanel defaults to live Sheet, reveals Add-in when manifest is present, supports Screen QuickStrip & Split separator, and opens Doctor sheet", async () => {
+    // 1. Live workbook with no manifest: Add-in tab is hidden (reachable in overflow menu), zero eager excelProbe calls!
+    mocks.doctor.mockResolvedValueOnce(success({ ...sampleDoctor, projectManifests: [] }));
     activeMount = mount(
       <ExcelPanel threadRef={ref} composerDraftTarget={ref} workspaceRoot="/repo" visible />,
     );
@@ -1685,24 +1836,22 @@ describe("Excel Studio panels", () => {
 
     expect(mocks.probe).not.toHaveBeenCalled();
     expect(mocks.probeStreamCalls.every((c) => c.enabled === false)).toBe(true);
-    expect(mocks.doctor).toHaveBeenCalledWith(
-      expect.objectContaining({
-        input: expect.objectContaining({ action: "check", projectRoot: "/repo" }),
-      }),
-      expect.objectContaining({ signal: expect.any(AbortSignal) }),
-    );
     expect(
-      useExcelStudioStore.getState().byThread[scopedThreadKey(ref)]?.doctor?.excel.version,
-    ).toBe("16.90");
-    expect(activeMount.text).toContain("Excel 16.90");
-    expect(activeMount.text).toContain("Run Setup Doctor");
+      activeMount.findAll(
+        (n) =>
+          n.tag === "button" && n.props.role === "tab" && activeMount!.textOf(n).includes("Add-in"),
+      ),
+    ).toHaveLength(0);
+    // Formula bar shows stored formula for followed cell Model!B2
+    expect(activeMount.text).toContain("=C2*0.9");
+    expect(activeMount.text).toContain("Following Excel");
 
+    // 2. When workspace has an Office manifest, Add-in tab shows automatically
     activeMount.unmount();
     activeMount = null;
-    mocks.probe.mockClear();
-    mocks.probeStreamCalls.length = 0;
+    useExcelStudioStore.setState({ byThread: {} });
+    mocks.doctor.mockResolvedValueOnce(success(sampleDoctor));
 
-    // 2. Connected workbook + inspector sessions: renders QuickStrip, Split separator, Doctor button
     const appSession: DebugSession = {
       sessionId: "s-app",
       endpoint: "mac://local",
@@ -1738,11 +1887,20 @@ describe("Excel Studio panels", () => {
     );
     await activeMount.flush();
 
-    // Still zero eager excelProbe calls on Window mount!
-    expect(mocks.probe).not.toHaveBeenCalled();
-    expect(mocks.probeStreamCalls.every((c) => c.enabled === false)).toBe(true);
+    expect(
+      activeMount.findAll(
+        (n) =>
+          n.tag === "button" && n.props.role === "tab" && activeMount!.textOf(n).includes("Add-in"),
+      ),
+    ).toHaveLength(1);
 
-    // Quick actions strip present and dispatches F9 Recalc
+    // Switch to Screen tab -> QuickStrip & Split layout
+    const screenTab = activeMount.findAll(
+      (n) =>
+        n.tag === "button" && n.props.role === "tab" && activeMount!.textOf(n).includes("Screen"),
+    )[0]!;
+    await activeMount.click(screenTab);
+
     expect(activeMount.text).toContain("Recalc");
     expect(activeMount.text).toContain("Reload Taskpane");
     const recalcBtn = activeMount.findAll(
@@ -1755,18 +1913,16 @@ describe("Excel Studio panels", () => {
       }),
     );
 
-    // Switch to Split tab -> resizable separator rendered at 60%
-    const splitTab = activeMount.findAll(
-      (n) =>
-        n.tag === "button" && n.props.role === "tab" && activeMount!.textOf(n).includes("Split"),
+    const splitBtn = activeMount.findAll(
+      (n) => n.tag === "button" && activeMount!.textOf(n).includes("Split"),
     )[0]!;
-    await activeMount.click(splitTab);
+    await activeMount.click(splitBtn);
     const separator = activeMount.findAll((n) => n.props.role === "separator")[0];
     expect(separator).toBeDefined();
     expect(separator?.props["aria-valuenow"]).toBe(60);
 
-    // Open Doctor sheet from header button
-    await activeMount.click(activeMount.findButton("Excel Setup Doctor"));
+    // Open Setup Doctor from overflow menu
+    await activeMount.click(activeMount.findButton("Setup Doctor"));
     expect(activeMount.text).toContain("Excel Setup & Doctor");
   });
 
@@ -1823,6 +1979,15 @@ describe("Excel Studio panels", () => {
         shiftKey: true,
         altKey: false,
         ctrlKey: false,
+      }),
+    ).toBe(true);
+    expect(
+      isReleaseControlShortcut({
+        key: "Escape",
+        metaKey: false,
+        shiftKey: true,
+        altKey: false,
+        ctrlKey: true,
       }),
     ).toBe(true);
     expect(
@@ -1920,7 +2085,7 @@ describe("Excel Studio panels", () => {
     expect(activeMount.text).toContain("Quick Slot");
     expect(imageRef.current).toBe("Zmlyc3Q=");
     const imgEl = activeMount.findAll((n) => n.tag === "img")[0]!;
-    expect(imgEl.props.decoding).toBe("sync");
+    expect(imgEl.props.decoding).toBe("async");
 
     // 120ms active poll after changed first frame
     await vi.advanceTimersByTimeAsync(119);
@@ -1953,31 +2118,37 @@ describe("Excel Studio panels", () => {
 
     // Enable Control Window
     await activeMount.click(activeMount.findButton("Control Window"));
-    expect(activeMount.text).toContain("⌘⇧Esc to release");
+    expect(activeMount.text).toContain("⌘⇧Esc or Ctrl+Shift+Esc to release");
 
-    // Rapid wheel events coalesce into ONE scroll command after 50ms
+    // Rapid armed wheel events go through the non-passive native listener, call preventDefault,
+    // and coalesce into ONE scroll command after 50ms.
     const canvasEl = activeMount.findAll(
-      (n) => n.tag === "div" && typeof n.props.onWheel === "function",
+      (n) => n.tag === "div" && typeof n.props.onKeyDown === "function",
     )[0]!;
-    const onWheel = canvasEl.props.onWheel as (e: Record<string, unknown>) => void;
-    onWheel({
+    const wheelPrevent1 = vi.fn();
+    const wheelPrevent2 = vi.fn();
+    canvasNode.dispatch("wheel", {
       metaKey: false,
       ctrlKey: false,
       clientX: 100,
       clientY: 50,
       deltaX: 10,
       deltaY: 40,
+      preventDefault: wheelPrevent1,
       stopPropagation: vi.fn(),
     });
-    onWheel({
+    canvasNode.dispatch("wheel", {
       metaKey: false,
       ctrlKey: false,
       clientX: 100,
       clientY: 50,
       deltaX: 5,
       deltaY: 60,
+      preventDefault: wheelPrevent2,
       stopPropagation: vi.fn(),
     });
+    expect(wheelPrevent1).toHaveBeenCalledTimes(1);
+    expect(wheelPrevent2).toHaveBeenCalledTimes(1);
     expect(mocks.command).not.toHaveBeenCalled();
 
     const readsBeforeWake = mocks.read.mock.calls.length;
@@ -2078,5 +2249,538 @@ describe("Excel Studio panels", () => {
     const callsAfterMissing = mocks.read.mock.calls.length;
     await vi.advanceTimersByTimeAsync(5000);
     expect(mocks.read.mock.calls.length).toBe(callsAfterMissing);
+  });
+
+  it("keeps one probe stream owner, switches to Window picker from Performance, respects disabled settings/read-only/remote environment, preserves drafts, and recovers from failed report load", async () => {
+    // 1. ExcelProbeSetupWizard preserves an existing chat draft instead of overwriting it
+    useComposerDraftStore.getState().setPrompt(ref, "Keep my existing note");
+    activeMount = mount(
+      <ExcelProbeSetupWizard threadRef={ref} composerDraftTarget={ref} workspaceRoot="/repo" />,
+    );
+    await activeMount.flush();
+    await activeMount.click(activeMount.findButton("Ask agent to set up probe"));
+    const stagedPrompt = useComposerDraftStore.getState().getComposerDraft(ref)?.prompt ?? "";
+    expect(stagedPrompt).toContain("Keep my existing note");
+    expect(stagedPrompt).toContain("Cinderdeck Excel telemetry probe");
+    activeMount.unmount();
+    activeMount = null;
+
+    // 2. ExcelConsolePanel preserves unsaved REPL draft across ArrowUp/ArrowDown history navigation
+    mocks.workbook.mockResolvedValue(
+      success({
+        ok: true,
+        clientId: "c1",
+        durationMs: 10,
+        clients: [],
+        evalResult: { resultType: "number", preview: "42", value: 42, durationMs: 10 },
+      }),
+    );
+    activeMount = mount(<ExcelConsolePanel threadRef={ref} visible onOpenDoctor={() => {}} />);
+    await activeMount.flush();
+    const getRepl = () =>
+      activeMount!.findAll(
+        (n) => n.tag === "textarea" && n.props["aria-label"] === "REPL expression",
+      )[0]!;
+    (getRepl().props.onChange as (e: { target: { value: string } }) => void)({
+      target: { value: "return 42;" },
+    });
+    activeMount.settleSync();
+    await activeMount.click(activeMount.findButton("Run REPL code"));
+    (getRepl().props.onChange as (e: { target: { value: string } }) => void)({
+      target: { value: "draft in progress" },
+    });
+    activeMount.settleSync();
+    (getRepl().props.onKeyDown as (e: Record<string, unknown>) => void)({
+      key: "ArrowUp",
+      metaKey: false,
+      ctrlKey: false,
+      currentTarget: { value: "draft in progress", selectionStart: 0 },
+      preventDefault: vi.fn(),
+    });
+    activeMount.settleSync();
+    expect(getRepl().props.value).toBe("return 42;");
+    (getRepl().props.onKeyDown as (e: Record<string, unknown>) => void)({
+      key: "ArrowDown",
+      metaKey: false,
+      ctrlKey: false,
+      currentTarget: { value: "return 42;", selectionStart: 10 },
+      preventDefault: vi.fn(),
+    });
+    activeMount.settleSync();
+    expect(getRepl().props.value).toBe("draft in progress");
+    activeMount.unmount();
+    activeMount = null;
+
+    // 3. ExcelPerformanceDashboard surfaces failed benchmark report load with Retry instead of hanging
+    let failGet = true;
+    mocks.benchmark.mockImplementation(async ({ input }) => {
+      if (input.action === "list") {
+        return success({
+          report: null,
+          reports: [
+            {
+              id: "run-base",
+              name: "Baseline Run",
+              state: "completed",
+              createdAt: 1700000000000,
+              iterations: 5,
+              steps: [{ label: "Recalc", p50: 100, p95: 120, p99: 130 }],
+              regressions: 0,
+              improvements: 0,
+            },
+          ],
+        });
+      }
+      if (input.action === "get") {
+        if (failGet) return failure(new Error("Report file corrupted"));
+        return success({ report: baseReport, reports: [] });
+      }
+      return success({ report: null, reports: [] });
+    });
+    activeMount = mount(
+      <ExcelPerformanceDashboard threadRef={ref} visible onOpenSetup={() => {}} />,
+    );
+    await activeMount.flush();
+    const baseRow = activeMount.findAll(
+      (n) => n.tag === "button" && activeMount!.textOf(n).includes("Baseline Run"),
+    )[0]!;
+    await activeMount.click(baseRow);
+    expect(activeMount.text).toContain("Report file corrupted");
+    expect(activeMount.text).not.toContain("Loading benchmark report...");
+    failGet = false;
+    await activeMount.click(activeMount.findButton("Retry"));
+    expect(activeMount.text).not.toContain("Report file corrupted");
+    expect(activeMount.text).toContain("Recalc");
+    activeMount.unmount();
+    activeMount = null;
+
+    // 4. ExcelPanel: Add-in tab keeps ONE probe stream owner, Screen Windows picker works
+    mocks.discover.mockResolvedValue(
+      success([
+        {
+          id: "mac:1:1",
+          app: "Microsoft Excel",
+          bundleId: "com.microsoft.Excel",
+          title: "Model.xlsx",
+          url: "com.microsoft.Excel",
+          type: "mac-window",
+        },
+      ]),
+    );
+    mocks.probeStreamCalls.length = 0;
+    activeMount = mount(
+      <ExcelPanel threadRef={ref} composerDraftTarget={ref} workspaceRoot="/repo" visible />,
+    );
+    await activeMount.flush();
+    await activeMount.click(activeMount.findButton("Add-in tools"));
+    const perfSubTab = activeMount.findAll(
+      (n) =>
+        n.tag === "button" &&
+        n.props.role === "tab" &&
+        activeMount!.textOf(n).includes("Performance"),
+    )[0]!;
+    await activeMount.click(perfSubTab);
+    mocks.probeStreamCalls.length = 0;
+    activeMount.rerender(
+      <ExcelPanel threadRef={ref} composerDraftTarget={ref} workspaceRoot="/repo" visible />,
+    );
+    expect(mocks.probeStreamCalls.filter((c) => c.enabled)).toHaveLength(1);
+
+    const screenTab = activeMount.findAll(
+      (n) =>
+        n.tag === "button" && n.props.role === "tab" && activeMount!.textOf(n).includes("Screen"),
+    )[0]!;
+    await activeMount.click(screenTab);
+    await activeMount.click(activeMount.findButton("Pick or switch Mac window"));
+    expect(activeMount.text).toContain("Select Mac Window");
+    expect(activeMount.text).toContain("Model.xlsx");
+    activeMount.unmount();
+    activeMount = null;
+
+    // 5. Remote environment does not call local openSystemSettings; canOperate=false disables Connect
+    mocks.canOperate = false;
+    mocks.isLocalEnvironment = false;
+    mocks.sessionsStreamData.permissions = {
+      screenRecording: false,
+      accessibility: true,
+      helperAvailable: true,
+      helperError: null,
+    };
+    activeMount = mount(
+      <ExcelPanel threadRef={ref} composerDraftTarget={ref} workspaceRoot="/repo" visible />,
+    );
+    await activeMount.flush();
+    const screenTab2 = activeMount.findAll(
+      (n) =>
+        n.tag === "button" && n.props.role === "tab" && activeMount!.textOf(n).includes("Screen"),
+    )[0]!;
+    await activeMount.click(screenTab2);
+    const connectBtn = activeMount.findAll(
+      (n) => n.tag === "button" && activeMount!.textOf(n).includes("Connect Excel"),
+    )[0]!;
+    expect(connectBtn.props.disabled).toBe(true);
+    await activeMount.click(activeMount.findButton("Open Screen Recording Settings"));
+    expect(mocks.openSystemSettings).not.toHaveBeenCalled();
+    expect(activeMount.text).toContain("remote Mac");
+    activeMount.unmount();
+    activeMount = null;
+
+    // 6. Disabling all external app profiles renders the disabled notice instead of Connect
+    mocks.externalAppProfiles = [{ ...EXCEL_EXTERNAL_APP, enabled: false }];
+    activeMount = mount(
+      <ExcelPanel threadRef={ref} composerDraftTarget={ref} workspaceRoot="/repo" visible />,
+    );
+    await activeMount.flush();
+    expect(activeMount.text).toContain("Excel integration is disabled");
+  });
+
+  it("handles live permission states, hidden subscription gating, follow/unfollow, composer range ref, trace jump, revert Not reverted notes, and Issues scan", async () => {
+    // 1. Hidden panel must NOT subscribe to liveStream (prevents server polling Excel)
+    mocks.liveStreamCalls.length = 0;
+    activeMount = mount(
+      <ExcelPanel
+        threadRef={ref}
+        composerDraftTarget={ref}
+        workspaceRoot="/repo"
+        visible={false}
+      />,
+    );
+    await activeMount.flush();
+    expect(mocks.liveStreamCalls.every((c) => c.enabled === false)).toBe(true);
+    activeMount.unmount();
+    activeMount = null;
+
+    // 2. Automation undetermined -> one Allow button calls live({ action: "allow" })
+    mocks.liveStreamData.status = {
+      running: true,
+      automation: "undetermined",
+      books: [],
+      selection: null,
+      paused: false,
+      changes: [],
+      problem: null,
+    };
+    activeMount = mount(
+      <ExcelPanel threadRef={ref} composerDraftTarget={ref} workspaceRoot="/repo" visible />,
+    );
+    await activeMount.flush();
+    expect(activeMount.text).toContain("Allow Excel Automation");
+    await activeMount.click(activeMount.findButton("Allow"));
+    expect(mocks.live).toHaveBeenCalledWith(
+      expect.objectContaining({ input: expect.objectContaining({ action: "allow" }) }),
+      expect.anything(),
+    );
+
+    // 3. Automation denied -> Open Automation Settings calls openSystemSettings("automation") locally,
+    //    and warns without calling local IPC on a remote Mac
+    mocks.liveStreamData.status = {
+      ...mocks.liveStreamData.status,
+      automation: "denied",
+    };
+    activeMount.rerender(
+      <ExcelPanel threadRef={ref} composerDraftTarget={ref} workspaceRoot="/repo" visible />,
+    );
+    await activeMount.flush();
+    await activeMount.click(activeMount.findButton("Open Automation Settings"));
+    expect(mocks.openSystemSettings).toHaveBeenCalledWith("automation");
+
+    mocks.openSystemSettings.mockClear();
+    mocks.isLocalEnvironment = false;
+    activeMount.rerender(
+      <ExcelPanel threadRef={ref} composerDraftTarget={ref} workspaceRoot="/repo" visible />,
+    );
+    await activeMount.flush();
+    await activeMount.click(activeMount.findButton("Open Automation Settings"));
+    expect(mocks.openSystemSettings).not.toHaveBeenCalled();
+    expect(activeMount.text).toContain("remote Mac");
+    mocks.isLocalEnvironment = true;
+
+    // 4. Excel not running & No workbook open states
+    mocks.liveStreamData.status = {
+      running: false,
+      automation: "granted",
+      books: [],
+      selection: null,
+      paused: false,
+      changes: [],
+      problem: null,
+    };
+    activeMount.rerender(
+      <ExcelPanel threadRef={ref} composerDraftTarget={ref} workspaceRoot="/repo" visible />,
+    );
+    await activeMount.flush();
+    expect(activeMount.text).toContain("Microsoft Excel is not running");
+
+    mocks.liveStreamData.status = {
+      running: true,
+      automation: "granted",
+      books: [],
+      selection: null,
+      paused: false,
+      changes: [],
+      problem: null,
+    };
+    activeMount.rerender(
+      <ExcelPanel threadRef={ref} composerDraftTarget={ref} workspaceRoot="/repo" visible />,
+    );
+    await activeMount.flush();
+    expect(activeMount.text).toContain("No workbook open");
+
+    // 5. Read-only viewer (canOperate = false): live status still streams, commands do not fire
+    mocks.live.mockClear();
+    mocks.canOperate = false;
+    mocks.liveStreamData.status = {
+      running: true,
+      automation: "granted",
+      books: [{ name: "Budget.xlsx", path: "/tmp/Budget.xlsx", saved: true, readOnly: false }],
+      selection: { book: "Budget.xlsx", sheet: "Model", address: "B2" },
+      paused: false,
+      changes: [],
+      problem: null,
+    };
+    activeMount.rerender(
+      <ExcelPanel threadRef={ref} composerDraftTarget={ref} workspaceRoot="/repo" visible />,
+    );
+    await activeMount.flush();
+    expect(mocks.live).not.toHaveBeenCalled();
+    expect(activeMount.findButton("Pause agent edits").props.disabled).toBe(true);
+    expect(activeMount.text).toContain("Read-only access");
+    activeMount.unmount();
+    activeMount = null;
+
+    // 6. Full interactive live Sheet: follow -> click unfollows -> Follow Excel -> Add to chat ->
+    //    Show in Excel -> Trace -> Problem keeps last content -> Changes revert + Not reverted -> Issues
+    mocks.canOperate = true;
+    mocks.live.mockClear();
+    useComposerDraftStore.getState().setPrompt(ref, "Inspect");
+    const changeEntry = {
+      id: "x12345678",
+      at: 1700000005000,
+      threadId: ref.threadId,
+      book: "Budget.xlsx",
+      label: "Update revenue forecast",
+      state: "applied" as const,
+      places: ["Model!B2:C2"],
+      cells: 2,
+      formulas: 1,
+      replacedFormulas: 1,
+      newErrors: 1,
+      notes: ["Updated FY26"],
+    };
+    mocks.live.mockImplementation(async ({ input }) => {
+      if (input.action === "sheets") {
+        return success({
+          sheets: [
+            { name: "Model", used: "A1:D10", visible: true, protected: false },
+            { name: "Assumptions", used: "A1:C5", visible: true, protected: false },
+          ],
+        });
+      }
+      if (input.action === "range") {
+        return success({
+          range: {
+            book: "Budget.xlsx",
+            sheet: String(input.sheet),
+            address: "A1:AD40",
+            row: Number(input.row),
+            column: Number(input.column),
+            cells: [
+              ["Metric", "FY26", "FY27"],
+              ["Revenue", "=C2*0.9", 1000],
+              ["Costs", 400, 450],
+            ],
+            values: [
+              ["Metric", "FY26", "FY27"],
+              ["Revenue", 900, 1000],
+              ["Costs", 400, 450],
+            ],
+            text: [
+              ["Metric", "FY26", "FY27"],
+              ["Revenue", "$900", "$1,000"],
+              ["Costs", "$400", "$450"],
+            ],
+          },
+        });
+      }
+      if (input.action === "trace") {
+        return success({
+          trace: [{ sheet: "Assumptions", address: "C2", depth: 1, value: 1000 }],
+          truncated: false,
+          unchecked: [],
+        });
+      }
+      if (input.action === "change") {
+        return success({
+          change: changeEntry,
+          blocks: [
+            {
+              sheet: "Model",
+              row: 2,
+              column: 2,
+              before: [["=SUM(B1:B1)", 900]],
+              after: [[900, "#DIV/0!"]],
+              clipped: false,
+            },
+          ],
+        });
+      }
+      if (input.action === "revert") {
+        return success({
+          change: {
+            ...changeEntry,
+            state: "reverted",
+            notes: [...changeEntry.notes, "Not reverted: cell B2 was edited after this change."],
+          },
+        });
+      }
+      if (input.action === "issues") {
+        return success({
+          issues: [
+            {
+              kind: "error",
+              severity: "high",
+              sheet: "Model",
+              address: "C2",
+              detail: "#DIV/0! in growth ratio",
+              count: 1,
+            },
+          ],
+          truncated: false,
+          unchecked: [],
+        });
+      }
+      return success({});
+    });
+
+    mocks.liveStreamData.status = {
+      running: true,
+      automation: "granted",
+      books: [{ name: "Budget.xlsx", path: "/tmp/Budget.xlsx", saved: false, readOnly: false }],
+      selection: { book: "Budget.xlsx", sheet: "Model", address: "B2" },
+      paused: false,
+      changes: [changeEntry],
+      problem: null,
+    };
+
+    activeMount = mount(
+      <ExcelPanel threadRef={ref} composerDraftTarget={ref} workspaceRoot="/repo" visible />,
+    );
+    await activeMount.flush();
+
+    expect(activeMount.text).toContain("Following Excel");
+    expect(activeMount.text).toContain("=C2*0.9");
+
+    // Click cell C3 -> unfollows Excel, shows Follow Excel button, updates selection
+    const cellC3 = activeMount.findAll(
+      (n) => n.props.role === "gridcell" && n.props["data-row"] === 3 && n.props["data-col"] === 3,
+    )[0]!;
+    (cellC3.props.onMouseDown as (e: Record<string, unknown>) => void)({
+      button: 0,
+      shiftKey: false,
+    });
+    activeMount.settleSync();
+    expect(activeMount.text).toContain("Follow Excel");
+    expect(activeMount.text).toContain("450");
+
+    // Send range to chat inserts short reference without cell data
+    await activeMount.click(activeMount.findButton("Add to chat"));
+    expect(useComposerDraftStore.getState().getComposerDraft(ref)?.prompt).toBe(
+      "Inspect Model!C3 in Budget.xlsx",
+    );
+
+    // Show in Excel calls show
+    await activeMount.click(activeMount.findButton("Show in Excel"));
+    expect(mocks.live).toHaveBeenCalledWith(
+      expect.objectContaining({
+        input: expect.objectContaining({
+          action: "show",
+          book: "Budget.xlsx",
+          sheet: "Model",
+          address: "C3",
+        }),
+      }),
+      expect.anything(),
+    );
+
+    // Follow Excel returns to live selection Model!B2
+    await activeMount.click(activeMount.findButton("Follow Excel"));
+    expect(activeMount.text).toContain("Following Excel");
+    expect(activeMount.text).toContain("=C2*0.9");
+
+    // Trace precedents and click node -> jumps to Assumptions!C2
+    await activeMount.click(activeMount.findButton("Precedents"));
+    expect(activeMount.text).toContain("Assumptions!C2");
+    const traceNodeBtn = activeMount.findAll(
+      (n) => n.tag === "button" && activeMount!.textOf(n).includes("Assumptions!C2"),
+    )[0]!;
+    await activeMount.click(traceNodeBtn);
+    expect(activeMount.text).toContain("Follow Excel");
+
+    // Problem set (e.g. modal dialog in Excel): keeps last sheet content visible + quiet banner
+    mocks.liveStreamData.status = {
+      ...mocks.liveStreamData.status,
+      selection: null,
+      problem: "Excel is showing a dialog.",
+    };
+    activeMount.rerender(
+      <ExcelPanel threadRef={ref} composerDraftTarget={ref} workspaceRoot="/repo" visible />,
+    );
+    await activeMount.flush();
+    expect(activeMount.text).toContain("Excel is showing a dialog.");
+    expect(activeMount.text).toContain("$900");
+
+    // Pause switch toggles live pause command
+    mocks.liveStreamData.status = { ...mocks.liveStreamData.status, problem: null };
+    activeMount.rerender(
+      <ExcelPanel threadRef={ref} composerDraftTarget={ref} workspaceRoot="/repo" visible />,
+    );
+    await activeMount.flush();
+    await activeMount.click(activeMount.findButton("Pause agent edits"));
+    expect(mocks.live).toHaveBeenCalledWith(
+      expect.objectContaining({
+        input: expect.objectContaining({ action: "pause", paused: true }),
+      }),
+      expect.anything(),
+    );
+
+    // Changes tab: shows prominent replaced formulas & new errors, expands diff, reverts & shows Not reverted notes
+    const changesTab = activeMount.findAll(
+      (n) =>
+        n.tag === "button" && n.props.role === "tab" && activeMount!.textOf(n).includes("Changes"),
+    )[0]!;
+    await activeMount.click(changesTab);
+    expect(activeMount.text).toContain("Update revenue forecast");
+    expect(activeMount.text).toContain("1 formula(s) replaced by values");
+    expect(activeMount.text).toContain("1 new error(s)");
+
+    const expandChangeBtn = activeMount.findAll(
+      (n) => n.tag === "button" && activeMount!.textOf(n).includes("Update revenue forecast"),
+    )[0]!;
+    await activeMount.click(expandChangeBtn);
+    expect(activeMount.text).toContain("=SUM(B1:B1)");
+    expect(activeMount.text).toContain("#DIV/0!");
+
+    await activeMount.click(activeMount.findButton("Revert"));
+    expect(activeMount.text).toContain("Not reverted: cell B2 was edited after this change.");
+
+    // Issues tab: auto-scans on open, groups by severity, Ask agent to fix stages prompt, clicking jumps to Sheet
+    const issuesTab = activeMount.findAll(
+      (n) =>
+        n.tag === "button" && n.props.role === "tab" && activeMount!.textOf(n).includes("Issues"),
+    )[0]!;
+    await activeMount.click(issuesTab);
+    expect(activeMount.text).toContain("High");
+    expect(activeMount.text).toContain("Model!C2");
+    await activeMount.click(activeMount.findButton("Ask agent to fix"));
+    expect(useComposerDraftStore.getState().getComposerDraft(ref)?.prompt).toContain(
+      "Fix the error issue at Model!C2 in Budget.xlsx",
+    );
+    const issueRowBtn = activeMount.findAll(
+      (n) => n.tag === "button" && activeMount!.textOf(n).includes("#DIV/0! in growth ratio"),
+    )[0]!;
+    await activeMount.click(issueRowBtn);
+    expect(
+      selectThreadExcelUiState(useExcelSessionStore.getState().byThreadKey, ref).activeTab,
+    ).toBe("sheet");
   });
 });

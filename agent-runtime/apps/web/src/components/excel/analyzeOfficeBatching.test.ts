@@ -333,6 +333,13 @@ describe("compareBenchmarks and formatting", () => {
       makeReport("b3", "Base500", 500),
     );
     expect(smallPercent.steps[0]?.verdict).toBe("unchanged");
+
+    // Exact server boundary: +20ms on 100ms (+20%) is NOT strictly > 20ms -> unchanged
+    const exactBoundary = compareBenchmarks(
+      makeReport("r5", "Exact20", 120),
+      makeReport("b4", "Base100", 100),
+    );
+    expect(exactBoundary.steps[0]?.verdict).toBe("unchanged");
   });
 
   it("formats benchmark markdown tables and RFC-4180 CSV ranges", () => {

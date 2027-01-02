@@ -1,5 +1,6 @@
 import type {
   BenchmarkComparison,
+  BenchmarkListing,
   BenchmarkReport,
   ProbeActionSummary,
   ProbeDebugInfo,
@@ -595,43 +596,62 @@ export function parseNetworkEvents(events: ReadonlyArray<ProbeEvent>): NetworkWa
 }
 
 /**
- * Client-side benchmark comparator mirroring the server 10% + 20ms verdict rule.
+ * Client-side benchmark comparator matching the server rule in `ExcelBenchmark.compareReports`:
+ * a step regresses when its p50 is both >10% and >20 ms slower than the baseline's,
+ * and improves when its p50 is both >10% and >20 ms faster.
  */
 export function compareBenchmarks(
   current: BenchmarkReport,
-  baseline: BenchmarkReport,
+  baseline: BenchmarkReport | BenchmarkListing,
 ): BenchmarkComparison {
-  const baselineSteps = new Map(baseline.steps.map((step) => [step.label, step]));
-  const steps: BenchmarkComparison["steps"][number][] = [];
+  const percent = (from: number, to: number) =>
+    from > 0 ? Math.round(((to - from) / from) * 1000) / 10 : 0;
 
+  const baselineSteps = new Map<
+    string,
+    {
+      readonly p50: number;
+      readonly p95: number;
+      readonly p99: number;
+      readonly hasSamples: boolean;
+    }
+  >();
+  for (const step of baseline.steps) {
+    if ("duration" in step) {
+      baselineSteps.set(step.label, {
+        p50: step.duration.p50,
+        p95: step.duration.p95,
+        p99: step.duration.p99,
+        hasSamples: step.samples > 0,
+      });
+    } else {
+      baselineSteps.set(step.label, {
+        p50: step.p50,
+        p95: step.p95,
+        p99: step.p99,
+        hasSamples: true,
+      });
+    }
+  }
+
+  const steps: BenchmarkComparison["steps"][number][] = [];
   for (const step of current.steps) {
     const base = baselineSteps.get(step.label);
-    if (!base) continue;
-    const baselineP50 = base.duration.p50;
+    if (!base || !base.hasSamples || !step.samples) continue;
+    const baselineP50 = base.p50;
     const currentP50 = step.duration.p50;
-    const baselineP95 = base.duration.p95;
+    const baselineP95 = base.p95;
     const currentP95 = step.duration.p95;
-    const baselineP99 = base.duration.p99;
+    const baselineP99 = base.p99;
     const currentP99 = step.duration.p99;
     const deltaP50 = currentP50 - baselineP50;
-    const deltaP50Percent =
-      baselineP50 > 0 ? Math.round((deltaP50 / baselineP50) * 100) : currentP50 > 0 ? 100 : 0;
-    const deltaP95Percent =
-      baselineP95 > 0
-        ? Math.round(((currentP95 - baselineP95) / baselineP95) * 100)
-        : currentP95 > 0
-          ? 100
-          : 0;
-    const deltaP99Percent =
-      baselineP99 > 0
-        ? Math.round(((currentP99 - baselineP99) / baselineP99) * 100)
-        : currentP99 > 0
-          ? 100
-          : 0;
+    const deltaP50Percent = percent(baselineP50, currentP50);
+    const deltaP95Percent = percent(baselineP95, currentP95);
+    const deltaP99Percent = percent(baselineP99, currentP99);
     const verdict: "regression" | "improvement" | "unchanged" =
-      deltaP50 >= 20 && deltaP50Percent >= 10
+      deltaP50 > 20 && deltaP50Percent > 10
         ? "regression"
-        : deltaP50 <= -20 && deltaP50Percent <= -10
+        : deltaP50 < -20 && deltaP50Percent < -10
           ? "improvement"
           : "unchanged";
     steps.push({

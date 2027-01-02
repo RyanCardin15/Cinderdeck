@@ -19,7 +19,7 @@ import { type RefObject, useState } from "react";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
 import type { ComposerThreadTarget } from "~/composerDraftStore";
 import { useComposerHandleContext } from "~/composerHandleContext";
-import { excelEnvironment } from "~/state/excel";
+import { excelEnvironment, useExcelCanOperate } from "~/state/excel";
 import { useAtomCommand } from "~/state/use-atom-command";
 
 import { stageExcelAgentPrompt } from "./excelAgentPrompts";
@@ -73,6 +73,7 @@ export function ExcelQuickStrip({
   const composerRef = useComposerHandleContext();
   const run = useAtomCommand(excelEnvironment.command, { reportFailure: false });
   const workbook = useAtomCommand(excelEnvironment.workbook, { reportFailure: false });
+  const canOperate = useExcelCanOperate(threadRef.environmentId);
   const selectedClientId = useExcelStudioStore(
     (state) => selectExcelStudioThread(state, threadRef).selectedClientId,
   );
@@ -91,54 +92,48 @@ export function ExcelQuickStrip({
   }
 
   async function dispatchCommand(label: string, cmd: Omit<DebugCommand, "sessionId">) {
-    if (busy) return null;
+    if (busy || !canOperate) return null;
     setBusy(label);
-    try {
-      const result = await run({
-        environmentId: threadRef.environmentId,
-        input: { ...cmd, sessionId, threadId: threadRef.threadId },
-      });
-      if (result._tag === "Failure") {
-        const err = squashAtomCommandFailure(result);
-        flash(
-          typeof err === "object" && err !== null && "message" in err
-            ? String(err.message)
-            : gt`${{ label }} failed`,
-        );
-        return null;
-      }
-      flash(gt`${{ label }} sent`);
-      return result.value.text ?? null;
-    } finally {
-      setBusy("");
+    const result = await run({
+      environmentId: threadRef.environmentId,
+      input: { ...cmd, sessionId, threadId: threadRef.threadId },
+    });
+    setBusy("");
+    if (result._tag === "Failure") {
+      const err = squashAtomCommandFailure(result);
+      flash(
+        typeof err === "object" && err !== null && "message" in err
+          ? String(err.message)
+          : gt`${{ label }} failed`,
+      );
+      return null;
     }
+    flash(gt`${{ label }} sent`);
+    return result.value.text ?? null;
   }
 
   async function reloadTaskpane() {
-    if (busy) return;
+    if (busy || !canOperate) return;
     setBusy("Reload");
-    try {
-      const result = await workbook({
-        environmentId: threadRef.environmentId,
-        input: {
-          action: "reload",
-          force: true,
-          ...(selectedClientId ? { clientId: selectedClientId } : {}),
-          threadId: threadRef.threadId,
-        },
-      });
-      if (result._tag === "Failure") {
-        flash(gt`Probe not connected`);
-        return;
-      }
-      if (!result.value.ok) {
-        flash(result.value.error?.message ?? gt`No add-in probe connected`);
-        return;
-      }
-      flash(gt`Taskpane reloaded`);
-    } finally {
-      setBusy("");
+    const result = await workbook({
+      environmentId: threadRef.environmentId,
+      input: {
+        action: "reload",
+        force: true,
+        ...(selectedClientId ? { clientId: selectedClientId } : {}),
+        threadId: threadRef.threadId,
+      },
+    });
+    setBusy("");
+    if (result._tag === "Failure") {
+      flash(gt`Probe not connected`);
+      return;
     }
+    if (!result.value.ok) {
+      flash(result.value.error?.message ?? gt`No add-in probe connected`);
+      return;
+    }
+    flash(gt`Taskpane reloaded`);
   }
 
   async function captureAxSnapshot() {
@@ -174,7 +169,7 @@ export function ExcelQuickStrip({
               <button
                 type="button"
                 className={styles.quickBtn}
-                disabled={Boolean(busy)}
+                disabled={Boolean(busy) || !canOperate}
                 onClick={() => void dispatchCommand(gt`Recalc`, { action: "key", key: "F9" })}
               />
             }
@@ -192,7 +187,7 @@ export function ExcelQuickStrip({
               <button
                 type="button"
                 className={styles.quickBtn}
-                disabled={Boolean(busy)}
+                disabled={Boolean(busy) || !canOperate}
                 onClick={() => void dispatchCommand(gt`Edit Cell`, { action: "key", key: "F2" })}
               />
             }
@@ -210,7 +205,7 @@ export function ExcelQuickStrip({
               <button
                 type="button"
                 className={styles.quickBtn}
-                disabled={Boolean(busy)}
+                disabled={Boolean(busy) || !canOperate}
                 onClick={() => void dispatchCommand(gt`Bring to Front`, { action: "focus" })}
               />
             }
@@ -228,7 +223,7 @@ export function ExcelQuickStrip({
               <button
                 type="button"
                 className={styles.quickBtn}
-                disabled={Boolean(busy)}
+                disabled={Boolean(busy) || !canOperate}
                 onClick={() => void reloadTaskpane()}
               />
             }
@@ -246,7 +241,7 @@ export function ExcelQuickStrip({
               <button
                 type="button"
                 className={styles.quickBtn}
-                disabled={Boolean(busy)}
+                disabled={Boolean(busy) || !canOperate}
                 onClick={() => void captureAxSnapshot()}
               />
             }

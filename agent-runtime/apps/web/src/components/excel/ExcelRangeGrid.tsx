@@ -1,8 +1,5 @@
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import type {
-  WorkbookCellValue,
-  WorkbookRangeData,
-} from "@t3tools/contracts/excel";
+import type { WorkbookCellValue, WorkbookRangeData } from "@t3tools/contracts/excel";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { CheckIcon, CopyIcon, MessageSquarePlusIcon } from "lucide-react";
 import { useState } from "react";
@@ -41,18 +38,37 @@ function indexToColumnLetters(index: number): string {
   return out;
 }
 
-function parseRangeOrigin(address: string): {
+export function parseRangeOrigin(address: string): {
   readonly startCol: number;
   readonly startRow: number;
 } {
-  const afterBang = address.includes("!") ? address.slice(address.lastIndexOf("!") + 1) : address;
-  const firstCell = afterBang.split(":")[0]?.replaceAll("$", "") ?? "";
-  const match = /^([A-Za-z]+)(\d+)$/.exec(firstCell.trim());
-  if (!match?.[1] || !match[2]) return { startCol: 0, startRow: 1 };
-  return {
-    startCol: columnLettersToIndex(match[1]),
-    startRow: Math.max(1, Number.parseInt(match[2], 10)),
-  };
+  const firstArea = address.split(",")[0] ?? address;
+  const afterBang = firstArea.includes("!")
+    ? firstArea.slice(firstArea.lastIndexOf("!") + 1)
+    : firstArea;
+  const firstCell = (afterBang.split(":")[0] ?? "").replaceAll("$", "").trim();
+  const cellMatch = /^([A-Za-z]+)(\d+)$/.exec(firstCell);
+  if (cellMatch?.[1] && cellMatch[2]) {
+    return {
+      startCol: columnLettersToIndex(cellMatch[1]),
+      startRow: Math.max(1, Number.parseInt(cellMatch[2], 10)),
+    };
+  }
+  const colMatch = /^([A-Za-z]+)$/.exec(firstCell);
+  if (colMatch?.[1]) {
+    return {
+      startCol: columnLettersToIndex(colMatch[1]),
+      startRow: 1,
+    };
+  }
+  const rowMatch = /^(\d+)$/.exec(firstCell);
+  if (rowMatch?.[1]) {
+    return {
+      startCol: 0,
+      startRow: Math.max(1, Number.parseInt(rowMatch[1], 10)),
+    };
+  }
+  return { startCol: 0, startRow: 1 };
 }
 
 function displayCellValue(value: WorkbookCellValue | undefined, text: string | undefined): string {
@@ -118,7 +134,9 @@ export function ExcelRangeGrid({
   return (
     <div className={styles.gridShell}>
       <div className={styles.gridToolbar}>
-        <span className={styles.gridAddress}>{range.address}</span>
+        <span className={styles.gridAddress} dir="ltr">
+          {range.address}
+        </span>
         {range.truncated ? (
           <span className={styles.badge} data-tone="warn">
             <T>
@@ -208,6 +226,7 @@ export function ExcelRangeGrid({
                         key={`${col.letter}${row.rowNum}`}
                         className={cellClass}
                         data-formula={isFormula ? formula : undefined}
+                        dir={effectiveMode === "formulas" && isFormula ? "ltr" : "auto"}
                       >
                         {effectiveMode === "formulas" ? (
                           isFormula ? (

@@ -2,10 +2,19 @@ import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { create } from "zustand";
 
-import type { ExcelPanelTab, ExcelZoomMode } from "./excelHelpers";
+import type {
+  ExcelAddinSubTab,
+  ExcelPanelTab,
+  ExcelScreenViewMode,
+  ExcelZoomMode,
+} from "./excelHelpers";
 
 export interface ThreadExcelUiState {
   readonly activeTab: ExcelPanelTab;
+  readonly addinSubTab: ExcelAddinSubTab;
+  readonly addinUsed: boolean;
+  readonly selectedBook: string | null;
+  readonly screenView: ExcelScreenViewMode;
   readonly selectedProfileId: string;
   readonly showAllMacWindows: boolean;
   readonly workbookSessionId: string | null;
@@ -14,7 +23,11 @@ export interface ThreadExcelUiState {
 }
 
 export const DEFAULT_THREAD_EXCEL_UI_STATE: ThreadExcelUiState = {
-  activeTab: "window",
+  activeTab: "sheet",
+  addinSubTab: "telemetry",
+  addinUsed: false,
+  selectedBook: null,
+  screenView: "window",
   selectedProfileId: "excel",
   showAllMacWindows: false,
   workbookSessionId: null,
@@ -25,6 +38,10 @@ export const DEFAULT_THREAD_EXCEL_UI_STATE: ThreadExcelUiState = {
 interface ExcelSessionStoreState {
   readonly byThreadKey: Readonly<Record<string, ThreadExcelUiState>>;
   setActiveTab: (ref: ScopedThreadRef, tab: ExcelPanelTab) => void;
+  setAddinSubTab: (ref: ScopedThreadRef, subTab: ExcelAddinSubTab) => void;
+  markAddinUsed: (ref: ScopedThreadRef) => void;
+  setSelectedBook: (ref: ScopedThreadRef, book: string | null) => void;
+  setScreenView: (ref: ScopedThreadRef, view: ExcelScreenViewMode) => void;
   setSelectedProfileId: (ref: ScopedThreadRef, profileId: string) => void;
   setShowAllMacWindows: (ref: ScopedThreadRef, showAll: boolean) => void;
   setWorkbookSessionId: (ref: ScopedThreadRef, sessionId: string | null) => void;
@@ -48,7 +65,29 @@ export const useExcelSessionStore = create<ExcelSessionStoreState>()((set) => ({
   byThreadKey: {},
   setActiveTab: (ref, activeTab) =>
     set((state) => ({
-      byThreadKey: updateThreadUi(state.byThreadKey, ref, { activeTab }),
+      byThreadKey: updateThreadUi(state.byThreadKey, ref, {
+        activeTab,
+        ...(activeTab === "addin" ? { addinUsed: true } : {}),
+      }),
+    })),
+  setAddinSubTab: (ref, addinSubTab) =>
+    set((state) => ({
+      byThreadKey: updateThreadUi(state.byThreadKey, ref, {
+        addinSubTab,
+        addinUsed: true,
+      }),
+    })),
+  markAddinUsed: (ref) =>
+    set((state) => ({
+      byThreadKey: updateThreadUi(state.byThreadKey, ref, { addinUsed: true }),
+    })),
+  setSelectedBook: (ref, selectedBook) =>
+    set((state) => ({
+      byThreadKey: updateThreadUi(state.byThreadKey, ref, { selectedBook }),
+    })),
+  setScreenView: (ref, screenView) =>
+    set((state) => ({
+      byThreadKey: updateThreadUi(state.byThreadKey, ref, { screenView }),
     })),
   setSelectedProfileId: (ref, selectedProfileId) =>
     set((state) => ({

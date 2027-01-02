@@ -4,11 +4,6 @@ import {
   EXCEL_PROBE_DEFAULT_PORT,
   EXCEL_PROBE_PATH,
   EXCEL_PROBE_SCRIPT_PATH,
-  type BenchmarkComparison,
-  type BenchmarkListing,
-  type BenchmarkReport,
-  type BenchmarkStepComparison,
-  type BenchmarkVerdict,
   type DebugKey,
   type DebugModifier,
   type DebugSession,
@@ -29,15 +24,11 @@ export const MAC_SCREEN_RECORDING_URL =
 export const MAC_ACCESSIBILITY_URL =
   "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
 
-export type ExcelPanelTab =
-  | "window"
-  | "inspector"
-  | "split"
-  | "workbook"
-  | "console"
-  | "telemetry"
-  | "performance"
-  | "setup";
+export type ExcelPanelTab = "sheet" | "changes" | "issues" | "screen" | "addin";
+
+export type ExcelAddinSubTab = "telemetry" | "performance" | "console" | "workbook" | "setup";
+
+export type ExcelScreenViewMode = "window" | "inspector" | "split";
 
 export type ExcelZoomMode = "fit" | "width" | "100" | "150" | "200" | "300";
 
@@ -281,69 +272,6 @@ export function formatDeltaPercent(delta: number | null | undefined): string {
   if (rounded > 0) return `+${rounded.toFixed(1)}%`;
   if (rounded < 0) return `${rounded.toFixed(1)}%`;
   return "0.0%";
-}
-
-function percentDelta(current: number, baseline: number): number {
-  if (!Number.isFinite(baseline) || baseline <= 0) {
-    return current > 0 ? 100 : 0;
-  }
-  return Number((((current - baseline) / baseline) * 100).toFixed(1));
-}
-
-function classifyDeltaVerdict(deltaP50: number, deltaP95: number): BenchmarkVerdict {
-  if (deltaP50 >= 10 || deltaP95 >= 10) return "regression";
-  if (deltaP50 <= -10 || deltaP95 <= -10) return "improvement";
-  return "unchanged";
-}
-
-export function computeBenchmarkBaselineComparison(
-  current: BenchmarkReport,
-  baseline: BenchmarkReport | BenchmarkListing,
-): BenchmarkComparison {
-  const baselineSteps = new Map<string, { p50: number; p95: number; p99: number }>();
-  for (const step of baseline.steps) {
-    if ("duration" in step) {
-      baselineSteps.set(step.label, {
-        p50: step.duration.p50,
-        p95: step.duration.p95,
-        p99: step.duration.p99,
-      });
-    } else {
-      baselineSteps.set(step.label, {
-        p50: step.p50,
-        p95: step.p95,
-        p99: step.p99,
-      });
-    }
-  }
-
-  const steps: BenchmarkStepComparison[] = [];
-  for (const step of current.steps) {
-    const base = baselineSteps.get(step.label);
-    if (!base) continue;
-    const deltaP50Percent = percentDelta(step.duration.p50, base.p50);
-    const deltaP95Percent = percentDelta(step.duration.p95, base.p95);
-    const deltaP99Percent = percentDelta(step.duration.p99, base.p99);
-    steps.push({
-      label: step.label,
-      baselineP50: base.p50,
-      currentP50: step.duration.p50,
-      baselineP95: base.p95,
-      currentP95: step.duration.p95,
-      baselineP99: base.p99,
-      currentP99: step.duration.p99,
-      deltaP50Percent,
-      deltaP95Percent,
-      deltaP99Percent,
-      verdict: classifyDeltaVerdict(deltaP50Percent, deltaP95Percent),
-    });
-  }
-
-  return {
-    baselineId: baseline.id,
-    baselineName: baseline.name,
-    steps,
-  };
 }
 
 export type ProbeEventCategory = "all" | "office" | "network" | "measures" | "console" | "jank";

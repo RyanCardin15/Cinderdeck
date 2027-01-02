@@ -9,6 +9,8 @@ import { create } from "zustand";
 import { persist } from "zustand/middleware";
 
 import { useClosedViewStore } from "./closedViewStore";
+import { useExcelSessionStore } from "./components/excel/excelSessionStore";
+import { useExcelStudioStore } from "./components/excel/useExcelStudioStore";
 import { createTabMergedStorage } from "./lib/storage";
 import type { LinkedThreadTarget } from "@t3tools/client-runtime/linked-thread";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
@@ -173,6 +175,7 @@ export interface ThreadRightPanelState {
   activeSurfaceId: string | null;
   surfaces: RightPanelSurface[];
   dismissedDeviceSurfaceIds?: string[];
+  dismissedExcel?: true;
   maximized?: true;
   proactiveDiffTurnId?: RunId;
   proactiveSubagentsKey?: string;
@@ -550,6 +553,7 @@ const updateThreadStateMap = (
     next.activeSurfaceId === null &&
     next.surfaces.length === 0 &&
     !next.dismissedDeviceSurfaceIds?.length &&
+    !next.dismissedExcel &&
     next.proactiveDiffTurnId === undefined &&
     next.proactiveSubagentsKey === undefined &&
     next.proactivePullRequestsKey === undefined
@@ -705,15 +709,23 @@ const userActionOnThread = (
       (surface) =>
         surface.kind === "device" && !next.surfaces.some((entry) => entry.id === surface.id),
     );
-    if (removedDevices.length === 0) return next;
+    const removedExcel =
+      current.surfaces.some((surface) => surface.kind === "excel") &&
+      !next.surfaces.some((entry) => entry.kind === "excel");
+    if (removedDevices.length === 0 && !removedExcel) return next;
     return {
       ...next,
-      dismissedDeviceSurfaceIds: [
-        ...new Set([
-          ...(next.dismissedDeviceSurfaceIds ?? []),
-          ...removedDevices.map((surface) => surface.id),
-        ]),
-      ],
+      ...(removedDevices.length > 0
+        ? {
+            dismissedDeviceSurfaceIds: [
+              ...new Set([
+                ...(next.dismissedDeviceSurfaceIds ?? []),
+                ...removedDevices.map((surface) => surface.id),
+              ]),
+            ],
+          }
+        : {}),
+      ...(removedExcel ? { dismissedExcel: true as const } : {}),
     };
   });
   const nextThread = updated.byThreadKey[threadKey] ?? EMPTY_THREAD_STATE;
@@ -1038,6 +1050,9 @@ export function migratePersistedRightPanelState(persistedState: unknown): {
                           ),
                       }
                     : {}),
+                  ...(validThreadState?.dismissedExcel === true
+                    ? { dismissedExcel: true as const }
+                    : {}),
                   ...(validThreadState?.maximized === true ? { maximized: true as const } : {}),
                 },
               ];
@@ -1194,6 +1209,10 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
               const existing = current.surfaces.find((surface) => surface.kind === "preview");
               return upsertSurface(current, existing ?? browserSurface(null));
             }
+            if (kind === "excel" && current.dismissedExcel) {
+              const { dismissedExcel: _cleared, ...rest } = current;
+              return upsertSurface(rest, singletonSurface(kind));
+            }
             return upsertSurface(current, singletonSurface(kind));
           }),
         ),
@@ -1221,9 +1240,19 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
         ),
       openExcel: (ref, automatic = false) =>
         set((state) =>
-          (automatic ? automaticUpdate : userAction)(state, scopedThreadKey(ref), (current) =>
-            upsertSurface(current, singletonSurface("excel")),
-          ),
+          (automatic ? automaticUpdate : userAction)(state, scopedThreadKey(ref), (current) => {
+            if (automatic && current.dismissedExcel) return current;
+            const activate =
+              !automatic ||
+              !current.isOpen ||
+              current.surfaces.find((entry) => entry.id === current.activeSurfaceId)?.kind !==
+                "thread";
+            if (!automatic && current.dismissedExcel) {
+              const { dismissedExcel: _cleared, ...rest } = current;
+              return upsertSurface(rest, singletonSurface("excel"), activate);
+            }
+            return upsertSurface(current, singletonSurface("excel"), activate);
+          }),
         ),
       openThread: (ref, threadId) =>
         set((state) =>
@@ -1813,6 +1842,8 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
       removeThread: (ref) => {
         const threadKey = scopedThreadKey(ref);
         rightPanelStorage.claim(threadKey);
+        useExcelSessionStore.getState().resetThread(ref);
+        useExcelStudioStore.getState().removeThread(ref);
         set((state) => {
           if (
             !(threadKey in state.byThreadKey) &&

@@ -18,8 +18,16 @@ import {
 import { type FormEvent, useEffect, useEffectEvent, useState } from "react";
 
 import { Button } from "~/components/ui/button";
+import { Input } from "~/components/ui/input";
+import {
+  Select,
+  SelectItem,
+  SelectPopup,
+  SelectTrigger,
+  SelectValue,
+} from "~/components/ui/select";
 import type { ComposerThreadTarget } from "~/composerDraftStore";
-import { excelEnvironment } from "~/state/excel";
+import { excelEnvironment, useExcelCanOperate } from "~/state/excel";
 import { useAtomCommand } from "~/state/use-atom-command";
 
 import { ExcelRangeGrid } from "./ExcelRangeGrid";
@@ -55,6 +63,7 @@ export function ExcelWorkbookPanel({
   const m = useMessages();
   const workbook = useAtomCommand(excelEnvironment.workbook, { reportFailure: false });
   const probe = useAtomCommand(excelEnvironment.probe, { reportFailure: false });
+  const canOperate = useExcelCanOperate(threadRef.environmentId);
   const studio = useExcelStudioStore((state) => selectExcelStudioThread(state, threadRef));
 
   const [loading, setLoading] = useState(false);
@@ -72,39 +81,54 @@ export function ExcelWorkbookPanel({
   const clients = studio.workbookClients;
   const selectedClientId = studio.selectedClientId;
 
+  function syncInputsForSnapshot(
+    nextSnapshot: NonNullable<typeof snapshot>,
+    prevWorkbookName: string | undefined,
+  ) {
+    const workbookChanged =
+      prevWorkbookName !== undefined && prevWorkbookName !== nextSnapshot.workbookName;
+    const sheetStillValid =
+      Boolean(sheetInput) && nextSnapshot.sheets.some((sheet) => sheet.name === sheetInput);
+    if (workbookChanged || !sheetStillValid) {
+      setSheetInput(nextSnapshot.activeSheet);
+    }
+    if (workbookChanged || !addressInput) {
+      setAddressInput(nextSnapshot.selection?.address ?? "");
+    }
+  }
+
   async function loadSnapshot(clientIdOverride?: string | null) {
     setLoading(true);
     setError("");
-    try {
-      const clientId =
-        (clientIdOverride === undefined ? selectedClientId : clientIdOverride) ?? undefined;
-      const result = await workbook({
-        environmentId: threadRef.environmentId,
-        input: {
-          action: "snapshot",
-          ...(clientId ? { clientId } : {}),
-          previewRows: 25,
-          previewColumns: 12,
-          threadId: threadRef.threadId,
-        },
-      });
-      if (result._tag === "Failure") throw squashAtomCommandFailure(result);
-      const store = useExcelStudioStore.getState();
-      store.setWorkbookClients(threadRef, result.value.clients);
-      if (!result.value.ok || !result.value.snapshot) {
-        setError(
-          result.value.error?.message ??
-            gt`No Excel add-in probe client is connected yet. Connect the probe or reload your taskpane.`,
-        );
-        return;
-      }
-      store.setWorkbookSnapshot(threadRef, result.value.snapshot, result.value.clients);
-      if (!sheetInput) setSheetInput(result.value.snapshot.activeSheet);
-    } catch (cause) {
-      setError(failureText(cause, m));
-    } finally {
-      setLoading(false);
+    const clientId =
+      (clientIdOverride === undefined ? selectedClientId : clientIdOverride) ?? undefined;
+    const prevWorkbookName = snapshot?.workbookName;
+    const result = await workbook({
+      environmentId: threadRef.environmentId,
+      input: {
+        action: "snapshot",
+        ...(clientId ? { clientId } : {}),
+        previewRows: 25,
+        previewColumns: 12,
+        threadId: threadRef.threadId,
+      },
+    });
+    setLoading(false);
+    if (result._tag === "Failure") {
+      setError(failureText(squashAtomCommandFailure(result), m));
+      return;
     }
+    const store = useExcelStudioStore.getState();
+    store.setWorkbookClients(threadRef, result.value.clients);
+    if (!result.value.ok || !result.value.snapshot) {
+      setError(
+        result.value.error?.message ??
+          gt`No Excel add-in probe client is connected yet. Connect the probe or reload your taskpane.`,
+      );
+      return;
+    }
+    store.setWorkbookSnapshot(threadRef, result.value.snapshot, result.value.clients);
+    syncInputsForSnapshot(result.value.snapshot, prevWorkbookName);
   }
 
   const fetchInitialSnapshot = useEffectEvent((clientId: string | null, signal: AbortSignal) =>
@@ -140,19 +164,19 @@ export function ExcelWorkbookPanel({
       const store = useExcelStudioStore.getState();
       store.setWorkbookClients(threadRef, result.value.clients);
       if (!result.value.ok || !result.value.snapshot) {
-        setError(
-          result.value.error?.message ??
-            gt`No Excel add-in probe client is connected yet. Connect the probe or reload your taskpane.`,
-        );
+        if (result.value.clients.length > 0 && result.value.error?.message) {
+          setError(result.value.error.message);
+        }
         return;
       }
       store.setWorkbookSnapshot(threadRef, result.value.snapshot, result.value.clients);
       setSheetInput((prev) => prev || result.value.snapshot!.activeSheet);
+      setAddressInput((prev) => prev || result.value.snapshot!.selection?.address || "");
     });
     return () => {
       controller.abort();
     };
-  }, [visible, snapshot, selectedClientId, threadRef, gt]);
+  }, [visible, snapshot, selectedClientId, threadRef]);
 
   async function readRange(opts: {
     readonly address?: string | undefined;
@@ -162,39 +186,37 @@ export function ExcelWorkbookPanel({
     setRangeLoading(true);
     setError("");
     setNotice("");
-    try {
-      const result = await workbook({
-        environmentId: threadRef.environmentId,
-        input: {
-          action: "readRange",
-          ...(selectedClientId ? { clientId: selectedClientId } : {}),
-          ...(opts.address ? { address: opts.address } : {}),
-          ...(opts.name ? { name: opts.name } : {}),
-          ...(opts.sheetName ? { sheetName: opts.sheetName } : {}),
-          include: ["values", "formulas", "text", "valueTypes"],
-          previewRows: 40,
-          previewColumns: 16,
-          threadId: threadRef.threadId,
-        },
-      });
-      if (result._tag === "Failure") throw squashAtomCommandFailure(result);
-      if (!result.value.ok || !result.value.range) {
-        setError(result.value.error?.message ?? gt`Couldn't read that range.`);
-        return;
-      }
-      const store = useExcelStudioStore.getState();
-      store.setRangeResult(threadRef, result.value.range);
-      store.setRangeQuery(
-        threadRef,
-        opts.address ?? opts.name ?? result.value.range.address,
-        opts.sheetName ?? result.value.range.sheetName ?? "",
-      );
-      setAddressInput(opts.address ?? opts.name ?? result.value.range.address);
-    } catch (cause) {
-      setError(failureText(cause, m));
-    } finally {
-      setRangeLoading(false);
+    const result = await workbook({
+      environmentId: threadRef.environmentId,
+      input: {
+        action: "readRange",
+        ...(selectedClientId ? { clientId: selectedClientId } : {}),
+        ...(opts.address ? { address: opts.address } : {}),
+        ...(opts.name ? { name: opts.name } : {}),
+        ...(opts.sheetName ? { sheetName: opts.sheetName } : {}),
+        include: ["values", "formulas", "text", "valueTypes"],
+        previewRows: 40,
+        previewColumns: 16,
+        threadId: threadRef.threadId,
+      },
+    });
+    setRangeLoading(false);
+    if (result._tag === "Failure") {
+      setError(failureText(squashAtomCommandFailure(result), m));
+      return;
     }
+    if (!result.value.ok || !result.value.range) {
+      setError(result.value.error?.message ?? gt`Couldn't read that range.`);
+      return;
+    }
+    const store = useExcelStudioStore.getState();
+    store.setRangeResult(threadRef, result.value.range);
+    store.setRangeQuery(
+      threadRef,
+      opts.address ?? opts.name ?? result.value.range.address,
+      opts.sheetName ?? result.value.range.sheetName ?? "",
+    );
+    setAddressInput(opts.address ?? opts.name ?? result.value.range.address);
   }
 
   async function inspectDom() {
@@ -204,27 +226,27 @@ export function ExcelWorkbookPanel({
     }
     setDomOpen(true);
     setError("");
-    try {
-      const result = await workbook({
-        environmentId: threadRef.environmentId,
-        input: {
-          action: "domSummary",
-          ...(selectedClientId ? { clientId: selectedClientId } : {}),
-          threadId: threadRef.threadId,
-        },
-      });
-      if (result._tag === "Failure") throw squashAtomCommandFailure(result);
-      if (result.value.ok && result.value.dom) {
-        setDomData(result.value.dom);
-      } else {
-        setError(result.value.error?.message ?? gt`Couldn't read taskpane DOM summary.`);
-      }
-    } catch (cause) {
-      setError(failureText(cause, m));
+    const result = await workbook({
+      environmentId: threadRef.environmentId,
+      input: {
+        action: "domSummary",
+        ...(selectedClientId ? { clientId: selectedClientId } : {}),
+        threadId: threadRef.threadId,
+      },
+    });
+    if (result._tag === "Failure") {
+      setError(failureText(squashAtomCommandFailure(result), m));
+      return;
+    }
+    if (result.value.ok && result.value.dom) {
+      setDomData(result.value.dom);
+    } else {
+      setError(result.value.error?.message ?? gt`Couldn't read taskpane DOM summary.`);
     }
   }
 
   async function reloadTaskpane() {
+    if (!canOperate) return;
     setError("");
     setNotice("");
     const result = await workbook({
@@ -246,25 +268,25 @@ export function ExcelWorkbookPanel({
   }
 
   async function connectProbeQuick() {
+    if (!canOperate) return;
     setLoading(true);
     setError("");
-    try {
-      const result = await probe({
-        environmentId: threadRef.environmentId,
-        input: { action: "arm", waitForClientMs: 5000, threadId: threadRef.threadId },
-      });
-      if (result._tag === "Failure") throw squashAtomCommandFailure(result);
-      useExcelStudioStore.getState().setProbeStatus(threadRef, result.value.status);
-      if (result.value.status.clients.some((c) => c.connected)) {
-        await loadSnapshot();
-      } else {
-        setNotice(gt`Probe armed, waiting for the Excel taskpane to report in.`);
-      }
-    } catch (cause) {
-      setError(failureText(cause, m));
-    } finally {
+    const result = await probe({
+      environmentId: threadRef.environmentId,
+      input: { action: "arm", waitForClientMs: 5000, threadId: threadRef.threadId },
+    });
+    if (result._tag === "Failure") {
       setLoading(false);
+      setError(failureText(squashAtomCommandFailure(result), m));
+      return;
     }
+    useExcelStudioStore.getState().setProbeStatus(threadRef, result.value.status);
+    if (result.value.status.clients.some((c) => c.connected)) {
+      await loadSnapshot();
+      return;
+    }
+    setLoading(false);
+    setNotice(gt`Probe armed, waiting for the Excel taskpane to report in.`);
   }
 
   function handleRangeSubmit(event: FormEvent) {
@@ -288,7 +310,7 @@ export function ExcelWorkbookPanel({
     <div className={styles.studioPane} role="tabpanel" aria-label={gt`Workbook explorer`}>
       <div className={styles.workbookHeader}>
         <div className={styles.workbookTitle}>
-          <strong>
+          <strong dir="auto">
             <FileSpreadsheetIcon
               size={13}
               aria-hidden
@@ -325,23 +347,36 @@ export function ExcelWorkbookPanel({
           </div>
         </div>
         {clients.length > 1 ? (
-          <select
-            className={styles.rangeSelect}
-            aria-label={gt`Add-in client`}
-            value={selectedClientId ?? ""}
-            onChange={(event) => {
-              const next = event.target.value || null;
-              useExcelStudioStore.getState().setSelectedClientId(threadRef, next);
-              void loadSnapshot(next);
-            }}
-          >
-            <option value="">{gt`Auto client`}</option>
-            {clients.map((client) => (
-              <option key={client.id} value={client.id}>
-                {client.title || client.page}
-              </option>
-            ))}
-          </select>
+          <div className="min-w-32">
+            <Select
+              value={selectedClientId ?? ""}
+              onValueChange={(value) => {
+                const next = value || null;
+                setDomData(null);
+                setDomOpen(false);
+                useExcelStudioStore.getState().setSelectedClientId(threadRef, next);
+                void loadSnapshot(next);
+              }}
+            >
+              <SelectTrigger size="xs" aria-label={gt`Add-in client`}>
+                <SelectValue>
+                  {selectedClientId
+                    ? clients.find((c) => c.id === selectedClientId)?.title ||
+                      clients.find((c) => c.id === selectedClientId)?.page ||
+                      gt`Auto client`
+                    : gt`Auto client`}
+                </SelectValue>
+              </SelectTrigger>
+              <SelectPopup>
+                <SelectItem value="">{gt`Auto client`}</SelectItem>
+                {clients.map((client) => (
+                  <SelectItem key={client.id} value={client.id}>
+                    {client.title || client.page}
+                  </SelectItem>
+                ))}
+              </SelectPopup>
+            </Select>
+          </div>
         ) : null}
         <Button size="xs" variant="outline" disabled={loading} onClick={() => void loadSnapshot()}>
           <RefreshCwIcon /> {loading ? <T>Loading...</T> : <T>Refresh</T>}
@@ -357,6 +392,7 @@ export function ExcelWorkbookPanel({
         <Button
           size="xs"
           variant="ghost"
+          disabled={!canOperate}
           aria-label={gt`Reload taskpane`}
           onClick={() => void reloadTaskpane()}
         >
@@ -365,7 +401,37 @@ export function ExcelWorkbookPanel({
       </div>
 
       {snapshot?.sheets.length ? (
-        <div className={styles.sheetTabs} role="tablist" aria-label={gt`Workbook sheets`}>
+        <div
+          className={styles.sheetTabs}
+          role="tablist"
+          aria-label={gt`Workbook sheets`}
+          onKeyDown={(event) => {
+            if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+            const buttons = event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+            const current = Array.from(buttons).findIndex((btn) => btn === event.target);
+            if (current < 0) return;
+            const next =
+              event.key === "ArrowRight"
+                ? (current + 1) % snapshot.sheets.length
+                : event.key === "ArrowLeft"
+                  ? (current + snapshot.sheets.length - 1) % snapshot.sheets.length
+                  : event.key === "Home"
+                    ? 0
+                    : event.key === "End"
+                      ? snapshot.sheets.length - 1
+                      : -1;
+            if (next < 0) return;
+            event.preventDefault();
+            const targetSheet = snapshot.sheets[next];
+            if (targetSheet) {
+              setSheetInput(targetSheet.name);
+              const targetAddr = targetSheet.usedRangeAddress || "A1:J30";
+              setAddressInput(targetAddr);
+              void readRange({ address: targetAddr, sheetName: targetSheet.name });
+            }
+            buttons[next]?.focus();
+          }}
+        >
           {snapshot.sheets.map((sheet) => {
             const isActive = sheet.name === (sheetInput || snapshot.activeSheet);
             return (
@@ -374,8 +440,10 @@ export function ExcelWorkbookPanel({
                 type="button"
                 role="tab"
                 aria-selected={isActive}
+                tabIndex={isActive ? 0 : -1}
                 data-active={isActive}
                 className={styles.sheetTab}
+                dir="auto"
                 onClick={() => {
                   setSheetInput(sheet.name);
                   const targetAddr = sheet.usedRangeAddress || "A1:J30";
@@ -402,7 +470,11 @@ export function ExcelWorkbookPanel({
             {error}
           </p>
         ) : null}
-        {notice ? <p className={styles.notice}>{notice}</p> : null}
+        {notice ? (
+          <p role="status" aria-live="polite" className={styles.notice}>
+            {notice}
+          </p>
+        ) : null}
 
         {!snapshot ? (
           <div className={styles.emptyCard}>
@@ -417,7 +489,11 @@ export function ExcelWorkbookPanel({
               </T>
             </p>
             <div className={styles.inlineActions}>
-              <Button size="sm" disabled={loading} onClick={() => void connectProbeQuick()}>
+              <Button
+                size="sm"
+                disabled={loading || !canOperate}
+                onClick={() => void connectProbeQuick()}
+              >
                 <T>Connect probe</T>
               </Button>
               <Button size="sm" variant="outline" onClick={onOpenDoctor}>
@@ -442,7 +518,7 @@ export function ExcelWorkbookPanel({
                       : null}
                   </span>
                 </h3>
-                <p className={styles.notice}>
+                <p className={styles.notice} dir="ltr">
                   <strong>{domData.title}</strong> · {domData.url}
                 </p>
                 <div className={styles.entityList}>
@@ -461,32 +537,49 @@ export function ExcelWorkbookPanel({
                       </span>
                     </div>
                   ))}
+                  {domData.elements.length > 15 ? (
+                    <p className={styles.notice}>
+                      <T>
+                        Showing first 15 of <Var>{domData.elements.length}</Var> captured elements.
+                      </T>
+                    </p>
+                  ) : null}
                 </div>
               </div>
             ) : null}
 
             <form className={styles.rangeBar} onSubmit={handleRangeSubmit}>
               {snapshot.sheets.length > 0 ? (
-                <select
-                  className={styles.rangeSelect}
-                  aria-label={gt`Target sheet`}
-                  value={sheetInput}
-                  onChange={(event) => setSheetInput(event.target.value)}
-                >
-                  {snapshot.sheets.map((sheet) => (
-                    <option key={sheet.id ?? sheet.name} value={sheet.name}>
-                      {sheet.name}
-                    </option>
-                  ))}
-                </select>
+                <div className="min-w-28">
+                  <Select
+                    value={sheetInput || snapshot.activeSheet}
+                    onValueChange={(value) => {
+                      if (value) setSheetInput(value);
+                    }}
+                  >
+                    <SelectTrigger size="compact" aria-label={gt`Target sheet`}>
+                      <SelectValue>{sheetInput || snapshot.activeSheet}</SelectValue>
+                    </SelectTrigger>
+                    <SelectPopup>
+                      {snapshot.sheets.map((sheet) => (
+                        <SelectItem key={sheet.id ?? sheet.name} value={sheet.name}>
+                          {sheet.name}
+                        </SelectItem>
+                      ))}
+                    </SelectPopup>
+                  </Select>
+                </div>
               ) : null}
-              <input
-                className={styles.rangeInput}
-                aria-label={gt`Range address or named item`}
-                placeholder={gt`A1:H25 or NamedRange`}
-                value={addressInput}
-                onChange={(event) => setAddressInput(event.target.value)}
-              />
+              <div className="min-w-32 flex-1">
+                <Input
+                  size="compact"
+                  dir="ltr"
+                  aria-label={gt`Range address or named item`}
+                  placeholder={gt`A1:H25 or NamedRange`}
+                  value={addressInput}
+                  onChange={(event) => setAddressInput(event.target.value)}
+                />
+              </div>
               <Button size="xs" type="submit" disabled={rangeLoading || !addressInput.trim()}>
                 <SearchIcon /> {rangeLoading ? <T>Reading...</T> : <T>Read</T>}
               </Button>
@@ -527,18 +620,18 @@ export function ExcelWorkbookPanel({
             )}
 
             <section className={styles.card}>
-              <button
-                type="button"
-                className={styles.jsonToggle}
-                aria-expanded={tablesOpen}
-                onClick={() => setTablesOpen((v) => !v)}
-              >
-                {tablesOpen ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
-                <h3 className={styles.sectionHeader}>
+              <h3 className={styles.sectionHeader}>
+                <button
+                  type="button"
+                  className={styles.jsonToggle}
+                  aria-expanded={tablesOpen}
+                  onClick={() => setTablesOpen((v) => !v)}
+                >
+                  {tablesOpen ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
                   <TableIcon size={12} aria-hidden /> <T>Tables</T>
                   <span className={styles.countPill}>{snapshot.tables.length}</span>
-                </h3>
-              </button>
+                </button>
+              </h3>
               {tablesOpen ? (
                 snapshot.tables.length ? (
                   <div className={styles.entityList}>
@@ -582,18 +675,18 @@ export function ExcelWorkbookPanel({
             </section>
 
             <section className={styles.card}>
-              <button
-                type="button"
-                className={styles.jsonToggle}
-                aria-expanded={namesOpen}
-                onClick={() => setNamesOpen((v) => !v)}
-              >
-                {namesOpen ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
-                <h3 className={styles.sectionHeader}>
+              <h3 className={styles.sectionHeader}>
+                <button
+                  type="button"
+                  className={styles.jsonToggle}
+                  aria-expanded={namesOpen}
+                  onClick={() => setNamesOpen((v) => !v)}
+                >
+                  {namesOpen ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
                   <TagIcon size={12} aria-hidden /> <T>Named Ranges</T>
                   <span className={styles.countPill}>{snapshot.namedItems.length}</span>
-                </h3>
-              </button>
+                </button>
+              </h3>
               {namesOpen ? (
                 snapshot.namedItems.length ? (
                   <div className={styles.entityList}>

@@ -32,22 +32,23 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
   type RefObject,
-  type WheelEvent as ReactWheelEvent,
   useEffect,
   useEffectEvent,
+  useId,
   useRef,
   useState,
 } from "react";
-import { createPortal } from "react-dom";
 
 import { Alert, AlertDescription, AlertTitle } from "~/components/ui/alert";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
+import { Dialog, DialogPopup, DialogTitle } from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
 import { Switch } from "~/components/ui/switch";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
+import { isHTMLElementOfAnyWindow, useOwnerWindow } from "~/lib/ownerWindow";
 import { cn } from "~/lib/utils";
-import { excelEnvironment } from "~/state/excel";
+import { excelEnvironment, useExcelCanOperate } from "~/state/excel";
 import { useAtomCommand } from "~/state/use-atom-command";
 
 import {
@@ -159,6 +160,43 @@ export function isSessionMissing(failure: unknown): boolean {
   return lower.includes("session_missing") || lower.includes("debug session is closed");
 }
 
+function settlePromise<T>(
+  promise: Promise<T>,
+): Promise<
+  { readonly ok: true; readonly value: T } | { readonly ok: false; readonly cause: unknown }
+> {
+  return promise.then(
+    (value) => ({ ok: true as const, value }),
+    (cause: unknown) => ({ ok: false as const, cause }),
+  );
+}
+
+function trySetPointerCapture(element: Element | null, pointerId: number): void {
+  if (!element || typeof element.setPointerCapture !== "function") return;
+  try {
+    element.setPointerCapture(pointerId);
+  } catch {
+    // Synthetic test events may omit a registered pointerId.
+  }
+}
+
+function tryReleasePointerCapture(element: Element | null, pointerId: number): void {
+  if (
+    !element ||
+    typeof element.hasPointerCapture !== "function" ||
+    typeof element.releasePointerCapture !== "function"
+  ) {
+    return;
+  }
+  try {
+    if (element.hasPointerCapture(pointerId)) {
+      element.releasePointerCapture(pointerId);
+    }
+  } catch {
+    // Ignore if capture was already released.
+  }
+}
+
 export function isReleaseControlShortcut(event: {
   readonly key: string;
   readonly metaKey: boolean;
@@ -166,9 +204,8 @@ export function isReleaseControlShortcut(event: {
   readonly altKey: boolean;
   readonly ctrlKey: boolean;
 }): boolean {
-  return (
-    event.key === "Escape" && event.metaKey && event.shiftKey && !event.altKey && !event.ctrlKey
-  );
+  if (event.key !== "Escape" || !event.shiftKey || event.altKey) return false;
+  return (event.metaKey && !event.ctrlKey) || (event.ctrlKey && !event.metaKey);
 }
 
 /**
@@ -224,6 +261,7 @@ export interface ExcelWindowViewportProps {
   readonly zoomMode: ExcelZoomMode;
   readonly onZoomModeChange: (zoomMode: ExcelZoomMode) => void;
   readonly onDetach: (sessionId: string) => void;
+  readonly onReconnect?: () => void;
   readonly compact?: boolean;
   readonly quickActions?: ReactNode | undefined;
   readonly latestImageRef?: RefObject<string | null> | undefined;
@@ -238,11 +276,15 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
     zoomMode,
     onZoomModeChange,
     onDetach,
+    onReconnect,
     quickActions,
     latestImageRef,
   } = props;
   const gt = useGT();
   const resolve = useMessages();
+  const view = useOwnerWindow();
+  const controlHintId = useId();
+  const canOperate = useExcelCanOperate(threadRef.environmentId);
   const readSession = useAtomCommand(excelEnvironment.read, { reportFailure: false });
   const sendCommand = useAtomCommand(excelEnvironment.command, { reportFailure: false });
 
@@ -258,6 +300,7 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
   const [events, setEvents] = useState<ReadonlyArray<DebugEvent>>([]);
   const [controlArmed, setControlArmed] = useState(false);
   const [controlError, setControlError] = useState<string | null>(null);
+  const [transientPollError, setTransientPollError] = useState<string | null>(null);
   const [textInput, setTextInput] = useState("");
   const [sendingText, setSendingText] = useState(false);
   const [auditOpen, setAuditOpen] = useState(false);
@@ -268,6 +311,7 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
   const imgRef = useRef<HTMLImageElement | null>(null);
   const dragOriginRef = useRef<DragOrigin | null>(null);
   const panRef = useRef<{
+    readonly pointerId: number;
     readonly startX: number;
     readonly startY: number;
     readonly scrollLeft: number;
@@ -305,7 +349,7 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
   }
 
   const isConnected = sessionState === "connected";
-  const canControl = visible && isConnected && !capturePaused;
+  const canControl = canOperate && visible && isConnected && !capturePaused;
   const [prevCanControl, setPrevCanControl] = useState(canControl);
   if (canControl !== prevCanControl) {
     setPrevCanControl(canControl);
@@ -347,7 +391,7 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
     }
   }, [effectiveArmed, visible, capturePaused]);
 
-  // Global capture-phase Cmd+Shift+Esc shortcut to release Control without forwarding Escape.
+  // Global capture-phase Cmd/Ctrl+Shift+Esc shortcut to release Control without forwarding Escape.
   const handleGlobalKeyDown = useEffectEvent((event: KeyboardEvent) => {
     if (effectiveArmed && isReleaseControlShortcut(event)) {
       event.preventDefault();
@@ -360,19 +404,19 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
     }
   });
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers global capture-phase keyboard listener for Cmd+Shift+Esc control release and Escape popout dismissal
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers global capture-phase keyboard listener on the owner window for control release and popout dismissal
   useEffect(() => {
     if (!effectiveArmed && !popoutOpen) return;
-    window.addEventListener("keydown", handleGlobalKeyDown, true);
-    return () => window.removeEventListener("keydown", handleGlobalKeyDown, true);
-  }, [effectiveArmed, popoutOpen]);
+    view.addEventListener("keydown", handleGlobalKeyDown, true);
+    return () => view.removeEventListener("keydown", handleGlobalKeyDown, true);
+  }, [effectiveArmed, popoutOpen, view]);
 
   // Space-to-pan only when NOT controlling Excel, so Space types normally when Control is armed.
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- listens for Space key / window blur to enable drag-to-pan while zoomed out of control mode
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- listens on owner window for Space key / window blur to enable drag-to-pan while zoomed out of control mode
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (!effectiveArmed && event.code === "Space" && zoomed) {
-        const tag = (event.target as HTMLElement | null)?.tagName;
+        const tag = isHTMLElementOfAnyWindow(event.target) ? event.target.tagName : undefined;
         if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") {
           spaceHeldRef.current = true;
         }
@@ -388,35 +432,15 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
       panRef.current = null;
       setPanning(false);
     };
-    window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("keyup", onKeyUp);
-    window.addEventListener("blur", onBlur);
+    view.addEventListener("keydown", onKeyDown);
+    view.addEventListener("keyup", onKeyUp);
+    view.addEventListener("blur", onBlur);
     return () => {
-      window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("keyup", onKeyUp);
-      window.removeEventListener("blur", onBlur);
+      view.removeEventListener("keydown", onKeyDown);
+      view.removeEventListener("keyup", onKeyUp);
+      view.removeEventListener("blur", onBlur);
     };
-  }, [zoomed, effectiveArmed]);
-
-  // Non-passive Cmd/Ctrl+wheel zoom listener on the canvas container.
-  const handleNativeZoomWheel = useEffectEvent((event: WheelEvent) => {
-    if (!imageSrc || capturePaused) return;
-    if (event.metaKey || event.ctrlKey) {
-      event.preventDefault();
-      event.stopPropagation();
-      if (event.deltaY !== 0) {
-        onZoomModeChange(stepZoomMode(zoomMode, event.deltaY < 0 ? 1 : -1));
-      }
-    }
-  });
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- attaches a non-passive wheel listener on the viewport DOM node for Cmd/Ctrl+wheel zoom
-  useEffect(() => {
-    if (!canvasEl) return;
-    const listener = (event: WheelEvent) => handleNativeZoomWheel(event);
-    canvasEl.addEventListener("wheel", listener, { passive: false });
-    return () => canvasEl.removeEventListener("wheel", listener);
-  }, [canvasEl]);
+  }, [zoomed, effectiveArmed, view]);
 
   const appendLocalAudit = useEffectEvent((level: DebugEvent["level"], text: string) => {
     const sequence = localAuditSeqRef.current;
@@ -477,6 +501,7 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
       }
       return;
     }
+    const ownerDoc = view.document ?? (typeof document !== "undefined" ? document : undefined);
     const sessionId = session.sessionId;
     const controller = new AbortController();
     let disposed = false;
@@ -484,12 +509,54 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let unchangedStreak = 0;
 
+    function finishPoll(retry: boolean, disconnected: boolean, changed: boolean) {
+      running = false;
+      if (
+        !disposed &&
+        !controller.signal.aborted &&
+        !disconnected &&
+        (ownerDoc === undefined || ownerDoc.visibilityState === "visible")
+      ) {
+        if (changed) unchangedStreak = 0;
+        else unchangedStreak += 1;
+        const delay = computeNextPollDelay(
+          retry,
+          nowMs(),
+          burstUntilRef.current,
+          changed,
+          unchangedStreak,
+        );
+        timer = setTimeout(() => {
+          void poll();
+        }, delay);
+      }
+    }
+
+    function handleReadFailure(failure: unknown) {
+      lastImageSeqRef.current = undefined;
+      if (latestImageRef) latestImageRef.current = null;
+      if (isSessionMissing(failure)) {
+        allowedRef.current = false;
+        epochRef.current += 1;
+        setControlArmed(false);
+        setPerfBadge(null);
+        setImageSrc(null);
+        setControlError(handleSessionErrorMessage(failure));
+        setTransientPollError(null);
+        setSessionState("disconnected");
+        finishPoll(false, true, false);
+        return;
+      }
+      setTransientPollError(handleSessionErrorMessage(failure));
+      finishPoll(true, false, false);
+    }
+
     async function poll() {
       if (
         disposed ||
         running ||
         controller.signal.aborted ||
-        (typeof document !== "undefined" && document.visibilityState !== "visible")
+        (ownerDoc !== undefined && ownerDoc.visibilityState !== "visible")
       ) {
         return;
       }
@@ -498,139 +565,94 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
         timer = undefined;
       }
       running = true;
-      let retry = false;
-      let disconnected = false;
-      let changed = false;
       const startedAt = nowMs();
 
-      try {
-        const result = await performRead(sessionId, controller.signal);
-        if (disposed || controller.signal.aborted) return;
-
-        if (result._tag === "Failure") {
-          const failure = squashAtomCommandFailure(result);
-          lastImageSeqRef.current = undefined;
-          if (latestImageRef) latestImageRef.current = null;
-          allowedRef.current = false;
-          epochRef.current += 1;
-          setControlArmed(false);
-          setPerfBadge(null);
-          if (isSessionMissing(failure)) {
-            setImageSrc(null);
-            setControlError(handleSessionErrorMessage(failure));
-            setSessionState("disconnected");
-            disconnected = true;
-          } else {
-            retry = true;
-          }
-          return;
-        }
-
-        const snapshot = result.value;
-        const finishedAt = nowMs();
-        const rttMs = Math.max(1, finishedAt - startedAt);
-        nextEventSeqRef.current = snapshot.nextSequence;
-
-        if (snapshot.events.length > 0) {
-          changed = true;
-          setEvents((current) => mergeAuditEvents(current, snapshot.events));
-        }
-
-        const prevSequence = lastImageSeqRef.current;
-        if (snapshot.imageSequence !== undefined) {
-          lastImageSeqRef.current = snapshot.imageSequence;
-        }
-
-        setSessionState(snapshot.session.state);
-        setImageUnavailable(snapshot.imageUnavailable);
-        if (snapshot.frameStats !== undefined) {
-          setFrameStats(snapshot.frameStats);
-        }
-
-        if (snapshot.image !== null && snapshot.session.state === "connected") {
-          changed =
-            changed ||
-            (snapshot.imageSequence !== undefined && snapshot.imageSequence !== prevSequence) ||
-            prevSequence === undefined;
-          const rawBase64 = snapshot.image.startsWith("data:")
-            ? snapshot.image.slice(snapshot.image.indexOf(",") + 1)
-            : snapshot.image;
-          const dataUrl = snapshot.image.startsWith("data:")
-            ? snapshot.image
-            : `data:image/jpeg;base64,${snapshot.image}`;
-          if (latestImageRef) latestImageRef.current = rawBase64;
-          setImageSrc((prev) => (prev === dataUrl ? prev : dataUrl));
-
-          if (changed) {
-            frameTimesRef.current.push(finishedAt);
-            const cutoff = finishedAt - 2000;
-            while (frameTimesRef.current.length > 0 && frameTimesRef.current[0]! < cutoff) {
-              frameTimesRef.current.shift();
-            }
-            if (finishedAt - lastPerfUpdateRef.current >= PERF_UPDATE_INTERVAL_MS) {
-              lastPerfUpdateRef.current = finishedAt;
-              const times = frameTimesRef.current;
-              const spanMs = times.length >= 2 ? times.at(-1)! - times[0]! : 0;
-              const fps =
-                times.length >= 2 && spanMs > 0
-                  ? Math.min(60, Math.round(((times.length - 1) * 1000) / spanMs))
-                  : 0;
-              setPerfBadge((prev) =>
-                prev && prev.fps === fps && prev.latencyMs === rttMs
-                  ? prev
-                  : { fps, latencyMs: rttMs },
-              );
-            }
-          }
-        } else if (snapshot.imageUnavailable || snapshot.session.state !== "connected") {
-          if (latestImageRef) latestImageRef.current = null;
-          setImageSrc((prev) => (prev === null ? prev : null));
-        }
-
-        if (snapshot.session.state === "disconnected") {
-          setControlArmed(false);
-          disconnected = true;
-          return;
-        }
-      } catch (cause) {
-        if (!disposed && !controller.signal.aborted) {
-          lastImageSeqRef.current = undefined;
-          if (latestImageRef) latestImageRef.current = null;
-          allowedRef.current = false;
-          epochRef.current += 1;
-          setControlArmed(false);
-          setPerfBadge(null);
-          if (isSessionMissing(cause)) {
-            setImageSrc(null);
-            setControlError(handleSessionErrorMessage(cause));
-            setSessionState("disconnected");
-            disconnected = true;
-          } else {
-            retry = true;
-          }
-        }
-      } finally {
+      const outcome = await settlePromise(performRead(sessionId, controller.signal));
+      if (disposed || controller.signal.aborted) {
         running = false;
-        if (
-          !disposed &&
-          !controller.signal.aborted &&
-          !disconnected &&
-          (typeof document === "undefined" || document.visibilityState === "visible")
-        ) {
-          if (changed) unchangedStreak = 0;
-          else unchangedStreak += 1;
-          const delay = computeNextPollDelay(
-            retry,
-            nowMs(),
-            burstUntilRef.current,
-            changed,
-            unchangedStreak,
-          );
-          timer = setTimeout(() => {
-            void poll();
-          }, delay);
-        }
+        return;
       }
+      if (!outcome.ok) {
+        handleReadFailure(outcome.cause);
+        return;
+      }
+
+      const result = outcome.value;
+      if (result._tag === "Failure") {
+        handleReadFailure(squashAtomCommandFailure(result));
+        return;
+      }
+
+      const snapshot = result.value;
+      const finishedAt = nowMs();
+      const rttMs = Math.max(1, finishedAt - startedAt);
+      nextEventSeqRef.current = snapshot.nextSequence;
+      setTransientPollError(null);
+
+      let changed = false;
+      if (snapshot.events.length > 0) {
+        changed = true;
+        setEvents((current) => mergeAuditEvents(current, snapshot.events));
+      }
+
+      const prevSequence = lastImageSeqRef.current;
+      if (snapshot.imageSequence !== undefined) {
+        lastImageSeqRef.current = snapshot.imageSequence;
+      }
+
+      setSessionState(snapshot.session.state);
+      setImageUnavailable(snapshot.imageUnavailable);
+      if (snapshot.frameStats !== undefined) {
+        setFrameStats(snapshot.frameStats);
+      }
+
+      if (snapshot.image !== null && snapshot.session.state === "connected") {
+        changed =
+          changed ||
+          (snapshot.imageSequence !== undefined && snapshot.imageSequence !== prevSequence) ||
+          prevSequence === undefined;
+        const rawBase64 = snapshot.image.startsWith("data:")
+          ? snapshot.image.slice(snapshot.image.indexOf(",") + 1)
+          : snapshot.image;
+        const dataUrl = snapshot.image.startsWith("data:")
+          ? snapshot.image
+          : `data:image/jpeg;base64,${snapshot.image}`;
+        if (latestImageRef) latestImageRef.current = rawBase64;
+        setImageSrc((prev) => (prev === dataUrl ? prev : dataUrl));
+
+        if (changed) {
+          frameTimesRef.current.push(finishedAt);
+          const cutoff = finishedAt - 2000;
+          while (frameTimesRef.current.length > 0 && frameTimesRef.current[0]! < cutoff) {
+            frameTimesRef.current.shift();
+          }
+          if (finishedAt - lastPerfUpdateRef.current >= PERF_UPDATE_INTERVAL_MS) {
+            lastPerfUpdateRef.current = finishedAt;
+            const times = frameTimesRef.current;
+            const spanMs = times.length >= 2 ? times.at(-1)! - times[0]! : 0;
+            const fps =
+              times.length >= 2 && spanMs > 0
+                ? Math.min(60, Math.round(((times.length - 1) * 1000) / spanMs))
+                : 0;
+            setPerfBadge((prev) =>
+              prev && prev.fps === fps && prev.latencyMs === rttMs
+                ? prev
+                : { fps, latencyMs: rttMs },
+            );
+          }
+        }
+      } else if (snapshot.imageUnavailable || snapshot.session.state !== "connected") {
+        if (latestImageRef) latestImageRef.current = null;
+        setImageSrc((prev) => (prev === null ? prev : null));
+      }
+
+      if (snapshot.session.state === "disconnected") {
+        setControlArmed(false);
+        finishPoll(false, true, changed);
+        return;
+      }
+
+      finishPoll(false, false, changed);
     }
 
     wakePollRef.current = () => {
@@ -638,7 +660,7 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
         disposed ||
         running ||
         controller.signal.aborted ||
-        (typeof document !== "undefined" && document.visibilityState !== "visible")
+        (ownerDoc !== undefined && ownerDoc.visibilityState !== "visible")
       ) {
         return;
       }
@@ -655,14 +677,12 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
         clearTimeout(timer);
         timer = undefined;
       }
-      if (document.visibilityState === "visible") {
+      if (!ownerDoc || ownerDoc.visibilityState === "visible") {
         void poll();
       }
     }
 
-    if (typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", onVisibilityChange);
-    }
+    ownerDoc?.addEventListener("visibilitychange", onVisibilityChange);
     void poll();
 
     return () => {
@@ -670,11 +690,9 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
       wakePollRef.current = null;
       controller.abort();
       if (timer !== undefined) clearTimeout(timer);
-      if (typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", onVisibilityChange);
-      }
+      ownerDoc?.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [visible, isConnected, capturePaused, session.sessionId, latestImageRef]);
+  }, [visible, isConnected, capturePaused, session.sessionId, latestImageRef, view]);
 
   const executeDirectCommand = async (
     payload: Omit<DebugCommand, "sessionId" | "threadId">,
@@ -714,10 +732,11 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
     payload: Omit<DebugCommand, "sessionId" | "threadId">,
     auditSummary: string,
   ) => {
+    const ownerDoc = view.document ?? (typeof document !== "undefined" ? document : undefined);
     if (
       !allowedRef.current ||
       !mountedRef.current ||
-      (typeof document !== "undefined" && document.visibilityState !== "visible")
+      (ownerDoc !== undefined && ownerDoc.visibilityState !== "visible")
     ) {
       return;
     }
@@ -742,7 +761,7 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
             !mountedRef.current ||
             !allowedRef.current ||
             epochRef.current !== generation ||
-            (typeof document !== "undefined" && document.visibilityState !== "visible")
+            (ownerDoc !== undefined && ownerDoc.visibilityState !== "visible")
           ) {
             return;
           }
@@ -771,7 +790,7 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
           !mountedRef.current ||
           !allowedRef.current ||
           epochRef.current !== generation ||
-          (typeof document !== "undefined" && document.visibilityState !== "visible")
+          (ownerDoc !== undefined && ownerDoc.visibilityState !== "visible")
         ) {
           return;
         }
@@ -806,20 +825,67 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
     );
   };
 
+  // Non-passive wheel listener on the canvas container for Cmd/Ctrl+wheel zoom and armed Excel scroll.
+  const handleNativeWheel = useEffectEvent((event: WheelEvent) => {
+    if (!imageSrc || capturePaused) return;
+    if (event.metaKey || event.ctrlKey) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.deltaY !== 0) {
+        onZoomModeChange(stepZoomMode(zoomMode, event.deltaY < 0 ? 1 : -1));
+      }
+      return;
+    }
+    if (!effectiveArmed) return;
+    const img = imgRef.current;
+    if (!img) return;
+    const coords = computeNormalizedPointerCoords(
+      event.clientX,
+      event.clientY,
+      img.getBoundingClientRect(),
+    );
+    if (!coords) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const existing = wheelAccRef.current;
+    wheelAccRef.current = existing
+      ? {
+          x: coords.x,
+          y: coords.y,
+          deltaX: existing.deltaX + event.deltaX,
+          deltaY: existing.deltaY + event.deltaY,
+        }
+      : {
+          x: coords.x,
+          y: coords.y,
+          deltaX: event.deltaX,
+          deltaY: event.deltaY,
+        };
+    if (wheelTimerRef.current === null) {
+      wheelTimerRef.current = setTimeout(flushWheel, WHEEL_COALESCE_MS);
+    }
+  });
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- attaches a non-passive wheel listener on the viewport DOM node for zoom and armed scroll forwarding
+  useEffect(() => {
+    if (!canvasEl) return;
+    const listener = (event: WheelEvent) => handleNativeWheel(event);
+    canvasEl.addEventListener("wheel", listener, { passive: false });
+    return () => canvasEl.removeEventListener("wheel", listener);
+  }, [canvasEl]);
+
   const getPointerCoords = (clientX: number, clientY: number) => {
     const img = imgRef.current;
     if (!img) return null;
     return computeNormalizedPointerCoords(clientX, clientY, img.getBoundingClientRect());
   };
 
-  const startPan = (event: {
-    readonly clientX: number;
-    readonly clientY: number;
-    readonly preventDefault: () => void;
-  }) => {
+  const startPan = (event: ReactPointerEvent<HTMLImageElement>) => {
     if (!canvasEl || !zoomed) return;
     event.preventDefault();
+    trySetPointerCapture(canvasEl, event.pointerId);
     panRef.current = {
+      pointerId: event.pointerId,
       startX: event.clientX,
       startY: event.clientY,
       scrollLeft: canvasEl.scrollLeft,
@@ -828,16 +894,19 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
     setPanning(true);
   };
 
-  const handleContainerMouseMove = (event: ReactMouseEvent<HTMLDivElement>) => {
+  const handleContainerPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
     const pan = panRef.current;
-    if (!pan) return;
+    if (!pan || pan.pointerId !== event.pointerId) return;
     event.preventDefault();
     event.currentTarget.scrollLeft = pan.scrollLeft - (event.clientX - pan.startX);
     event.currentTarget.scrollTop = pan.scrollTop - (event.clientY - pan.startY);
   };
 
-  const endPan = () => {
-    if (!panRef.current) return;
+  const endPan = (pointerId?: number) => {
+    const pan = panRef.current;
+    if (!pan) return;
+    if (pointerId !== undefined && pan.pointerId !== pointerId) return;
+    tryReleasePointerCapture(canvasEl, pan.pointerId);
     panRef.current = null;
     setPanning(false);
   };
@@ -858,13 +927,7 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
     if (!coords) return;
     event.preventDefault();
     canvasEl?.focus({ preventScroll: true });
-    if (typeof event.currentTarget.setPointerCapture === "function") {
-      try {
-        event.currentTarget.setPointerCapture(event.pointerId);
-      } catch {
-        // Synthetic test events may omit a registered pointerId.
-      }
-    }
+    trySetPointerCapture(event.currentTarget, event.pointerId);
     dragOriginRef.current = {
       pointerId: event.pointerId,
       clientX: event.clientX,
@@ -877,18 +940,13 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
 
   const handlePointerUp = (event: ReactPointerEvent<HTMLImageElement>) => {
     if (panRef.current) {
-      endPan();
+      endPan(event.pointerId);
       return;
     }
     const origin = dragOriginRef.current;
     if (!origin || origin.pointerId !== event.pointerId) return;
     dragOriginRef.current = null;
-    if (
-      typeof event.currentTarget.hasPointerCapture === "function" &&
-      event.currentTarget.hasPointerCapture(event.pointerId)
-    ) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
-    }
+    tryReleasePointerCapture(event.currentTarget, event.pointerId);
     if (!effectiveArmed) return;
     const coords = getPointerCoords(event.clientX, event.clientY);
     if (!coords) return;
@@ -928,31 +986,6 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
     }
   };
 
-  const handleWheel = (event: ReactWheelEvent<HTMLDivElement>) => {
-    if (event.metaKey || event.ctrlKey) return;
-    if (!effectiveArmed) return;
-    const coords = getPointerCoords(event.clientX, event.clientY);
-    if (!coords) return;
-    event.stopPropagation();
-    const existing = wheelAccRef.current;
-    wheelAccRef.current = existing
-      ? {
-          x: coords.x,
-          y: coords.y,
-          deltaX: existing.deltaX + event.deltaX,
-          deltaY: existing.deltaY + event.deltaY,
-        }
-      : {
-          x: coords.x,
-          y: coords.y,
-          deltaX: event.deltaX,
-          deltaY: event.deltaY,
-        };
-    if (wheelTimerRef.current === null) {
-      wheelTimerRef.current = setTimeout(flushWheel, WHEEL_COALESCE_MS);
-    }
-  };
-
   const handleViewportKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (!effectiveArmed) return;
     if (isReleaseControlShortcut(event)) {
@@ -962,7 +995,7 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
       return;
     }
     if (
-      event.target instanceof HTMLElement &&
+      isHTMLElementOfAnyWindow(event.target) &&
       (event.target.tagName === "INPUT" || event.target.tagName === "TEXTAREA")
     ) {
       return;
@@ -993,7 +1026,7 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
   const handleViewportPaste = (event: ReactClipboardEvent<HTMLDivElement>) => {
     if (!effectiveArmed) return;
     if (
-      event.target instanceof HTMLElement &&
+      isHTMLElementOfAnyWindow(event.target) &&
       (event.target.tagName === "INPUT" || event.target.tagName === "TEXTAREA")
     ) {
       return;
@@ -1009,7 +1042,7 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
 
   const handleSendText = async () => {
     const trimmed = textInput;
-    if (!trimmed || sendingText || !isConnected) return;
+    if (!trimmed || sendingText || !isConnected || !canOperate) return;
     setSendingText(true);
     const ok = await executeDirectCommand(
       { action: "type", text: trimmed.slice(0, 4000) },
@@ -1022,6 +1055,7 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
   };
 
   const handleFocusWindow = () => {
+    if (!canOperate) return;
     void executeDirectCommand({ action: "focus" }, "focus window");
   };
 
@@ -1032,12 +1066,7 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
   const recentAuditEvents = events.slice(-60).toReversed();
 
   const renderViewportBody = (inPopout: boolean) => (
-    <div
-      className={cn(
-        "flex min-h-0 flex-1 flex-col bg-background text-foreground",
-        inPopout && "fixed inset-4 z-50 overflow-hidden rounded-xl border border-border shadow-2xl",
-      )}
-    >
+    <div className="flex min-h-0 flex-1 flex-col bg-background text-foreground">
       {/* Top toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-card/60 px-2.5 py-1.5">
         <div className="flex min-w-0 items-center gap-2">
@@ -1048,7 +1077,9 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
             )}
             aria-hidden
           />
-          <span className="truncate text-xs font-medium text-foreground">{titleText}</span>
+          <span className="truncate text-xs font-medium text-foreground" dir="auto">
+            {titleText}
+          </span>
           {capturePaused ? (
             <Badge variant="warning" size="sm">
               <Pause className="size-2.5" />
@@ -1125,7 +1156,7 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
               <Switch
                 size="sm"
                 checked={effectiveArmed}
-                disabled={!isConnected || capturePaused}
+                disabled={!canOperate || !isConnected || capturePaused}
                 onCheckedChange={(checked) => {
                   setControlError(null);
                   setControlArmed(checked);
@@ -1138,14 +1169,17 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
               <span
                 className={cn(
                   "text-2xs font-medium",
-                  effectiveArmed ? "text-warning" : "text-muted-foreground",
+                  effectiveArmed ? "text-warning-foreground" : "text-muted-foreground",
                 )}
               >
                 <T>Control Window</T>
               </span>
             </TooltipTrigger>
             <TooltipPopup>
-              <T>Click, type, paste, and scroll in the window. Press ⌘⇧Esc to release Control.</T>
+              <T>
+                Click, type, paste, and scroll in the window. Press ⌘⇧Esc or Ctrl+Shift+Esc to
+                release Control.
+              </T>
             </TooltipPopup>
           </Tooltip>
 
@@ -1153,7 +1187,7 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
             size="icon-xs"
             variant="ghost-muted"
             onClick={handleFocusWindow}
-            disabled={!isConnected}
+            disabled={!canOperate || !isConnected}
             aria-label={gt`Focus Mac window`}
           >
             <Focus className="size-3.5" />
@@ -1169,6 +1203,7 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
           <Button
             size="icon-xs"
             variant="ghost-destructive"
+            disabled={!canOperate}
             onClick={() => onDetach(session.sessionId)}
             aria-label={gt`Detach window`}
           >
@@ -1182,13 +1217,18 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
 
       {/* Control status & error strip */}
       {effectiveArmed ? (
-        <div className="flex items-center justify-between gap-2 border-b border-warning/30 bg-warning-surface px-3 py-1 text-xs text-warning-foreground">
+        <div
+          id={controlHintId}
+          role="status"
+          aria-live="polite"
+          className="flex items-center justify-between gap-2 border-b border-warning/30 bg-warning-surface px-3 py-1 text-xs text-warning-foreground"
+        >
           <div className="flex items-center gap-1.5">
             <MousePointerClick className="size-3.5 shrink-0" />
             <span>
               <T>
-                Control active (⌘⇧Esc to release): clicks, drags, scroll, keyboard, and paste
-                forward to{" "}
+                Control active (⌘⇧Esc or Ctrl+Shift+Esc to release): clicks, drags, scroll,
+                keyboard, and paste forward to{" "}
                 <span className="font-medium">
                   <Var>{appDisplayName}</Var>
                 </span>
@@ -1198,6 +1238,29 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
           </div>
           <Button size="micro" variant="warning-outline" onClick={() => setControlArmed(false)}>
             <T>Disarm</T>
+          </Button>
+        </div>
+      ) : null}
+
+      {transientPollError ? (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex items-center justify-between gap-2 border-b border-warning/30 bg-warning-surface px-3 py-1 text-xs text-warning-foreground"
+        >
+          <span className="min-w-0 truncate">
+            <T>
+              Frame stream interrupted: <Var>{transientPollError}</Var>
+            </T>
+          </span>
+          <Button
+            size="micro"
+            variant="warning-outline"
+            onClick={() => {
+              wakePollRef.current?.();
+            }}
+          >
+            <T>Retry</T>
           </Button>
         </div>
       ) : null}
@@ -1217,13 +1280,14 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
       {/* Frame canvas */}
       <div
         ref={setCanvasEl}
+        role={effectiveArmed ? "application" : "region"}
         tabIndex={effectiveArmed ? 0 : -1}
-        onWheel={handleWheel}
+        aria-describedby={effectiveArmed ? controlHintId : undefined}
         onKeyDown={handleViewportKeyDown}
         onPaste={handleViewportPaste}
-        onMouseMove={handleContainerMouseMove}
-        onMouseUp={endPan}
-        onMouseLeave={endPan}
+        onPointerMove={handleContainerPointerMove}
+        onPointerUp={(event) => endPan(event.pointerId)}
+        onPointerCancel={(event) => endPan(event.pointerId)}
         onDoubleClick={() => {
           if (!effectiveArmed && zoomed) onZoomModeChange("fit");
         }}
@@ -1243,7 +1307,7 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
             ref={imgRef}
             src={imageSrc}
             alt={titleText}
-            decoding="sync"
+            decoding="async"
             draggable={false}
             onLoad={(event) => {
               const target = event.currentTarget;
@@ -1283,14 +1347,19 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
               </>
             ) : !isConnected ? (
               <>
-                <ShieldAlert className="size-5 text-warning" />
+                <ShieldAlert className="size-5 text-warning-foreground" />
                 <p className="max-w-xs">
                   <T>Window session disconnected. Reconnect from the Windows picker.</T>
                 </p>
+                {onReconnect ? (
+                  <Button size="xs" variant="outline" onClick={onReconnect}>
+                    <T>Reconnect</T>
+                  </Button>
+                ) : null}
               </>
             ) : imageUnavailable ? (
               <>
-                <ShieldAlert className="size-5 text-warning" />
+                <ShieldAlert className="size-5 text-warning-foreground" />
                 <p className="max-w-xs">
                   <T>
                     Frame capture unavailable. Check macOS Screen Recording permission and ensure
@@ -1329,14 +1398,14 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
               }
             }}
             placeholder={gt`Send text or Excel formula (e.g. =SUM(A1:A10))`}
-            disabled={!isConnected || sendingText}
+            disabled={!canOperate || !isConnected || sendingText}
             aria-label={gt`Send text or formula to window`}
           />
         </div>
         <Button
           size="xs"
           variant="outline"
-          disabled={!isConnected || !textInput || sendingText}
+          disabled={!canOperate || !isConnected || !textInput || sendingText}
           onClick={() => void handleSendText()}
         >
           <Send className="size-3" />
@@ -1398,7 +1467,7 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
     </div>
   );
 
-  if (popoutOpen && typeof document !== "undefined") {
+  if (popoutOpen) {
     return (
       <>
         <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 bg-muted/20 p-6 text-center text-xs text-muted-foreground">
@@ -1410,12 +1479,22 @@ export function ExcelWindowViewport(props: ExcelWindowViewportProps) {
             <T>Return to panel</T>
           </Button>
         </div>
-        {createPortal(
-          <div className="fixed inset-0 z-50 bg-background/80 backdrop-blur-xs">
+        <Dialog
+          open={popoutOpen}
+          onOpenChange={(next) => {
+            if (!next && effectiveArmed) return;
+            setPopoutOpen(next);
+          }}
+        >
+          <DialogPopup
+            showCloseButton={false}
+            bottomStickOnMobile={false}
+            className="flex h-[calc(100vh-2rem)] max-h-[calc(100vh-2rem)] w-[calc(100vw-2rem)] max-w-[calc(100vw-2rem)] flex-col overflow-hidden"
+          >
+            <DialogTitle className="sr-only">{titleText}</DialogTitle>
             {renderViewportBody(true)}
-          </div>,
-          document.body,
-        )}
+          </DialogPopup>
+        </Dialog>
       </>
     );
   }

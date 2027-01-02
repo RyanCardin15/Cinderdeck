@@ -22,9 +22,17 @@ import {
 import { type FormEvent, useState } from "react";
 
 import { Button } from "~/components/ui/button";
+import { Input } from "~/components/ui/input";
+import {
+  Select,
+  SelectItem,
+  SelectPopup,
+  SelectTrigger,
+  SelectValue,
+} from "~/components/ui/select";
 import type { ComposerThreadTarget } from "~/composerDraftStore";
 import { useComposerHandleContext } from "~/composerHandleContext";
-import { excelEnvironment } from "~/state/excel";
+import { excelEnvironment, useExcelCanOperate } from "~/state/excel";
 import { useAtomCommand } from "~/state/use-atom-command";
 
 import { formatBenchmarkMarkdown } from "./analyzeOfficeBatching";
@@ -83,6 +91,7 @@ export function ExcelBenchmarkLauncher({
   const gt = useGT();
   const resolve = useMessages();
   const benchmark = useAtomCommand(excelEnvironment.benchmark, { reportFailure: false });
+  const canOperate = useExcelCanOperate(threadRef.environmentId);
   const [open, setOpen] = useState(false);
   const [name, setName] = useState("Workbook Recalc (F9)");
   const [stepLabel, setStepLabel] = useState("Recalc");
@@ -114,7 +123,7 @@ export function ExcelBenchmarkLauncher({
 
   async function startBenchmark(event: FormEvent) {
     event.preventDefault();
-    if (starting || !sessionId) return;
+    if (starting || !sessionId || !canOperate) return;
     setStarting(true);
     onError("");
     onNotice("");
@@ -138,33 +147,41 @@ export function ExcelBenchmarkLauncher({
                 }
               : { label: trimmedLabel || defaultWaitLabel, action: "wait", waitMs: 500 };
 
-    try {
-      const result = await benchmark({
-        environmentId: threadRef.environmentId,
-        input: {
-          action: "start",
-          sessionId,
-          name: name.trim() || "Excel benchmark",
-          iterations: Math.max(1, Math.min(100, iterations)),
-          warmup: Math.max(0, Math.min(20, warmup)),
-          steps: [step],
-          ...(baselineId ? { baselineId } : {}),
-          threadId: threadRef.threadId,
-        },
-      });
-      if (result._tag === "Failure") throw squashAtomCommandFailure(result);
-      onStarted(result.value.report);
-      setOpen(false);
-      const startedName = result.value.report?.name ?? name;
-      onNotice(gt`Started benchmark "${{ name: startedName }}".`);
-    } catch (cause) {
-      onError(failureText(cause, resolve));
-    } finally {
-      setStarting(false);
+    const result = await benchmark({
+      environmentId: threadRef.environmentId,
+      input: {
+        action: "start",
+        sessionId,
+        name: name.trim() || "Excel benchmark",
+        iterations: Math.max(1, Math.min(100, iterations)),
+        warmup: Math.max(0, Math.min(20, warmup)),
+        steps: [step],
+        ...(baselineId ? { baselineId } : {}),
+        threadId: threadRef.threadId,
+      },
+    });
+    setStarting(false);
+    if (result._tag === "Failure") {
+      onError(failureText(squashAtomCommandFailure(result), resolve));
+      return;
     }
+    onStarted(result.value.report);
+    setOpen(false);
+    const startedName = result.value.report?.name ?? name;
+    onNotice(gt`Started benchmark "${{ name: startedName }}".`);
   }
 
   const completedReports = reports.filter((r) => r.state === "completed");
+  const actionLabel =
+    stepAction === "key"
+      ? gt`Key press`
+      : stepAction === "click"
+        ? gt`Click taskpane`
+        : stepAction === "type"
+          ? gt`Type text`
+          : stepAction === "scroll"
+            ? gt`Scroll sheet`
+            : gt`Wait (500ms)`;
 
   return (
     <div style={{ display: "grid", gap: 8 }}>
@@ -172,6 +189,7 @@ export function ExcelBenchmarkLauncher({
         <Button
           size="xs"
           variant={open ? "secondary" : "outline"}
+          disabled={!canOperate}
           onClick={() => setOpen((v) => !v)}
         >
           <PlusIcon /> {open ? <T>Close launcher</T> : <T>New benchmark</T>}
@@ -194,7 +212,8 @@ export function ExcelBenchmarkLauncher({
           <div className={styles.fieldGrid}>
             <label className={styles.fieldLabel}>
               <T>Benchmark name</T>
-              <input
+              <Input
+                size="compact"
                 aria-label={gt`Benchmark name`}
                 value={name}
                 onChange={(e) => setName(e.target.value)}
@@ -202,47 +221,71 @@ export function ExcelBenchmarkLauncher({
             </label>
             <label className={styles.fieldLabel}>
               <T>Step label</T>
-              <input
+              <Input
+                size="compact"
                 aria-label={gt`Step label`}
                 value={stepLabel}
                 onChange={(e) => setStepLabel(e.target.value)}
               />
             </label>
-            <label className={styles.fieldLabel}>
-              <T>Action</T>
-              <select
-                aria-label={gt`Step action`}
+            <div className={styles.fieldLabel}>
+              <span>
+                <T>Action</T>
+              </span>
+              <Select
                 value={stepAction}
-                onChange={(e) =>
-                  setStepAction(e.target.value as "key" | "click" | "type" | "scroll" | "wait")
-                }
+                onValueChange={(value) => {
+                  if (
+                    value === "key" ||
+                    value === "click" ||
+                    value === "type" ||
+                    value === "scroll" ||
+                    value === "wait"
+                  ) {
+                    setStepAction(value);
+                  }
+                }}
               >
-                <option value="key">{gt`Key press`}</option>
-                <option value="click">{gt`Click taskpane`}</option>
-                <option value="type">{gt`Type text`}</option>
-                <option value="scroll">{gt`Scroll sheet`}</option>
-                <option value="wait">{gt`Wait (500ms)`}</option>
-              </select>
-            </label>
+                <SelectTrigger size="compact" aria-label={gt`Step action`}>
+                  <SelectValue>{actionLabel}</SelectValue>
+                </SelectTrigger>
+                <SelectPopup>
+                  <SelectItem value="key">{gt`Key press`}</SelectItem>
+                  <SelectItem value="click">{gt`Click taskpane`}</SelectItem>
+                  <SelectItem value="type">{gt`Type text`}</SelectItem>
+                  <SelectItem value="scroll">{gt`Scroll sheet`}</SelectItem>
+                  <SelectItem value="wait">{gt`Wait (500ms)`}</SelectItem>
+                </SelectPopup>
+              </Select>
+            </div>
             {stepAction === "key" ? (
-              <label className={styles.fieldLabel}>
-                <T>Key</T>
-                <select
-                  aria-label={gt`Step key`}
+              <div className={styles.fieldLabel}>
+                <span>
+                  <T>Key</T>
+                </span>
+                <Select
                   value={stepKey}
-                  onChange={(e) => setStepKey(e.target.value as DebugKey)}
+                  onValueChange={(value) => {
+                    if (value) setStepKey(value as DebugKey);
+                  }}
                 >
-                  {BENCHMARK_KEYS.map((k) => (
-                    <option key={k} value={k}>
-                      {k}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                  <SelectTrigger size="compact" aria-label={gt`Step key`}>
+                    <SelectValue>{stepKey}</SelectValue>
+                  </SelectTrigger>
+                  <SelectPopup>
+                    {BENCHMARK_KEYS.map((k) => (
+                      <SelectItem key={k} value={k}>
+                        {k}
+                      </SelectItem>
+                    ))}
+                  </SelectPopup>
+                </Select>
+              </div>
             ) : stepAction === "type" ? (
               <label className={styles.fieldLabel}>
                 <T>Text</T>
-                <input
+                <Input
+                  size="compact"
                   aria-label={gt`Step text`}
                   value={stepText}
                   placeholder="100"
@@ -252,7 +295,8 @@ export function ExcelBenchmarkLauncher({
             ) : null}
             <label className={styles.fieldLabel}>
               <T>Iterations</T>
-              <input
+              <Input
+                size="compact"
                 type="number"
                 aria-label={gt`Iterations`}
                 min={1}
@@ -263,7 +307,8 @@ export function ExcelBenchmarkLauncher({
             </label>
             <label className={styles.fieldLabel}>
               <T>Warm-up</T>
-              <input
+              <Input
+                size="compact"
                 type="number"
                 aria-label={gt`Warm-up iterations`}
                 min={0}
@@ -273,25 +318,32 @@ export function ExcelBenchmarkLauncher({
               />
             </label>
             {completedReports.length > 0 ? (
-              <label className={styles.fieldLabel}>
-                <T>Baseline</T>
-                <select
-                  aria-label={gt`Baseline report`}
-                  value={baselineId}
-                  onChange={(e) => setBaselineId(e.target.value)}
-                >
-                  <option value="">{gt`None`}</option>
-                  {completedReports.map((r) => (
-                    <option key={r.id} value={r.id}>
-                      {r.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
+              <div className={styles.fieldLabel}>
+                <span>
+                  <T>Baseline</T>
+                </span>
+                <Select value={baselineId} onValueChange={(value) => setBaselineId(value ?? "")}>
+                  <SelectTrigger size="compact" aria-label={gt`Baseline report`}>
+                    <SelectValue>
+                      {baselineId
+                        ? (completedReports.find((r) => r.id === baselineId)?.name ?? gt`None`)
+                        : gt`None`}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectPopup>
+                    <SelectItem value="">{gt`None`}</SelectItem>
+                    {completedReports.map((r) => (
+                      <SelectItem key={r.id} value={r.id}>
+                        {r.name}
+                      </SelectItem>
+                    ))}
+                  </SelectPopup>
+                </Select>
+              </div>
             ) : null}
           </div>
           <div className={styles.inlineActions}>
-            <Button size="sm" type="submit" disabled={starting || !sessionId}>
+            <Button size="sm" type="submit" disabled={starting || !sessionId || !canOperate}>
               <PlayIcon /> {starting ? <T>Starting...</T> : <T>Run benchmark</T>}
             </Button>
             {!sessionId ? (
@@ -329,6 +381,7 @@ export function ExcelBenchmarkActions({
   const resolve = useMessages();
   const composerRef = useComposerHandleContext();
   const benchmark = useAtomCommand(excelEnvironment.benchmark, { reportFailure: false });
+  const canOperate = useExcelCanOperate(threadRef.environmentId);
   const studio = useExcelStudioStore((state) => selectExcelStudioThread(state, threadRef));
   const [busy, setBusy] = useState("");
   const [tagOpen, setTagOpen] = useState(false);
@@ -338,86 +391,85 @@ export function ExcelBenchmarkActions({
   const isPinned = studio.pinnedBaselineId === report.id;
 
   async function cancelRun() {
+    if (!canOperate) return;
     setBusy("cancel");
-    try {
-      const result = await benchmark({
-        environmentId: threadRef.environmentId,
-        input: { action: "cancel", runId: report.id, threadId: threadRef.threadId },
-      });
-      if (result._tag === "Failure") throw squashAtomCommandFailure(result);
-      if (result.value.report) onReportUpdated(result.value.report);
-      onNotice(gt`Benchmark cancelled.`);
-    } catch (cause) {
-      onError(failureText(cause, resolve));
-    } finally {
-      setBusy("");
+    const result = await benchmark({
+      environmentId: threadRef.environmentId,
+      input: { action: "cancel", runId: report.id, threadId: threadRef.threadId },
+    });
+    setBusy("");
+    if (result._tag === "Failure") {
+      onError(failureText(squashAtomCommandFailure(result), resolve));
+      return;
     }
+    if (result.value.report) onReportUpdated(result.value.report);
+    onNotice(gt`Benchmark cancelled.`);
   }
 
   async function deleteRun() {
+    if (!canOperate) return;
     setBusy("delete");
-    try {
-      const result = await benchmark({
-        environmentId: threadRef.environmentId,
-        input: { action: "delete", runId: report.id, threadId: threadRef.threadId },
-      });
-      if (result._tag === "Failure") throw squashAtomCommandFailure(result);
-      if (isPinned) useExcelStudioStore.getState().setPinnedBaselineId(threadRef, null);
-      onReportDeleted(report.id);
-      onNotice(gt`Deleted benchmark "${{ name: report.name }}".`);
-    } catch (cause) {
-      onError(failureText(cause, resolve));
-    } finally {
-      setBusy("");
+    const result = await benchmark({
+      environmentId: threadRef.environmentId,
+      input: { action: "delete", runId: report.id, threadId: threadRef.threadId },
+    });
+    setBusy("");
+    if (result._tag === "Failure") {
+      onError(failureText(squashAtomCommandFailure(result), resolve));
+      return;
     }
+    if (isPinned) useExcelStudioStore.getState().setPinnedBaselineId(threadRef, null);
+    onReportDeleted(report.id);
+    onNotice(gt`Deleted benchmark "${{ name: report.name }}".`);
   }
 
   async function exportRun(format: "markdown" | "json") {
     setBusy(format);
-    try {
-      const result = await benchmark({
-        environmentId: threadRef.environmentId,
-        input: { action: "export", runId: report.id, format, threadId: threadRef.threadId },
-      });
-      const text =
-        result._tag === "Success" && result.value.exported?.text
-          ? result.value.exported.text
-          : format === "markdown"
-            ? formatBenchmarkMarkdown(report, effectiveComparison)
-            : JSON.stringify(report, null, 2);
-      await navigator.clipboard?.writeText(text);
+    const result = await benchmark({
+      environmentId: threadRef.environmentId,
+      input: { action: "export", runId: report.id, format, threadId: threadRef.threadId },
+    });
+    const text =
+      result._tag === "Success" && result.value.exported?.text
+        ? result.value.exported.text
+        : format === "markdown"
+          ? formatBenchmarkMarkdown(report, effectiveComparison)
+          : JSON.stringify(report, null, 2);
+    const copied = await navigator.clipboard?.writeText(text).then(
+      () => true,
+      (cause: unknown) => {
+        onError(failureText(cause, resolve));
+        return false;
+      },
+    );
+    setBusy("");
+    if (copied !== false) {
       onNotice(
         format === "markdown"
           ? gt`Copied Markdown report to clipboard.`
           : gt`Copied JSON report to clipboard.`,
       );
-    } catch (cause) {
-      onError(failureText(cause, resolve));
-    } finally {
-      setBusy("");
     }
   }
 
   async function addTag(event: FormEvent) {
     event.preventDefault();
     const tag = tagInput.trim();
-    if (!tag) return;
+    if (!tag || !canOperate) return;
     setBusy("tag");
-    try {
-      const result = await benchmark({
-        environmentId: threadRef.environmentId,
-        input: { action: "tag", runId: report.id, tag, threadId: threadRef.threadId },
-      });
-      if (result._tag === "Failure") throw squashAtomCommandFailure(result);
-      if (result.value.report) onReportUpdated(result.value.report);
-      setTagInput("");
-      setTagOpen(false);
-      onNotice(gt`Tagged run as "${{ tag }}".`);
-    } catch (cause) {
-      onError(failureText(cause, resolve));
-    } finally {
-      setBusy("");
+    const result = await benchmark({
+      environmentId: threadRef.environmentId,
+      input: { action: "tag", runId: report.id, tag, threadId: threadRef.threadId },
+    });
+    setBusy("");
+    if (result._tag === "Failure") {
+      onError(failureText(squashAtomCommandFailure(result), resolve));
+      return;
     }
+    if (result.value.report) onReportUpdated(result.value.report);
+    setTagInput("");
+    setTagOpen(false);
+    onNotice(gt`Tagged run as "${{ tag }}".`);
   }
 
   return (
@@ -436,7 +488,7 @@ export function ExcelBenchmarkActions({
           <Button
             size="xs"
             variant="destructive"
-            disabled={Boolean(busy)}
+            disabled={Boolean(busy) || !canOperate}
             onClick={() => void cancelRun()}
           >
             <SquareIcon /> <T>Cancel</T>
@@ -479,7 +531,7 @@ export function ExcelBenchmarkActions({
         <Button
           size="xs"
           variant="ghost"
-          disabled={Boolean(busy) || report.state === "running"}
+          disabled={Boolean(busy) || report.state === "running" || !canOperate}
           onClick={() => setTagOpen((v) => !v)}
         >
           <TagIcon /> <T>Tag</T>
@@ -499,7 +551,7 @@ export function ExcelBenchmarkActions({
           size="xs"
           variant="ghost"
           aria-label={gt`Delete ${{ name: report.name }}`}
-          disabled={Boolean(busy) || report.state === "running"}
+          disabled={Boolean(busy) || report.state === "running" || !canOperate}
           onClick={() => void deleteRun()}
         >
           <Trash2Icon />
@@ -507,14 +559,20 @@ export function ExcelBenchmarkActions({
       </div>
       {tagOpen ? (
         <form className={styles.inlineActions} onSubmit={(e) => void addTag(e)}>
-          <input
-            className={styles.consoleSearch}
-            aria-label={gt`Benchmark tag`}
-            placeholder={gt`e.g. baseline-v1, before-batching`}
-            value={tagInput}
-            onChange={(e) => setTagInput(e.target.value)}
-          />
-          <Button size="xs" type="submit" disabled={Boolean(busy) || !tagInput.trim()}>
+          <div className="min-w-28 flex-1">
+            <Input
+              size="compact"
+              aria-label={gt`Benchmark tag`}
+              placeholder={gt`e.g. baseline-v1, before-batching`}
+              value={tagInput}
+              onChange={(e) => setTagInput(e.target.value)}
+            />
+          </div>
+          <Button
+            size="xs"
+            type="submit"
+            disabled={Boolean(busy) || !tagInput.trim() || !canOperate}
+          >
             <T>Save tag</T>
           </Button>
         </form>
