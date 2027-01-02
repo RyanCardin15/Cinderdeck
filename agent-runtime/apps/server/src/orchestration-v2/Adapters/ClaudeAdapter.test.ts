@@ -62,6 +62,7 @@ import type * as McpProviderSession from "@t3tools/provider-core/server/mcpSessi
 import {
   T3_CODE_BROWSER_TOOL_INSTRUCTIONS,
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
+  T3_CODE_EXCEL_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
 import {
@@ -1083,6 +1084,30 @@ describe("ClaudeAdapter query policy, launch args, MCP config & redaction", () =
     assert.deepEqual(logged.settingKeys, ["env", "showThinkingSummaries"]);
     assert.notInclude(encodeJsonString(logged), "secret-claude-token");
     assert.notInclude(encodeJsonString(logged), "secret-settings-key");
+  });
+
+  it("tells a thread and its subagents about open workbooks only when they may use them", async () => {
+    for (const excelToolsAvailable of [false, true]) {
+      const options = ClaudeAdapter.makeClaudeQueryOptions({
+        modelSelection: {
+          instanceId: ClaudeAdapter.CLAUDE_DEFAULT_INSTANCE_ID,
+          model: "claude-opus-5-5",
+        },
+        nativeThreadId: "native-thread-claude-excel",
+        resume: false,
+        cwd: "/workspace",
+        mcpServers: { "t3-code": { type: "http" as const, url: "http://127.0.0.1/mcp" } },
+        excelToolsAvailable,
+      });
+      const { systemPrompt } = options;
+      const append =
+        typeof systemPrompt === "object" && "append" in systemPrompt ? systemPrompt.append : "";
+      assert.equal(
+        append?.includes(T3_CODE_EXCEL_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH),
+        excelToolsAvailable,
+      );
+      assert.equal((options.hooks?.SubagentStart ?? []).length, excelToolsAvailable ? 1 : 0);
+    }
   });
 
   it("gives native subagents browser and device blocks only with the corresponding access", async () => {

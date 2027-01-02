@@ -1074,6 +1074,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapter.buildCodexTurnS
     readonly agentFeedback?: AgentFeedbackMode;
     readonly browserToolsAvailable?: boolean;
     readonly deviceToolsAvailable?: boolean;
+    readonly excelToolsAvailable?: boolean;
     readonly homeWidgetsAvailable?: boolean;
     readonly subscriptionSharing?: boolean;
     readonly appContext?: ProviderAdapter.ProviderAdapterTurnInput["appContext"];
@@ -1120,6 +1121,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapter.buildCodexTurnS
             {
               browser: input.browserToolsAvailable ?? true,
               device: input.deviceToolsAvailable ?? false,
+              excel: input.excelToolsAvailable === true,
               nativeSubagents: input.subscriptionSharing !== true,
               homeWidgets: input.homeWidgetsAvailable === true,
               captain: input.captain === true,
@@ -9916,6 +9918,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               agentFeedback: turnInput.agentFeedback ?? "off",
               browserToolsAvailable: mcpSession?.browserToolsAvailable ?? true,
               deviceToolsAvailable: mcpSession?.capabilities?.has("device") ?? false,
+              excelToolsAvailable: mcpSession?.capabilities?.has("excel") === true,
               homeWidgetsAvailable: Option.exists(
                 yield* Effect.serviceOption(FeatureFlags.FeatureFlags),
                 (flags) => flags.homeWidgets,

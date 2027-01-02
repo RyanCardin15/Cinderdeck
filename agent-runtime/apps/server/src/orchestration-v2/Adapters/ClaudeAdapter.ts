@@ -293,6 +293,7 @@ import type { ProviderUsageLimitsReport } from "@t3tools/provider-core/server/sn
 import {
   T3_CODE_BROWSER_TOOL_INSTRUCTIONS,
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
+  T3_CODE_EXCEL_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
   t3CodeOrchestrationInstructions,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
@@ -3210,6 +3211,8 @@ export function makeClaudeQueryOptions(input: {
   readonly browserToolsAvailable?: boolean;
   /** The thread's T3 MCP session holds the `device` capability. */
   readonly deviceToolsAvailable?: boolean;
+  /** The thread's T3 MCP session holds the `excel` capability. */
+  readonly excelToolsAvailable?: boolean;
   readonly homeWidgetsAvailable?: boolean;
   /** A captain only gets T3 Code's tools, and its brief comes with its messages. */
   readonly captain?: boolean;
@@ -3333,6 +3336,7 @@ export function makeClaudeQueryOptions(input: {
   const browserInstructions =
     input.mcpServers !== undefined && input.browserToolsAvailable === true;
   const deviceInstructions = input.mcpServers !== undefined && input.deviceToolsAvailable === true;
+  const excelInstructions = input.mcpServers !== undefined && input.excelToolsAvailable === true;
   const environment =
     input.claudeInChrome === true && browserInstructions && input.environment !== undefined
       ? { ...input.environment, CLAUDE_CODE_ENABLE_CFC: "1" }
@@ -3412,17 +3416,19 @@ export function makeClaudeQueryOptions(input: {
               (browserInstructions ? `\n${CLAUDE_BROWSER_INSTRUCTIONS}\n` : "") +
               (deviceInstructions
                 ? `\n${T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH}\n`
-                : "")),
+                : "") +
+              (excelInstructions ? `\n${T3_CODE_EXCEL_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH}\n` : "")),
         ...launchAppendSystemPrompt,
       ].join("\n\n"),
     },
     ...(deviceInstructions ||
     browserInstructions ||
+    excelInstructions ||
     input.onStop !== undefined ||
     input.onPreToolUse !== undefined
       ? {
           hooks: {
-            ...(deviceInstructions || browserInstructions
+            ...(deviceInstructions || browserInstructions || excelInstructions
               ? {
                   SubagentStart: [
                     {
@@ -3432,6 +3438,9 @@ export function makeClaudeQueryOptions(input: {
                             ...(browserInstructions ? [CLAUDE_BROWSER_INSTRUCTIONS] : []),
                             ...(deviceInstructions
                               ? [T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH]
+                              : []),
+                            ...(excelInstructions
+                              ? [T3_CODE_EXCEL_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH]
                               : []),
                           ].join("\n\n"),
                         ),
@@ -18114,6 +18123,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               : { mcpServers: mcpOverrides.mcpServers }),
             browserToolsAvailable: mcpSession?.capabilities?.has("preview") === true,
             deviceToolsAvailable: mcpSession?.capabilities?.has("device") === true,
+            excelToolsAvailable: mcpSession?.capabilities?.has("excel") === true,
             homeWidgetsAvailable: Option.exists(
               yield* Effect.serviceOption(FeatureFlags.FeatureFlags),
               (flags) => flags.homeWidgets,

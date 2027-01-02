@@ -202,7 +202,7 @@ const ExcelBenchmarkTool = Tool.make("cinderdeck_excel_benchmark", {
 
 const ExcelCellsTool = Tool.make("cinderdeck_excel_cells", {
   description:
-    "Read any workbook open in Excel on this Mac, live and including unsaved changes, without an add-in. books lists open workbooks and what the user has selected. map outlines every sheet: size, headers, formula patterns, charts, names and which sheets read which; start there in an unfamiliar workbook. read returns cells by address; a formula copied along a row or column is shown once, as its pattern. find searches values and formulas on every sheet.",
+    "Read any workbook open in Excel on this Mac, live and including unsaved changes, without an add-in. For an open workbook use this, not its file. books lists open workbooks and what the user has selected. map outlines every sheet: size, headers, formula patterns, charts, names and which sheets read which; start there in an unfamiliar workbook. read returns cells by address; a formula copied along a row or column is shown once, as its pattern. find searches values and formulas on every sheet.",
   parameters: ExcelCellsRequest,
   success: Schema.String,
   failure: ExcelToolFailure,
@@ -213,11 +213,11 @@ const ExcelCellsTool = Tool.make("cinderdeck_excel_cells", {
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, true)
   .annotate(Tool.OpenWorld, true)
-  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWithoutComputerUse);
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWithoutExcelAccess);
 
 const ExcelEditTool = Tool.make("cinderdeck_excel_edit", {
   description:
-    "Edit any workbook open in Excel on this Mac, in place. apply runs ops in order, checks that Excel stored them, and reports results and new errors; if one fails, all are taken back. Put everything that belongs together in one apply. An apply that would overwrite filled cells you have not read is refused. Write calculations as formulas, not computed values. Excel's Undo does not cover these edits; revert takes back one change by its id. whatIf tries input values, reports the outputs Excel calculates, and restores the inputs. Saving is left to the user, though AutoSave may save a workbook stored online.",
+    "Edit any workbook open in Excel on this Mac, in place. Never edit the file of an open workbook instead: Excel would overwrite it. apply runs ops in order, checks that Excel stored them, and reports results and new errors; if one fails, all are taken back. Put everything that belongs together in one apply. An apply that would overwrite filled cells you have not read is refused. Write calculations as formulas, not computed values. Excel's Undo does not cover these edits; revert takes back one change by its id. whatIf tries input values, reports the outputs Excel calculates, and restores the inputs. Saving is left to the user, though AutoSave may save a workbook stored online.",
   parameters: ExcelEditRequest,
   success: Schema.String,
   failure: ExcelToolFailure,
@@ -228,7 +228,7 @@ const ExcelEditTool = Tool.make("cinderdeck_excel_edit", {
   .annotate(Tool.Destructive, true)
   .annotate(Tool.Idempotent, false)
   .annotate(Tool.OpenWorld, true)
-  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWithoutComputerUse);
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWithoutExcelAccess);
 
 const ExcelAnalyzeTool = Tool.make("cinderdeck_excel_analyze", {
   description:
@@ -243,7 +243,7 @@ const ExcelAnalyzeTool = Tool.make("cinderdeck_excel_analyze", {
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, true)
   .annotate(Tool.OpenWorld, true)
-  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWithoutComputerUse);
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWithoutExcelAccess);
 
 const ExcelWorkbookTool = Tool.make("cinderdeck_excel_workbook", {
   description:

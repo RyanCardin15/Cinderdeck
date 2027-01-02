@@ -1051,6 +1051,7 @@ function runBrowserAccessScenario(input: {
   readonly enableAgentDeviceAccess?: boolean;
   readonly enableDeviceSupport?: boolean;
   readonly enableAgentComputerAccess?: boolean;
+  readonly enableAgentExcelAccess?: boolean;
   readonly createThread?: boolean;
   readonly projectExists?: boolean;
   readonly delegatedBy?: ThreadId;
@@ -1123,6 +1124,9 @@ function runBrowserAccessScenario(input: {
               ...(input.enableAgentComputerAccess === undefined
                 ? {}
                 : { enableAgentComputerAccess: input.enableAgentComputerAccess }),
+              ...(input.enableAgentExcelAccess === undefined
+                ? {}
+                : { enableAgentExcelAccess: input.enableAgentExcelAccess }),
               projectSettingsOverrides: {
                 [projectId]: {
                   enableAgentBrowserAccess: input.projectOverride,
@@ -2945,6 +2949,7 @@ it.effect(
             mcpConfigs,
             serverSettingsLayer: ServerSettings.layerTest({
               enableAgentBrowserAccess: false,
+              enableAgentExcelAccess: false,
             }).pipe(Layer.orDie),
           }),
         ),
@@ -3672,6 +3677,25 @@ it.effect("ProviderSessionManagerV2 grants computer capability only on macOS whe
       projectExists: false,
     }).pipe(Effect.provideService(HostProcess.Platform, "darwin"));
     assert.isTrue(missingProjectOnMac?.capabilities?.has("computer"));
+  }),
+);
+
+it.effect("ProviderSessionManagerV2 grants open workbooks on macOS unless turned off", () =>
+  Effect.gen(function* () {
+    const grants = (platform: "darwin" | "linux", enableAgentExcelAccess?: boolean) =>
+      runBrowserAccessScenario({
+        enableAgentBrowserAccess: false,
+        projectOverride: false,
+        ...(enableAgentExcelAccess === undefined ? {} : { enableAgentExcelAccess }),
+      }).pipe(
+        Effect.provideService(HostProcess.Platform, platform),
+        Effect.map((config) => config?.capabilities),
+      );
+    const byDefault = yield* grants("darwin");
+    assert.isTrue(byDefault?.has("excel"));
+    assert.isFalse(byDefault?.has("computer"));
+    assert.isFalse((yield* grants("darwin", false))?.has("excel"));
+    assert.isFalse((yield* grants("linux"))?.has("excel"));
   }),
 );
 

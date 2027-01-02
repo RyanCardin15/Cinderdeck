@@ -4,6 +4,7 @@ import {
   stripT3PromptInstructions,
   T3_CODE_BROWSER_TOOL_INSTRUCTIONS,
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS,
+  T3_CODE_EXCEL_TOOL_INSTRUCTIONS,
   T3_CODE_ORCHESTRATION_INSTRUCTIONS,
   t3AcpPromptWithInstructions,
   t3OrchestrationPrompt,
@@ -114,6 +115,16 @@ describe("T3 device instructions", () => {
       );
     }
     assert.include(withDevices, T3_CODE_DEVICE_TOOL_INSTRUCTIONS);
+    assert.notInclude(withDevices, T3_CODE_EXCEL_TOOL_INSTRUCTIONS);
+    const withExcel = { ...state, hasExcelTools: true };
+    assert.include(
+      t3AcpPromptWithInstructions({ prompt: "Hi.", state: withExcel, previousState: state }),
+      T3_CODE_EXCEL_TOOL_INSTRUCTIONS,
+    );
+    assert.equal(
+      t3AcpPromptWithInstructions({ prompt: "Hi.", state: withExcel, previousState: withExcel }),
+      "Hi.",
+    );
     assert.equal(
       t3AcpPromptWithInstructions({ prompt: "Again.", state, previousState: state }),
       "Again.",

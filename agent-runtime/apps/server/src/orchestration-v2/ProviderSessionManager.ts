@@ -718,6 +718,7 @@ export const layerWithOptions = (
               browser: true,
               device: false,
               computer: false,
+              excel: false,
               tools: EMPTY_MCP_PROVIDER_SESSION_TOOLS,
             };
           let settingsRead: ServerSettingsValue | undefined;
@@ -725,6 +726,7 @@ export const layerWithOptions = (
             const platform = yield* HostProcess.Platform;
             const settings = yield* serverSettings.value.getSettings;
             const computer = platform === "darwin" && settings.enableAgentComputerAccess;
+            const excel = platform === "darwin" && settings.enableAgentExcelAccess;
             settingsRead = settings;
             const thread = yield* projectionStore.getThread(threadId);
             // Its threads use the user's servers; a captain only runs them. What is off stays off.
@@ -736,6 +738,7 @@ export const layerWithOptions = (
                 browser: false,
                 device: false,
                 computer: false,
+                excel: false,
                 tools: agentTools([], off.disabledSkills, off.disabledAgentMcpServers),
               };
             }
@@ -764,6 +767,7 @@ export const layerWithOptions = (
                     !deviceOverridden &&
                     settings.enableAgentDeviceAccess,
                   computer,
+                  excel,
                 };
             }
             const effective = resolveProjectSettings(settings, thread.projectId).settings;
@@ -772,6 +776,7 @@ export const layerWithOptions = (
               browser: effective.enableAgentBrowserAccess,
               device: settings.enableDeviceSupport && effective.enableAgentDeviceAccess,
               computer,
+              excel,
             };
           }).pipe(
             Effect.catch((cause) =>
@@ -801,6 +806,7 @@ export const layerWithOptions = (
                   browser: false,
                   device: false,
                   computer: false,
+                  excel: false,
                   mcpProject: undefined,
                   tools: agentTools([], [...lastKnown, ...threadOff], serversOff),
                 };
@@ -1013,6 +1019,7 @@ export const layerWithOptions = (
               browser: browserToolsAvailable,
               device: deviceToolsAvailable,
               computer: computerToolsAvailable,
+              excel: excelToolsAvailable,
               tools: configured,
             } = yield* agentAccessSettings(threadId);
             const routedFingerprint = mcpGatewayEnabled ? configured.fingerprint : undefined;
@@ -1026,6 +1033,7 @@ export const layerWithOptions = (
             if (browserToolsAvailable) capabilities.add("preview");
             if (deviceToolsAvailable) capabilities.add("device");
             if (computerToolsAvailable) capabilities.add("computer");
+            if (excelToolsAvailable) capabilities.add("excel");
             const { subagent, captain } = yield* Effect.gen(function* () {
               const { captain, lineage } = yield* projectionStore.getThread(threadId);
               const parentId =
@@ -1084,6 +1092,7 @@ export const layerWithOptions = (
                 resolved.capabilities.has("preview") === browserToolsAvailable &&
                 resolved.capabilities.has("device") === deviceToolsAvailable &&
                 resolved.capabilities.has("computer") === computerToolsAvailable &&
+                resolved.capabilities.has("excel") === excelToolsAvailable &&
                 // A failed capability read cannot tell that the live credential is wrong.
                 (Option.isNone(backgroundWait) ||
                   resolved.capabilities.has("background-wait") === backgroundWait.value) &&

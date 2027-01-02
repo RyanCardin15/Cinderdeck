@@ -5,6 +5,7 @@ import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeI
 import {
   T3_CODE_BROWSER_TOOL_INSTRUCTIONS,
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS,
+  T3_CODE_EXCEL_TOOL_INSTRUCTIONS,
   t3CodeOrchestrationSections,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
 
@@ -14,6 +15,7 @@ export const CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES = 4_000;
 export interface T3CodeToolAvailability {
   readonly browser: boolean;
   readonly device: boolean;
+  readonly excel?: boolean;
   readonly nativeSubagents?: boolean;
   readonly homeWidgets?: boolean;
   /** Its brief comes with its messages, so it gets none of the general sections. */
@@ -72,5 +74,9 @@ export function buildCodexAdditionalContext(
       }),
     },
     ...(tools ? { t3_code_tools: { kind: "application", value: tools } } : {}),
+    // Its own entry: the browser and device text nearly fill theirs.
+    ...(availability.excel && !captain
+      ? { t3_code_excel: { kind: "application", value: T3_CODE_EXCEL_TOOL_INSTRUCTIONS } }
+      : {}),
   };
 }

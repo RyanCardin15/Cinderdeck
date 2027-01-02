@@ -2,7 +2,6 @@ import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
-  EXCEL_APP_NAME,
   EXCEL_EXTERNAL_APP,
   resolveExternalAppProfiles,
   type ExternalAppProfile,
@@ -77,23 +76,6 @@ export function ExcelSettingsPanel() {
 
   const serverSettings = usePrimarySettings();
   const updateServerSettings = useUpdatePrimarySettings();
-  const everyAppAllowed =
-    serverSettings.enableAgentComputerAccess && serverSettings.computerUseAllowAllApps;
-  const agentsAllowed =
-    everyAppAllowed ||
-    (serverSettings.enableAgentComputerAccess &&
-      serverSettings.computerUseAllowedApps.includes(EXCEL_APP_NAME));
-  const handleAgentsAllowed = (allowed: boolean) => {
-    const others = serverSettings.computerUseAllowedApps.filter((app) => app !== EXCEL_APP_NAME);
-    updateServerSettings(
-      allowed
-        ? {
-            enableAgentComputerAccess: true,
-            computerUseAllowedApps: [...others, EXCEL_APP_NAME],
-          }
-        : { computerUseAllowedApps: others },
-    );
-  };
 
   const permissionsCmd = useAtomCommand(excelEnvironment.permissions, { reportFailure: false });
   const [permissionsState, setPermissionsState] = useState<{
@@ -246,9 +228,9 @@ export function ExcelSettingsPanel() {
     <SettingsPageContainer>
       <SettingsSection
         id="excel-integration"
-        title={gt`Excel & Desktop Window Integration`}
+        title={gt`Excel`}
         icon={<FileSpreadsheet className="size-4 text-success" />}
-        description={gt`Mirror Microsoft Excel workbooks and undocked Office.js Web Inspector windows in Cinderdeck, stream live telemetry, and run benchmarks.`}
+        description={gt`Read, check and edit the workbooks open in Excel, mirror its window, and debug Office.js add-ins.`}
       >
         <SettingsRow
           id="excel-enabled"
@@ -267,16 +249,13 @@ export function ExcelSettingsPanel() {
         <SettingsRow
           id="excel-agents"
           title={gt`Let agents use open workbooks`}
-          description={
-            everyAppAllowed
-              ? gt`On, because Computer use allows every app.`
-              : gt`Agents can read and edit any workbook open in Excel. This turns on Computer use and adds Microsoft Excel to its allowed apps.`
-          }
+          description={gt`Agents can read and edit any workbook open in Excel. Every edit is recorded and can be reverted from the Excel panel.`}
           control={
             <Switch
-              checked={agentsAllowed}
-              disabled={everyAppAllowed}
-              onCheckedChange={handleAgentsAllowed}
+              checked={serverSettings.enableAgentExcelAccess}
+              onCheckedChange={(enableAgentExcelAccess) =>
+                updateServerSettings({ enableAgentExcelAccess })
+              }
               aria-label={gt`Let agents use open workbooks`}
             />
           }

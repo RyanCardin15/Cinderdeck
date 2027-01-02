@@ -1657,6 +1657,8 @@ export const ServerSettings = Schema.Struct({
   /** Enabling the Device panel must not grant providers device control. */
   enableDeviceSupport: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   enableAgentComputerAccess: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** Lets agents read and edit workbooks open in Excel. Separate from Computer use, and on by default. */
+  enableAgentExcelAccess: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   enableComputerScreenCapture: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(false)),
   ),
@@ -2474,6 +2476,7 @@ export const ServerSettingsPatch = Schema.Struct({
   enableAgentDeviceAccess: Schema.optionalKey(Schema.Boolean),
   enableDeviceSupport: Schema.optionalKey(Schema.Boolean),
   enableAgentComputerAccess: Schema.optionalKey(Schema.Boolean),
+  enableAgentExcelAccess: Schema.optionalKey(Schema.Boolean),
   enableComputerScreenCapture: Schema.optionalKey(Schema.Boolean),
   computerUseAllowAllApps: Schema.optionalKey(Schema.Boolean),
   computerUseAllowedApps: Schema.optionalKey(

@@ -929,9 +929,6 @@ export const ExcelSessionStreamEvent = Schema.Struct({
 });
 export type ExcelSessionStreamEvent = typeof ExcelSessionStreamEvent.Type;
 
-// Excel as the computer-use list of allowed apps names it.
-export const EXCEL_APP_NAME = "Microsoft Excel";
-
 export const ExternalDebugErrorReason = Schema.Literals([
   "invalid_endpoint",
   "unavailable",

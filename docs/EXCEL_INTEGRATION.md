@@ -6,7 +6,7 @@ It also gives agents **live workbooks**: reading, checking and editing any workb
 
 ## Live workbooks
 
-Turn on **Settings -> Excel -> Let agents use open workbooks**, then ask an agent about a workbook that is open in Excel. The switch turns on Computer use and allows it for Microsoft Excel; while either is off, agents do not see these tools. macOS also asks once whether Cinderdeck may control Microsoft Excel; the panel's **Allow** button brings that prompt up.
+Ask an agent about a workbook that is open in Excel. **Settings -> Excel -> Let agents use open workbooks** is on by default; while it is off, agents do not see these tools. It is separate from Computer use, which stays off until the user turns it on. macOS also asks once whether Cinderdeck may control Microsoft Excel; the panel's **Allow** button brings that prompt up.
 
 - **Reading** covers unsaved changes and hidden sheets, and does not move the user's selection. Formulas copied along a row or column are shown once, as a pattern, so a large model stays readable.
 - **Editing** happens in the open workbook. An edit is a list of steps that is kept or taken back as a whole: every cell is read back, and a formula that Excel silently refuses undoes the edit. An agent cannot overwrite filled cells that it has not read, or that changed since it read them.

@@ -35,7 +35,7 @@ const threadInvocation: McpInvocationContext.McpInvocationScope = {
     providerInstanceId: ProviderInstanceId.make("codex"),
   },
   client: undefined,
-  capabilities: new Set(["preview", "device", "orchestration", "computer"]),
+  capabilities: new Set(["preview", "device", "orchestration", "excel"]),
   issuedAt: 1,
 };
 
@@ -65,7 +65,7 @@ const client = McpSchema.McpServerClient.of({
   getClient: Effect.die("unused"),
 });
 
-function makeExcelTestLayer(allowedApps: ReadonlyArray<string> = ["Microsoft Excel"]) {
+function makeExcelTestLayer(settings: Parameters<typeof ServerSettings.layerTest>[0] = {}) {
   const transport: DebugTransport = {
     open: async () => undefined,
     permissions: async () => ({
@@ -156,12 +156,7 @@ function makeExcelTestLayer(allowedApps: ReadonlyArray<string> = ["Microsoft Exc
       ),
     ),
     Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
-    Layer.provide(
-      ServerSettings.layerTest({
-        enableAgentComputerAccess: true,
-        computerUseAllowedApps: allowedApps,
-      }),
-    ),
+    Layer.provide(ServerSettings.layerTest(settings)),
   );
 }
 
@@ -398,7 +393,7 @@ describe("MCP Excel toolkit", () => {
       }).pipe(Effect.provide(makeExcelTestLayer())),
   );
 
-  it.effect("keeps open workbooks from agents the user has not allowed to use Excel", () =>
+  it.effect("keeps open workbooks from agents once the user turns them off", () =>
     Effect.gen(function* () {
       const server = yield* McpServer.McpServer;
       const books = (capabilities: McpInvocationContext.McpInvocationScope["capabilities"]) =>
@@ -410,10 +405,11 @@ describe("MCP Excel toolkit", () => {
           }),
           Effect.result,
         );
-      const off = yield* books(new Set(["orchestration"]));
-      expect(off._tag).toBe("Failure");
-      const otherApps = yield* books(threadInvocation.capabilities);
-      expect(JSON.stringify(otherApps)).toContain("not allowed agents to use Microsoft Excel");
-    }).pipe(Effect.provide(makeExcelTestLayer(["Calculator"]))),
+      // Computer use is another permission: having it does not open workbooks.
+      const withoutExcel = yield* books(new Set(["orchestration", "computer"]));
+      expect(withoutExcel._tag).toBe("Failure");
+      const turnedOff = yield* books(threadInvocation.capabilities);
+      expect(JSON.stringify(turnedOff)).toContain("does not let agents use open workbooks");
+    }).pipe(Effect.provide(makeExcelTestLayer({ enableAgentExcelAccess: false }))),
   );
 });

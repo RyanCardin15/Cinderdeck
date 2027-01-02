@@ -1,5 +1,4 @@
 import {
-  EXCEL_APP_NAME,
   EXCEL_EXTERNAL_APP,
   ExternalDebugError,
   type DoctorRequest,
@@ -23,24 +22,18 @@ const callerThread = Effect.gen(function* () {
 });
 const actorForCaller = Effect.map(callerThread, ExternalDebug.externalDebugThreadOwner);
 
-// Reading and editing any open workbook is operating a Mac app, so it takes the same permission
-// as computer use, and the user's list of allowed apps applies. Settings are read on every call:
-// turning access off stops the next one.
+// The user's switch for open workbooks. Settings are read on every call: turning it off stops the
+// next one.
 const liveCaller = Effect.gen(function* () {
-  yield* McpInvocationContext.requireMcpCapability("computer").pipe(
-    Effect.mapError((cause) => denied("Computer use is off for this thread.", cause)),
+  yield* McpInvocationContext.requireMcpCapability("excel").pipe(
+    Effect.mapError((cause) => denied("Open workbooks are off for this thread.", cause)),
   );
   const settings = yield* (yield* ServerSettings.ServerSettingsService).getSettings.pipe(
-    Effect.mapError((cause) => denied("The computer use settings could not be read.", cause)),
+    Effect.mapError((cause) => denied("The Excel settings could not be read.", cause)),
   );
-  if (!settings.enableAgentComputerAccess)
-    return yield* denied("The user has turned computer use off.");
-  if (
-    !settings.computerUseAllowAllApps &&
-    !settings.computerUseAllowedApps.includes(EXCEL_APP_NAME)
-  )
+  if (!settings.enableAgentExcelAccess)
     return yield* denied(
-      `The user has not allowed agents to use ${EXCEL_APP_NAME}. They can in Settings > Excel.`,
+      "The user does not let agents use open workbooks. They can in Settings > Excel.",
     );
   return yield* callerThread;
 });

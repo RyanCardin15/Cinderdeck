@@ -76,6 +76,18 @@ export const T3_CODE_BROWSER_TOOL_INSTRUCTIONS = `
 When browser work was asked, \`preview_*\` is the browser you share with the user: \`preview_status\` first, then \`preview_open\` if no tab can be automated. Prefer snapshot locators over coordinates. Switch browsers only if the tools are absent or \`preview_open\` says unsupported, the user asks, or two preview calls fail on one step. Then quote the error and switch.
 `;
 
+const excelToolInstructions = (loadTools: string) => `## Excel
+
+Before you work on a spreadsheet file, or on a workbook the user names, call \`cinderdeck_excel_cells\` with \`{"action":"books"}\` to see whether it is open in Excel.${loadTools} If it is open, read, edit and check it only with \`cinderdeck_excel_cells\`, \`cinderdeck_excel_edit\` and \`cinderdeck_excel_analyze\`. Never change the file of an open workbook with scripts, openpyxl or XML: Excel does not show that change and overwrites it on the next save. If it is not open, use file tools as usual.`;
+
+/** For sessions holding the `excel` capability. Without it agents edited the saved file behind Excel's back. */
+export const T3_CODE_EXCEL_TOOL_INSTRUCTIONS = excelToolInstructions("");
+
+/** Claude Code lists MCP tools by name only until ToolSearch loads them. */
+export const T3_CODE_EXCEL_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH = excelToolInstructions(
+  ` Load all three with ToolSearch \`select:${["cells", "edit", "analyze"].map((tool) => `mcp__t3-code__cinderdeck_excel_${tool}`).join(",")}\`.`,
+);
+
 const T3_CODE_DEVICE_TOOLS = ["device_list", "device_open", "device_screenshot", "device_close"];
 
 const deviceToolInstructions = (loadTools: string) => `## T3 Code devices
@@ -115,6 +127,7 @@ export interface T3AcpInstructionState {
   readonly hasT3Mcp: boolean;
   readonly hasDeviceTools: boolean;
   readonly hasBrowserTools: boolean;
+  readonly hasExcelTools?: boolean;
   readonly toolExposure?: McpToolExposureMode | undefined;
 }
 
@@ -127,6 +140,7 @@ export function t3AcpInstructions(state: T3AcpInstructionState): string {
       ? [
           ...(state.hasBrowserTools ? [T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()] : []),
           ...(state.hasDeviceTools ? [T3_CODE_DEVICE_TOOL_INSTRUCTIONS] : []),
+          ...(state.hasExcelTools ? [T3_CODE_EXCEL_TOOL_INSTRUCTIONS] : []),
           T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim(),
           ...(state.toolExposure === "deferred-proxy"
             ? [T3_CODE_ACP_DEFERRED_PROXY_INSTRUCTIONS]
@@ -162,6 +176,7 @@ export function t3AcpPromptWithInstructions(input: {
     input.previousState.hasT3Mcp === input.state.hasT3Mcp &&
     input.previousState.hasDeviceTools === input.state.hasDeviceTools &&
     input.previousState.hasBrowserTools === input.state.hasBrowserTools &&
+    (input.previousState.hasExcelTools === true) === (input.state.hasExcelTools === true) &&
     input.previousState.toolExposure === input.state.toolExposure
   ) {
     return input.prompt;

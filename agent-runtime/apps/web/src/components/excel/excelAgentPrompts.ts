@@ -55,7 +55,7 @@ export function buildLiveIssueFixPrompt(book: string, issue: ExcelIssue): string
   const place = `${quoteSheetName(issue.sheet)}!${issue.address}`;
   const countSuffix = issue.count > 1 ? ` (${issue.count} cells)` : "";
   // oxlint-disable-next-line t3code/no-untranslated-copy -- agent prompt staged verbatim into chat
-  return `Fix the ${issue.kind} issue at ${place} in ${book}${countSuffix}: ${issue.detail}`;
+  return `Fix the ${issue.kind} issue at ${place}${countSuffix} in ${book}, which is open in Excel: ${issue.detail}`;
 }
 
 export function buildFixErrorPrompt(input: {

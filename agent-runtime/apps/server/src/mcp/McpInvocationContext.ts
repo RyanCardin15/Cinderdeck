@@ -22,6 +22,7 @@ import { formatThreadLink, hostedThreadLink } from "@t3tools/shared/threadLinks"
 const ALL_MCP_CAPABILITIES = [
   "preview",
   "computer",
+  "excel",
   "orchestration",
   "worktree",
   "device",
@@ -271,6 +272,13 @@ export const hiddenWithoutComputerUse = (): boolean => {
   const fiber = Fiber.getCurrent();
   const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
   return scope === undefined || (scope.thread !== undefined && scope.capabilities.has("computer"));
+};
+
+/** `hiddenFromOutsideClients`, and hidden unless the user lets agents use open workbooks. */
+export const hiddenWithoutExcelAccess = (): boolean => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  return scope === undefined || (scope.thread !== undefined && scope.capabilities.has("excel"));
 };
 
 /** `McpSchema.EnabledWhen` for the one way a captain speaks to the user. */
